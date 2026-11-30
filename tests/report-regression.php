@@ -1,0 +1,789 @@
+<?php
+/**
+ * NaaB SysCheck — report accuracy regression suite.
+ *
+ * Uses the two real production fixtures from AlmaLinux 9.8 / PHP-FPM 8.3.36
+ * and a freshly built report from the current PHP runtime.
+ *
+ * Usage: php tests/report-regression.php
+ */
+
+error_reporting(E_ALL);
+ini_set('display_errors', '1');
+
+define('NAAB_SYSCHECK_NO_BOOT', true);
+require __DIR__ . '/../dev/naab-syscheck-dev.php';
+
+$GLOBALS['NAAB_CONFIG'] = naab_config_load($GLOBALS['NAAB_SYSCHECK_CONFIG']);
+$GLOBALS['NAAB_LANG'] = 'en';
+
+$pass = 0;
+$fail = 0;
+$failures = [];
+
+function t_ok($name)
+{
+    global $pass;
+    $pass++;
+}
+
+function t_fail($name, $detail = '')
+{
+    global $fail, $failures;
+    $fail++;
+    $failures[] = $name . ($detail !== '' ? ' — ' . $detail : '');
+    echo "FAIL: $name" . ($detail !== '' ? " ($detail)" : '') . "\n";
+}
+
+function t_true($name, $condition, $detail = '')
+{
+    if ($condition) {
+        t_ok($name);
+    } else {
+        t_fail($name, $detail);
+    }
+}
+
+function t_same($name, $expected, $actual)
+{
+    if ($expected === $actual) {
+        t_ok($name);
+    } else {
+        t_fail($name, 'expected ' . var_export($expected, true) . ', got ' . var_export($actual, true));
+    }
+}
+
+function all_groups($report)
+{
+    foreach ($report['sections'] as $section) {
+        foreach ($section['groups'] as $group) {
+            yield $group;
+        }
+    }
+}
+
+function group_list($report)
+{
+    $out = [];
+    foreach (all_groups($report) as $group) {
+        $out[] = $group;
+    }
+    return $out;
+}
+
+function find_item($report, $id)
+{
+    foreach (all_groups($report) as $group) {
+        foreach (isset($group['items']) ? $group['items'] : [] as $item) {
+            if (isset($item['id']) && $item['id'] === $id) {
+                return $item;
+            }
+        }
+    }
+    return null;
+}
+
+function find_section($report, $id)
+{
+    foreach ($report['sections'] as $section) {
+        if ($section['id'] === $id) {
+            return $section;
+        }
+    }
+    return null;
+}
+
+/** Count every status-bearing serialized entry exactly once. */
+function recount($report, $include_rows = true, $extended = false)
+{
+    $counts = ['good' => 0, 'warning' => 0, 'critical' => 0, 'unknown' => 0, 'info' => 0, 'total' => 0];
+    $ids = [];
+    $emitted = 0;
+    $referenced = 0;
+    foreach (all_groups($report) as $group) {
+        foreach (isset($group['items']) ? $group['items'] : [] as $entry) {
+            $emitted++;
+            if (isset($entry['counted']) && !$entry['counted']) {
+                $referenced++;
+                continue;
+            }
+            $status = isset($entry['status']) ? $entry['status'] : 'unknown';
+            if (!isset($counts[$status])) {
+                $status = 'unknown';
+            }
+            $counts[$status]++;
+            $counts['total']++;
+            if (!empty($entry['id'])) {
+                $ids[$entry['id']] = true;
+            }
+        }
+        if ($include_rows) {
+            foreach (isset($group['rows']) ? $group['rows'] : [] as $entry) {
+                $status = isset($entry['status']) ? $entry['status'] : 'unknown';
+                if (!isset($counts[$status])) {
+                    $status = 'unknown';
+                }
+                $counts[$status]++;
+                $counts['total']++;
+            }
+        }
+    }
+    if ($extended) {
+        $counts['unique_checks'] = count($ids);
+        $counts['unique_findings'] = 0;
+        foreach (all_groups($report) as $group) {
+            foreach (isset($group['items']) ? $group['items'] : [] as $entry) {
+                if (isset($entry['counted']) && !$entry['counted']) {
+                    continue;
+                }
+                if (in_array(isset($entry['status']) ? $entry['status'] : '', ['warning', 'critical'], true)) {
+                    $counts['unique_findings']++;
+                }
+            }
+        }
+        $counts['emitted_total'] = $emitted;
+        $counts['referenced_items'] = $referenced;
+    }
+    return $counts;
+}
+
+function status_sum($summary)
+{
+    return $summary['good'] + $summary['warning'] + $summary['critical'] + $summary['unknown'] + $summary['info'];
+}
+
+/* =========================================================================
+ * 1. Production fixtures — data really is present, summary is reconstructible
+ * ========================================================================= */
+$fixtures = [
+    'tests/fixtures/naab-syscheck-20261128-110715.json',
+    'tests/fixtures/naab-syscheck-20261128-112448.json',
+];
+foreach ($fixtures as $index => $fixture) {
+    $label = 'fixture ' . ($index + 1);
+    t_true($label . ' exists', is_file($fixture));
+    $raw = @file_get_contents($fixture);
+    $report = json_decode($raw, true);
+    t_true($label . ' valid JSON', is_array($report));
+
+    $recount = recount($report, true);
+    t_same($label . ' summary total equals serialized entries', $report['summary']['total'], $recount['total']);
+    t_same($label . ' summary statuses equal serialized entries', $report['summary'], $recount);
+    t_same($label . ' invariant', $recount['total'], status_sum($recount));
+
+    $itemsOnly = recount($report, false);
+    t_true($label . ' has table diagnostics in rows', $itemsOnly['total'] < $recount['total']);
+    $extCatCount = 0;
+    foreach (group_list($report) as $group) {
+        if (strpos($group['label'], 'extcat.') === 0) {
+            $extCatCount++;
+        }
+    }
+    t_true($label . ' has extension categories', $extCatCount > 0);
+    foreach (all_groups($report) as $group) {
+        if (strpos($group['label'], 'extcat.') === 0) {
+            t_true($label . ' ' . $group['label'] . ' populated', !empty($group['rows']));
+        }
+    }
+    $ext = find_section($report, 'php_extensions');
+    $extRows = 0;
+    foreach ($ext['groups'] as $group) {
+        $extRows += count(isset($group['rows']) ? $group['rows'] : []);
+    }
+    t_same($label . ' all extensions represented', 63, $extRows);
+
+    $config = find_section($report, 'php_config');
+    $configRows = 0;
+    foreach ($config['groups'] as $group) {
+        $configRows += count(isset($group['rows']) ? $group['rows'] : []);
+    }
+    t_true($label . ' PHP configuration table populated', $configRows >= 40, 'rows=' . $configRows);
+
+    // Documented defects in the original exports (regression evidence).
+    $csp = '';
+    foreach ($report['sections'] as $section) {
+        if ($section['id'] === 'web' || $section['id'] === 'security') {
+            foreach ($section['groups'] as $group) {
+                foreach (isset($group['items']) ? $group['items'] : [] as $item) {
+                    if ($item['label'] === 'web.h_csp' || $item['label'] === 'sec.web.h_csp') {
+                        $csp = (string) $item['value'];
+                    }
+                }
+                foreach (isset($group['rows']) ? $group['rows'] : [] as $row) {
+                    foreach ($row['cells'] as $cell) {
+                        if (strpos((string) $cell, 'nonce-') !== false) {
+                            $csp = (string) $cell;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    t_true($label . ' original CSP exposed a nonce', $csp !== '' && strpos($csp, 'nonce-') !== false && strpos($csp, '<redacted>') === false);
+    t_true($label . ' CSP redaction removes nonce value', strpos(naab_redact_csp_header($csp), '713ec3d7debf778bd6c2638c8429594e') === false);
+
+    $runtime = find_section($report, 'php_runtime');
+    $intValue = null;
+    foreach ($runtime['groups'] as $group) {
+        foreach (isset($group['items']) ? $group['items'] : [] as $item) {
+            if ($item['label'] === 'php.int_size') {
+                $intValue = $item['value'];
+            }
+        }
+    }
+    t_same($label . ' original integer size mislabelled', '8-bit', $intValue);
+}
+
+/* =========================================================================
+ * 2. Fresh report — canonical model, counts and completeness
+ * ========================================================================= */
+$report = naab_build_report();
+$summary = $report['summary'];
+$recount = recount($report, false);
+
+t_same('summary is derived from items', $summary, recount($report, false, true));
+t_same('summary invariant holds', $summary['total'], status_sum($summary));
+$emptyGroups = 0;
+foreach (group_list($report) as $group) {
+    if (count(isset($group['items']) ? $group['items'] : []) === 0) {
+        $emptyGroups++;
+    }
+}
+t_true('no empty diagnostic group', $emptyGroups === 0, 'empty=' . $emptyGroups);
+t_true('report has privacy policy', isset($report['privacy']['sensitive_paths_included']));
+t_true('CSP nonce marked redacted', !empty($report['privacy']['csp_nonce_redacted']));
+
+$json = json_encode($report, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+$roundTrip = json_decode($json, true);
+t_same('summary survives JSON serialization', $summary, recount($roundTrip, false, true));
+
+/* Extensions: one source of truth */
+$ext = naab_collect_extensions();
+$names = [];
+foreach ($ext['list'] as $entry) {
+    $names[strtolower($entry['name'])] = true;
+}
+t_same('unique extension list length equals total', count($names), $ext['total']);
+t_same('raw regular count matches get_loaded_extensions()', count(get_loaded_extensions()), $ext['raw_regular_count']);
+t_same('raw Zend count matches get_loaded_extensions(true)', count(get_loaded_extensions(true)), $ext['raw_zend_count']);
+t_same('canonical PHP + Zend equals total', $ext['total'], $ext['php_count'] + $ext['zend_count']);
+t_true('total never exceeds the union of both lists', $ext['total'] <= $ext['raw_regular_count'] + $ext['raw_zend_count']);
+$shown = 0;
+$extSection = find_section($report, 'php_extensions');
+foreach ($extSection['groups'] as $group) {
+    foreach ($group['items'] as $item) {
+        if (strpos($item['id'], 'ext.') === 0 && $item['cells'] !== null) {
+            $shown++;
+        }
+    }
+}
+t_same('every extension is shown once', $ext['total'], $shown);
+
+/* PHP configuration: required directives and missing handling */
+$required = [
+    'memory_limit', 'max_execution_time', 'max_input_time', 'max_input_vars', 'post_max_size',
+    'upload_max_filesize', 'max_file_uploads', 'default_socket_timeout', 'max_input_nesting_level',
+    'output_buffering', 'zlib.output_compression', 'error_reporting', 'log_errors', 'display_errors',
+    'display_startup_errors', 'html_errors', 'ignore_repeated_errors', 'ignore_repeated_source',
+    'file_uploads', 'upload_tmp_dir', 'allow_url_fopen', 'allow_url_include', 'open_basedir',
+    'include_path', 'default_mimetype', 'session.auto_start', 'session.use_strict_mode',
+    'session.use_trans_sid', 'session.use_only_cookies', 'session.cookie_secure',
+    'session.cookie_httponly', 'session.cookie_samesite', 'session.gc_maxlifetime',
+    'session.gc_probability', 'session.gc_divisor', 'session.save_handler', 'session.save_path',
+    'opcache.enable', 'opcache.enable_cli', 'opcache.memory_consumption',
+    'opcache.max_accelerated_files', 'opcache.interned_strings_buffer', 'opcache.revalidate_freq',
+    'realpath_cache_size', 'realpath_cache_ttl', 'expose_php', 'short_open_tag', 'date.timezone',
+    'disable_functions', 'zend.assertions', 'zend.exception_ignore_args',
+];
+foreach ($required as $directive) {
+    $item = find_item($report, 'ini.' . $directive);
+    t_true('INI directive listed: ' . $directive, $item !== null);
+    if ($item !== null) {
+        t_true('INI directive has availability: ' . $directive, isset($item['availability']) && $item['availability'] !== '');
+    }
+}
+
+/* Error-reporting formatter */
+t_same('error_reporting 0', 'None', naab_error_reporting_text(0));
+t_same('error_reporting E_ALL', 'E_ALL', naab_error_reporting_text(E_ALL));
+if (defined('E_NOTICE') && defined('E_DEPRECATED')) {
+    t_same('error_reporting E_ALL without notice', 'E_ALL & ~E_NOTICE', naab_error_reporting_text(E_ALL & ~E_NOTICE));
+    t_same('error_reporting E_ALL without notice/deprecated', 'E_ALL & ~E_NOTICE & ~E_DEPRECATED',
+        naab_error_reporting_text(E_ALL & ~E_NOTICE & ~E_DEPRECATED));
+}
+t_same('error_reporting combined explicit flags', 'E_ERROR | E_WARNING', naab_error_reporting_text(E_ERROR | E_WARNING));
+
+/* Integer size */
+$intItem = find_item($report, 'php.int_size');
+t_true('integer size shows bytes and bits', $intItem !== null && $intItem['value'] === (PHP_INT_SIZE . ' bytes (' . (PHP_INT_SIZE * 8) . '-bit)'), $intItem ? $intItem['value'] : 'missing');
+
+/* Upload temporary directory */
+$upload = find_item($report, 'php.upload_tmp');
+t_true('upload temp is explained', $upload !== null && $upload['status'] !== 'unknown' && $upload['value'] !== null, $upload ? $upload['value'] : 'missing');
+
+/* PHP binary roles */
+$sapi = strtolower(PHP_SAPI);
+if (strpos($sapi, 'fpm') !== false) {
+    t_true('FPM binary is labelled as PHP-FPM', find_item($report, 'php.binary_fpm') !== null);
+    t_true('PHP CLI is reported separately', find_item($report, 'php.binary_cli') !== null);
+} else {
+    t_true('current PHP binary is labelled by role', find_item($report, 'php.binary_cli') !== null || find_item($report, 'php.binary_current') !== null);
+}
+$cpuTime = find_item($report, 'php.cpu_time');
+t_true('CPU time carries cumulative semantics', $cpuTime === null || $cpuTime['desc'] === 'desc.cpu_time_cumulative');
+
+/* CPU model sanitisation (not lost to the strict version allowlist) */
+$model = naab_safe_text('Intel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz');
+t_same('CPU model keeps punctuation', 'Intel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz', $model);
+t_true('CPU model is reported when /proc/cpuinfo provides it', DIRECTORY_SEPARATOR === '\\' || find_item($report, 'hw.cpu_model') !== null);
+
+/* Virtualization / container labels are distinct */
+$c = find_item($report, 'overview.container');
+$v = find_item($report, 'overview.virtualization');
+t_true('container label is explicit', $c !== null && stripos((string) $c['value'], 'container') !== false, $c ? (string) $c['value'] : 'missing');
+t_true('virtualization label is separate', $v !== null && $v['value'] !== null);
+
+/* Network */
+t_true('request host is a distinct field', find_item($report, 'net.request_host') !== null);
+t_true('server name is a distinct field', find_item($report, 'net.server_name') !== null);
+
+/* Storage */
+t_true('storage exposes a mount point item', find_item($report, 'storage.mount_point') !== null);
+
+/* Database drivers */
+$db = find_section($report, 'database');
+$dbDrivers = 0;
+foreach ($db['groups'] as $group) {
+    if ($group['label'] === 'group.db_drivers') {
+        $dbDrivers = count($group['items']);
+        t_true('database driver table has columns for PDO and service state', count($group['columns']) >= 5);
+    }
+}
+t_same('all database drivers are represented', 15, $dbDrivers);
+t_true('PDO driver list is present', find_item($report, 'db.pdo_drivers') !== null);
+t_true('no database connection was made', find_item($report, 'db.connection_tested') !== null && find_item($report, 'db.connection_tested')['value'] === naab_t('ui.no'));
+
+/* Permissions */
+$perm = find_section($report, 'permissions');
+$permTable = null;
+foreach ($perm['groups'] as $group) {
+    if ($group['label'] === 'group.permissions_table') {
+        $permTable = $group;
+    }
+}
+t_true('permissions table is populated', $permTable !== null && count($permTable['items']) >= 7);
+if ($permTable !== null) {
+    t_true('permissions include process access', count($permTable['columns']) >= 10);
+    foreach ($permTable['items'] as $item) {
+        if (!empty($item['rec']) && strpos($item['rec'], 'perm_writable_risk') !== false) {
+            t_true('writable sensitive path is a warning', $item['status'] === 'warning');
+        }
+    }
+}
+
+/* Software */
+$sw = find_section($report, 'software');
+$swItems = 0;
+foreach ($sw['groups'] as $group) {
+    $swItems += count($group['items']);
+}
+t_true('software section has meaningful results', $swItems >= 35, 'items=' . $swItems);
+$swCtx = naab_collect_software();
+foreach ($sw['groups'] as $group) {
+    if (strpos($group['label'], 'sw.') !== 0 || $group['label'] === 'sw.policy') {
+        continue;
+    }
+    foreach ($group['items'] as $item) {
+        if ($swCtx['probes_enabled'] === false && $item['availability'] === 'disabled') {
+            t_true('unrun software probe is not good', $item['status'] !== 'good');
+        }
+    }
+}
+
+/* Security */
+$basedir = find_item($report, 'sec.open_basedir');
+t_true('unset open_basedir is Not configured, not Unknown', $basedir !== null && $basedir['status'] !== 'unknown' && $basedir['availability'] === 'not_configured');
+$hsts = find_item($report, 'web.h_hsts');
+t_true('HSTS absence stays not observable', $hsts !== null && ($hsts['availability'] === 'not_observable' || $hsts['value'] !== null));
+$label = find_item($report, 'sec.process_label');
+t_true('process security attribute has provenance', $label === null || $label['source'] === '/proc/self/attr/current');
+$shadow = find_item($report, 'sec.shadow_readable');
+$passwd = find_item($report, 'sec.passwd_readable');
+t_true('passwd readability is informational', $passwd === null || $passwd['status'] === 'info');
+t_true('shadow readability stays distinct', $shadow !== null);
+
+/* Privacy / masking */
+t_same('path masking is on by default', naab_t('ui.hidden_path'), naab_mask_path('/var/www/html/index.php'));
+$GLOBALS['NAAB_CONFIG']['show_sensitive_paths'] = true;
+t_same('path masking respects the administrator setting', '/var/www/html/index.php', naab_mask_path('/var/www/html/index.php'));
+$GLOBALS['NAAB_CONFIG']['show_sensitive_paths'] = true;
+$openReport = naab_build_report();
+t_true('privacy block reflects enabled path visibility', $openReport['privacy']['sensitive_paths_included'] === true && $openReport['privacy']['path_masking'] === 'disabled_by_administrator');
+$iniOpen = find_item($openReport, 'php.ini_file');
+t_true('paths are shown only when explicitly enabled', $iniOpen === null || $iniOpen['value'] !== naab_t('ui.hidden_path'));
+$GLOBALS['NAAB_CONFIG']['show_sensitive_paths'] = false;
+$csp = "default-src 'none'; script-src 'nonce-abc123'";
+$redacted = naab_redact_csp_header($csp);
+t_true('CSP nonce is redacted', strpos($redacted, 'abc123') === false && strpos($redacted, "'nonce-<redacted>'") !== false);
+t_same('path-like values are masked when masking is on', naab_t('ui.hidden_path'), naab_maybe_mask_path('/etc/php.ini'));
+t_same('ordinary values are not masked', 'E_ALL', naab_maybe_mask_path('E_ALL'));
+$pathLeaks = [];
+foreach (all_groups($report) as $group) {
+    foreach (isset($group['items']) ? $group['items'] : [] as $item) {
+        $haystack = (string) $item['value'] . ' ' . (string) $item['search'];
+        if (!empty($item['cells']) && is_array($item['cells'])) {
+            $haystack .= ' ' . implode(' ', $item['cells']);
+        }
+        foreach ($item['details'] as $detail) {
+            $haystack .= ' ' . (isset($detail['value']) ? $detail['value'] : '');
+        }
+        if (preg_match('#(?:^|[\s"\'])([A-Za-z]:\\\\[^\s"\']+|/(?:var|etc|usr|home|opt|srv|tmp|root|mnt)/[^\s"\']+)#', $haystack)) {
+            $pathLeaks[] = $item['id'];
+        }
+    }
+}
+t_same('values, searches, cells and details contain no absolute paths while masked', [], $pathLeaks);
+
+/* UI data binding: the corrected tables must actually render */
+$htmlEn = naab_render_dashboard($report, 'csrf', 'nonce123', false);
+t_true('extension table renders in the dashboard', strpos($htmlEn, 'Zend OPcache') !== false || strpos($htmlEn, 'Core') !== false);
+t_true('PHP configuration table renders directives', strpos($htmlEn, 'memory_limit') !== false && strpos($htmlEn, 'opcache.enable') !== false);
+t_true('database driver table renders', strpos($htmlEn, 'PDO drivers') !== false || strpos($htmlEn, 'PDO MySQL') !== false);
+t_true('permissions table renders', strpos($htmlEn, 'Effective process user') !== false);
+t_true('rendered dashboard has grid tables', substr_count($htmlEn, 'class="grid"') >= 10);
+$GLOBALS['NAAB_LANG'] = 'fa';
+$htmlFa = naab_render_dashboard($report, 'csrf', 'nonce123', false);
+t_true('Persian extension category renders', strpos($htmlFa, 'هسته و زمان اجرا') !== false || strpos($htmlFa, 'پایگاه داده') !== false);
+t_true('Persian dashboard keeps RTL', strpos($htmlFa, 'dir="rtl"') !== false);
+$GLOBALS['NAAB_LANG'] = 'en';
+
+/* =========================================================================
+ * Schema contract and canonical identities
+ * ========================================================================= */
+t_same('report schema is versioned', 'naab-syscheck.report/2', $report['schema']);
+t_same('numeric schema version', 2, $report['schema_version']);
+t_same('unique checks equal counted total', $summary['total'], $summary['unique_checks']);
+t_same('unique findings equal counted warnings plus criticals', $summary['warning'] + $summary['critical'], $summary['unique_findings']);
+t_same('emitted items equal counted plus referenced', $summary['emitted_total'], $summary['total'] + $summary['referenced_items']);
+
+$ids = [];
+$duplicateIds = [];
+$statusById = [];
+foreach (all_groups($report) as $group) {
+    if (isset($group['rows'])) {
+        t_fail('canonical schema has no legacy rows', $group['label']);
+    }
+    foreach (isset($group['items']) ? $group['items'] : [] as $item) {
+        if (isset($ids[$item['id']])) {
+            $duplicateIds[] = $item['id'];
+        }
+        $ids[$item['id']] = true;
+        $statusById[$item['id']] = $item['status'];
+    }
+}
+t_same('no duplicate diagnostic IDs', [], $duplicateIds);
+$referenceErrors = [];
+foreach (all_groups($report) as $group) {
+    foreach (isset($group['items']) ? $group['items'] : [] as $item) {
+        if (!empty($item['reference'])) {
+            if (!isset($statusById[$item['reference']])) {
+                $referenceErrors[] = $item['id'] . ' -> missing ' . $item['reference'];
+            } elseif ($statusById[$item['reference']] !== $item['status']) {
+                $referenceErrors[] = $item['id'] . ' status differs from ' . $item['reference'];
+            }
+        }
+    }
+}
+t_same('referenced views reuse the primary status', [], $referenceErrors);
+
+/* =========================================================================
+ * Directive-aware INI units
+ * ========================================================================= */
+function ini_ctx(array $values, $displayErrors = '0')
+{
+    $directives = [];
+    foreach ($values as $name => $value) {
+        $directives[$name] = ['global' => $value, 'local' => $value];
+    }
+    return ['php' => ['display_errors' => $displayErrors], 'php_config' => ['directives' => $directives]];
+}
+
+$gc = naab_ini_assess(ini_ctx(['session.gc_maxlifetime' => '21600']), 'session.gc_maxlifetime');
+t_true('gc_maxlifetime is seconds, not bytes', strpos($gc['display'], '21,600 seconds') !== false && strpos($gc['display'], 'KB') === false, $gc['display']);
+t_true('gc_maxlifetime has a readable duration', strpos($gc['display'], '6 hours') !== false, $gc['display']);
+t_same('gc_maxlifetime status uses seconds', 'good', $gc['status']);
+$opMem = naab_ini_assess(ini_ctx(['opcache.memory_consumption' => '256']), 'opcache.memory_consumption');
+t_same('opcache memory is formatted in MB', '256 MB', $opMem['display']);
+t_same('opcache 256 MB is good', 'good', $opMem['status']);
+$opInterned = naab_ini_assess(ini_ctx(['opcache.interned_strings_buffer' => '16']), 'opcache.interned_strings_buffer');
+t_same('interned strings buffer is formatted in MB', '16 MB', $opInterned['display']);
+$opFiles = naab_ini_assess(ini_ctx(['opcache.max_accelerated_files' => '20000']), 'opcache.max_accelerated_files');
+t_same('max_accelerated_files is a count', '20,000 entries', $opFiles['display']);
+t_true('max_accelerated_files is never converted to size', strpos($opFiles['display'], 'KB') === false && strpos($opFiles['display'], 'MB') === false);
+t_same('opcache 20000 files is good', 'good', $opFiles['status']);
+$wasted = naab_ini_assess(ini_ctx(['opcache.max_wasted_percentage' => '5']), 'opcache.max_wasted_percentage');
+t_same('percentage directive is formatted as percent', '5%', $wasted['display']);
+$socket = naab_ini_assess(ini_ctx(['default_socket_timeout' => '600']), 'default_socket_timeout');
+t_same('long socket timeout is informational', 'info', $socket['status']);
+t_true('socket timeout is formatted in seconds', strpos($socket['display'], '600 seconds') !== false, $socket['display']);
+$shortTag = naab_ini_assess(ini_ctx(['short_open_tag' => '1']), 'short_open_tag');
+t_same('short_open_tag is a preference, not a warning', 'info', $shortTag['status']);
+$htmlOff = naab_ini_assess(ini_ctx(['html_errors' => '1'], '0'), 'html_errors');
+t_same('html_errors is informational when display_errors is off', 'info', $htmlOff['status']);
+$htmlOn = naab_ini_assess(ini_ctx(['html_errors' => '1'], '1'), 'html_errors');
+t_same('html_errors warns only when errors are displayed', 'warning', $htmlOn['status']);
+$emptyDisplay = naab_ini_assess(ini_ctx(['display_errors' => '']), 'display_errors');
+t_same('empty display_errors has effective Off', 'Off', $emptyDisplay['display']);
+t_same('empty display_errors is not configured but not Unknown', 'not_configured', $emptyDisplay['availability']);
+t_same('effective Off display_errors is good', 'good', $emptyDisplay['status']);
+t_same('explicitly configured flag is preserved', naab_t('ui.no'), $emptyDisplay['details'][1]['value']);
+$secureHttp = naab_ini_assess(ini_ctx(['session.cookie_secure' => '0']), 'session.cookie_secure');
+t_same('cookie_secure is informational on plain HTTP', 'info', $secureHttp['status']);
+$unitMap = ['memory_limit' => 'bytes', 'post_max_size' => 'bytes', 'session.gc_maxlifetime' => 'seconds', 'opcache.memory_consumption' => 'megabytes', 'opcache.max_accelerated_files' => 'count'];
+$specs = naab_ini_specs();
+foreach ($unitMap as $directive => $unit) {
+    t_same('unit registry: ' . $directive, $unit, isset($specs[$directive]['unit']) ? $specs[$directive]['unit'] : null);
+}
+
+/* =========================================================================
+ * Extensions: aliases, version provenance and canonical counting
+ * ========================================================================= */
+t_same('ionCube aliases share one identity', naab_extension_identity('ionCube Loader'), naab_extension_identity('the ionCube PHP Loader'));
+t_same('ionCube identity is stable', 'ioncube loader', naab_extension_identity('the ionCube PHP Loader'));
+$extMeta = find_item($report, 'ext.openssl_version');
+t_true('linked library versions are labelled', $extMeta === null || $extMeta['version_kind'] === 'linked_library');
+$zendTotal = find_item($report, 'ext.loaded_zend');
+t_true('extension counters are consistent', $zendTotal !== null && (int) $zendTotal['value'] <= (int) find_item($report, 'ext.total')['value']);
+
+/* Regression fixture for this pass */
+$latestFixture = 'tests/fixtures/naab-syscheck-20261129-094158.json';
+t_true('latest production fixture exists', is_file($latestFixture));
+$latest = json_decode((string) @file_get_contents($latestFixture), true);
+t_true('latest production fixture is valid JSON', is_array($latest));
+if (is_array($latest)) {
+    t_same('fixture summary matches serialized items', $latest['summary']['total'], recount($latest)['total']);
+    $fixtureExt = [];
+    foreach ($latest['sections'] as $section) {
+        if ($section['id'] === 'php_extensions') {
+            foreach ($section['groups'] as $group) {
+                foreach (isset($group['items']) ? $group['items'] : [] as $item) {
+                    if (strpos($item['id'], 'ext.') === 0 && $item['cells'] !== null && !empty($item['cells'][1])) {
+                        $fixtureExt[] = $item;
+                    }
+                }
+            }
+        }
+    }
+    $fixtureIon = [];
+    foreach ($fixtureExt as $item) {
+        if (stripos($item['id'], 'ioncube') !== false) {
+            $fixtureIon[] = $item;
+        }
+    }
+    t_same('fixture reproduced the duplicate ionCube representation', 2, count($fixtureIon));
+    t_same('fixture identities merge to one', 1, count(array_unique(array_map('naab_extension_identity', array_map(function ($i) { return $i['label']; }, $fixtureIon)))));
+}
+
+/* =========================================================================
+ * Software parsing and lifecycle
+ * ========================================================================= */
+$maria = naab_parse_software_output('mysql', 'mysql  Ver 15.1 Distrib 10.6.22-MariaDB, for Linux (x86_64)\n');
+t_same('MariaDB distribution version is parsed', '10.6.22', $maria['version']);
+t_same('MariaDB product is identified', 'MariaDB', $maria['product']);
+t_same('client protocol version is separate', '15.1', $maria['utility_version']);
+t_same('distribution version kind', 'client_distribution', $maria['version_kind']);
+$mysqlOnly = naab_parse_software_output('mysql', 'mysql  Ver 15.1 for Linux on x86_64\n');
+t_true('bare client protocol is not asserted as server version', $mysqlOnly['version'] !== '15.1');
+t_same('bare client protocol is kept separate', '15.1', $mysqlOnly['utility_version']);
+$systemd = naab_parse_software_output('systemctl', "systemd 252 (252-46.el9_6.8)\n+PAM +AUDIT\n");
+t_same('systemd version is parsed from the systemd banner', '252', $systemd['version']);
+$phpLife = naab_lifecycle_assess('php', '8.3.36');
+t_same('PHP 8.3 is security-only', 'security', $phpLife['stage']);
+t_same('PHP 8.3 EOL date', '2027-12-31', $phpLife['eol']);
+$pyLife = naab_lifecycle_assess('python', '3.9.25');
+t_same('Python 3.9 is upstream EOL', 'eol', $pyLife['stage']);
+t_same('Python lifecycle source', 'https://devguide.python.org/versions/', $pyLife['source']);
+$nodeLife = naab_lifecycle_assess('node', '16.20.2');
+t_same('Node.js 16 is upstream EOL', 'eol', $nodeLife['stage']);
+t_same('Node lifecycle source', 'https://nodejs.org/en/about/previous-releases', $nodeLife['source']);
+t_same('unknown lifecycle branch stays unknown', 'unknown', naab_lifecycle_assess('python', '9.9.9')['stage']);
+t_same('PHP 8.2 is outside full support', 'security', naab_lifecycle_assess('php', '8.2.29')['stage']);
+
+/* Software section semantics from synthetic probe records */
+function software_section(array $items, $probesEnabled = true)
+{
+    $section = naab_build_software(['software' => [
+        'items' => $items,
+        'probes_enabled' => $probesEnabled,
+        'probe_available' => true,
+        'probe_reason' => 'available',
+    ]]);
+    return ['sections' => [$section]];
+}
+$apacheCtx = ['binary' => null, 'version' => '2.4.62', 'version_source' => 'request_metadata', 'product' => 'Apache HTTP Server', 'utility_version' => null, 'version_kind' => 'server_banner', 'probe' => ['ran' => false, 'reason' => 'request_metadata', 'exit' => null, 'timed_out' => false, 'banner' => null], 'metadata_only' => true, 'request_metadata' => 'Apache/2.4.62 (AlmaLinux)'];
+$apacheSec = software_section(['apache' => $apacheCtx]);
+$apacheItem = find_item($apacheSec, 'sw.apache');
+t_true('server metadata provenance stays visible', $apacheItem !== null && strpos($apacheItem['cells'][1], 'Request metadata') !== false);
+t_same('metadata-only version is informational, not Good', 'info', $apacheItem['status']);
+t_same('metadata version is retained', '2.4.62', $apacheItem['value']);
+
+$npmCtx = ['binary' => '/usr/bin/npm', 'version' => null, 'version_source' => null, 'product' => null, 'utility_version' => null, 'version_kind' => null, 'probe' => ['ran' => true, 'reason' => 'timeout', 'exit' => null, 'timed_out' => true, 'banner' => null], 'metadata_only' => false, 'request_metadata' => null];
+$npmItem = find_item(software_section(['npm' => $npmCtx]), 'sw.npm');
+t_same('timeout is not reported as absent', 'detected', $npmItem['availability']);
+t_same('timeout remains informational', 'info', $npmItem['status']);
+t_true('timeout reason and executable are preserved', $npmItem['details'][0]['value'] === naab_t('sw.reason.timeout') && strpos($npmItem['cells'][1], 'path hidden') !== false);
+
+$cronCtx = ['binary' => '/usr/bin/crontab', 'version' => null, 'version_source' => null, 'product' => null, 'utility_version' => null, 'version_kind' => null, 'probe' => ['ran' => true, 'reason' => 'exit_code', 'exit' => 1, 'timed_out' => false, 'banner' => null], 'metadata_only' => false, 'request_metadata' => null];
+$cronItem = find_item(software_section(['crontab' => $cronCtx]), 'sw.crontab');
+t_same('non-zero probe is Detected, version unavailable', 'detected', $cronItem['availability']);
+t_true('exit code is preserved', $cronItem['details'][1]['label'] === 'sw.exit_code' && $cronItem['details'][1]['value'] === '1');
+
+$node16Ctx = ['binary' => '/usr/bin/node', 'version' => '16.20.2', 'version_source' => 'command', 'product' => 'Node.js', 'utility_version' => null, 'version_kind' => 'utility_version', 'probe' => ['ran' => true, 'reason' => 'ok', 'exit' => 0, 'timed_out' => false, 'banner' => 'v16.20.2'], 'metadata_only' => false, 'request_metadata' => null];
+$nodeItem = find_item(software_section(['node' => $node16Ctx]), 'sw.node');
+t_same('EOL Node is a warning', 'warning', $nodeItem['status']);
+t_true('EOL is named in the state', strpos($nodeItem['cells'][3], 'ended') !== false);
+t_true('EOL date and source are in details', strpos(json_encode($nodeItem['details']), '2023-09-11') !== false && strpos(json_encode($nodeItem['details']), 'nodejs.org') !== false);
+
+$php83Ctx = ['binary' => '/usr/bin/php', 'version' => '8.3.36', 'version_source' => 'command', 'product' => null, 'utility_version' => null, 'version_kind' => 'utility_version', 'probe' => ['ran' => true, 'reason' => 'ok', 'exit' => 0, 'timed_out' => false, 'banner' => 'PHP 8.3.36'], 'metadata_only' => false, 'request_metadata' => null];
+$phpItem = find_item(software_section(['php_cli' => $php83Ctx]), 'sw.php_cli');
+t_same('PHP 8.3 is security-only, not Good', 'info', $phpItem['status']);
+t_true('PHP security-only state is visible', strpos($phpItem['cells'][3], 'security') !== false);
+
+$missingItem = find_item(software_section(['ruby' => ['binary' => null, 'version' => null, 'version_source' => null, 'product' => null, 'utility_version' => null, 'version_kind' => null, 'probe' => ['ran' => false, 'reason' => 'not_found', 'exit' => null, 'timed_out' => false, 'banner' => null], 'metadata_only' => false, 'request_metadata' => null]]), 'sw.ruby');
+t_same('known absence is Not detected, not Unknown health', 'not_detected', $missingItem['availability']);
+t_same('known absence is informational', 'info', $missingItem['status']);
+
+/* Time provider semantics */
+function time_section($ntp)
+{
+    $ntp = array_merge([
+        'timesyncd_conf' => false, 'chrony_conf' => false, 'chrony_binary' => null,
+        'chrony_tracking' => null, 'chrony_synced' => null, 'ntp_conf' => false,
+        'synchronized' => null, 'marker_synced' => null, 'provider' => null,
+        'synced' => null, 'reason' => 'no_provider_evidence', 'clocksource' => null,
+    ], $ntp);
+    $section = naab_build_datetime(['datetime' => [
+        'php_time' => '2026-11-29 10:00:00', 'utc' => '2026-11-29 10:00:00',
+        'offset' => '+00:00', 'dst' => false, 'php_timezone' => 'UTC', 'os_timezone' => 'UTC',
+        'ntp' => $ntp,
+    ]]);
+    return ['sections' => [$section]];
+}
+$chronyItem = find_item(time_section(['chrony_binary' => '/usr/bin/chronyc', 'chrony_conf' => true, 'chrony_tracking' => 'Leap status : Normal', 'chrony_synced' => true, 'provider' => 'chrony', 'synced' => true, 'reason' => 'chrony_tracking_synced']), 'time.synchronized');
+t_same('chrony supplies synchronized state', naab_t('ui.yes'), $chronyItem['value']);
+t_true('chrony is named as provider', strpos(json_encode($chronyItem['details']), 'chrony') !== false);
+$unknownTime = find_item(time_section([]), 'time.synchronized');
+t_same('no provider evidence stays Unknown', 'unknown', $unknownTime['status']);
+t_same('missing systemd marker is not unsynchronized', naab_t('ui.unknown'), $unknownTime['value']);
+
+/* Other unit categories supported by the same registry */
+t_same('byte unit is explicit', '1024 (1 KB)', naab_ini_format_value('example_bytes', '1024', 'bytes'));
+t_same('percent unit is distinct', '75%', naab_ini_format_value('example_pct', '75', 'percent'));
+t_same('enum unit is preserved', 'Strict', naab_ini_format_value('example_enum', 'Strict', 'enum'));
+t_same('string unit is preserved', 'UTC', naab_ini_format_value('example_string', 'UTC', 'string'));
+t_same('kilobyte unit is distinct', '512 KB', naab_ini_format_value('example_kb', '512', 'kilobytes'));
+t_same('millisecond unit is distinct', '1,500 ms', naab_ini_format_value('example_ms', '1500', 'milliseconds'));
+t_same('minute unit is distinct', '30 minutes', naab_ini_format_value('example_min', '30', 'minutes'));
+t_true('bitmask unit is human readable', strpos(naab_ini_format_value('error_reporting', (string) E_ALL, 'bitmask'), 'E_ALL') !== false);
+$pathIni = naab_ini_assess(ini_ctx(['session.save_path' => '/var/lib/php/sessions']), 'session.save_path');
+t_same('path directive value is masked', naab_t('ui.hidden_path'), $pathIni['display']);
+t_same('path directive raw value is masked', naab_t('ui.hidden_path'), $pathIni['raw']);
+t_same('path directive availability is available', 'available', $pathIni['availability']);
+$override = naab_ini_assess(['php' => ['display_errors' => '0'], 'php_config' => ['directives' => ['display_errors' => ['global' => '0', 'local' => '1']]]], 'display_errors');
+t_same('runtime override is reported', naab_t('ui.yes'), $override['details'][2]['value']);
+
+/* Chrony parsing */
+t_same('chrony tracking confirms synchronization', true, naab_parse_chrony_tracking("Reference ID : 1A2B3C4D (time.example)\nLeap status : Normal\n"));
+t_same('chrony tracking reports lack of synchronization', false, naab_parse_chrony_tracking("Leap status : Not synchronised\n"));
+t_same('chrony without leap status stays unknown', null, naab_parse_chrony_tracking("Reference ID : 00000000\n"));
+
+/* Absence must not be reported as Unknown health */
+$notDetected = null;
+foreach (find_section($report, 'software')['groups'] as $group) {
+    foreach ($group['items'] as $item) {
+        if ($item['availability'] === 'not_detected') {
+            $notDetected = $item;
+            break 2;
+        }
+    }
+}
+t_true('known software absence is informational', $notDetected === null || $notDetected['status'] === 'info');
+$notInstalled = find_item($report, 'db.pdo_pgsql');
+t_true('known driver absence is not Unknown health', $notInstalled === null || $notInstalled['status'] === 'info');
+
+/* Security context and time provider */
+$processLabel = find_item($report, 'sec.process_label');
+t_true('process label is never presented as SELinux', $processLabel === null || strpos(strtolower((string) $processLabel['desc']), 'selinux') === false || $processLabel['desc'] === 'desc.process_label_unclassified');
+$sync = find_item($report, 'time.synchronized');
+t_true('time sync names its provider', $sync === null || $sync['source'] !== '/run/systemd/timesync/synchronized' || $sync['value'] === naab_t('ui.unknown'));
+
+/* Localization completeness for newly added keys */
+$newKeys = [
+    'ini.group.limits', 'ini.type.size', 'sw.state_version', 'perm.effective_access',
+    'storage.mount_point', 'net.request_host', 'hw.host_cores', 'desc.int_size',
+    'desc.cpu_time_cumulative', 'desc.hsts_not_observable', 'env.none_container',
+    'settings.sensitive_paths_warning', 'rec.perm_writable_risk',
+    'sec.apparmor_enabled', 'sec.apparmor_disabled', 'group.ext_empty',
+    'sw.litespeed', 'sw.reason.spawn_failed', 'ui.collector_failed', 'desc.collector_failed',
+];
+$dict = naab_dictionary();
+foreach ($newKeys as $key) {
+    t_true('translation present: ' . $key, isset($dict[$key][0]) && isset($dict[$key][1]) && $dict[$key][0] !== '' && $dict[$key][1] !== '');
+}
+
+/* Security & accuracy regression tests added in review */
+list($validIps, $invalidIps) = naab_parse_ip_list("10.0.0.0/abc\n10.0.0.0/\n10.0.0.0/33\n2001:db8::/32\n192.168.1.10");
+t_same('valid IPs/CIDRs accepted', ['2001:db8::/32', '192.168.1.10'], $validIps);
+t_same('malformed CIDRs rejected', ['10.0.0.0/abc', '10.0.0.0/', '10.0.0.0/33'], $invalidIps);
+t_same('malformed CIDR never matches', false, naab_ip_in_cidr('1.2.3.4', '10.0.0.0/abc'));
+
+$origServer = $_SERVER;
+$origProxies = $GLOBALS['NAAB_CONFIG']['trusted_proxies'];
+$GLOBALS['NAAB_CONFIG']['trusted_proxies'] = ['10.0.0.1', '10.0.0.2'];
+$_SERVER['REMOTE_ADDR'] = '10.0.0.2';
+$_SERVER['HTTP_X_FORWARDED_FOR'] = '203.0.113.5, 10.0.0.1';
+t_same('multi-hop trusted proxy resolves real client IP', '203.0.113.5', naab_client_ip());
+$_SERVER['HTTP_X_FORWARDED_PROTO'] = 'https';
+$httpsCtx = naab_https_context();
+t_same('trusted proxy HTTPS detected', true, $httpsCtx['https']);
+$netProxy = naab_collect_network();
+t_same('scheme matches trusted proxy HTTPS', 'https', $netProxy['scheme']);
+$GLOBALS['NAAB_CONFIG']['trusted_proxies'] = $origProxies;
+$_SERVER = $origServer;
+
+$pathConfigSec = naab_build_php_config(['php' => ['display_errors' => '0'], 'php_config' => ['directives' => [
+    'session.save_path' => ['global' => '/var/lib/php/sessions', 'local' => '/var/lib/php/sessions'],
+    'include_path' => ['global' => '.:/usr/share/php', 'local' => '.:/var/www/lib'],
+]]]);
+$sessIniItem = find_item(['sections' => [$pathConfigSec]], 'ini.session.save_path');
+$incIniItem = find_item(['sections' => [$pathConfigSec]], 'ini.include_path');
+t_same('identical masked path INI is not marked overridden', false, $sessIniItem['overridden']);
+t_same('differing masked path INI is marked overridden', true, $incIniItem['overridden']);
+
+$nullCtx = [
+    'os' => null, 'hardware' => null, 'memory' => null, 'storage' => null,
+    'network' => null, 'web' => null, 'php' => null, 'extensions' => null,
+    'php_config' => null, 'database' => null, 'software' => null, 'cache' => null,
+    'security' => null, 'permissions' => null, 'datetime' => null, 'advanced' => null,
+    'errors' => [['collector' => 'hardware', 'error' => 'collector_failed']],
+];
+$nullSections = [
+    naab_build_overview($nullCtx), naab_build_hardware($nullCtx), naab_build_os($nullCtx),
+    naab_build_memory($nullCtx), naab_build_storage($nullCtx), naab_build_network($nullCtx),
+    naab_build_web($nullCtx), naab_build_php_runtime($nullCtx), naab_build_extensions($nullCtx),
+    naab_build_software($nullCtx), naab_build_database($nullCtx), naab_build_cache($nullCtx),
+    naab_build_security($nullCtx), naab_build_permissions($nullCtx), naab_build_datetime($nullCtx),
+    naab_build_advanced($nullCtx),
+];
+t_same('all builders tolerate null collector context', 16, count($nullSections));
+t_same('php_timezone matches date_default_timezone_get()', @date_default_timezone_get(), naab_collect_datetime()['php_timezone']);
+
+echo "\nRESULT: $pass passed, $fail failed\n";
+if ($fail > 0) {
+    echo "Failures:\n";
+    foreach ($failures as $failure) {
+        echo ' - ' . $failure . "\n";
+    }
+    exit(1);
+}
+exit(0);
