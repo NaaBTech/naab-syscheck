@@ -16,8 +16,7 @@ It is intended for maintainers, reviewers and security auditors.
 - Collection, rendering, authentication and storage are separate layers.
 - Every collector is independent and error-isolated.
 - Missing information is reported as **Unknown**, never fabricated.
-- The interface defaults to **English / LTR** and a professional dark theme.
-- Persian / RTL is a first-class alternative, not a translation afterthought.
+- The interface is **English / LTR** with a professional dark theme and embedded NaaB Tech monogram branding.
 
 ---
 
@@ -33,34 +32,33 @@ Development sources live in `src/` as PHP bodies (no opening `<?php` tag).
 | `02_storage.php` | `NaabStore`: private directory resolution, state validation, atomic persistence |
 | `02_core.php` | Status model, configuration merge, formatting, redaction, file/command helpers, sessions, CSRF, headers, throttling, `NaabAuth` |
 | `03_collectors_system.php` | OS/container/virtualization, hardware, memory, storage, network collectors |
-| `03_i18n.php` | Persian/English dictionary (`[fa, en]` tuples) |
+| `03_i18n.php` | Embedded English UI labels and diagnostic descriptions |
 | `03_lifecycle.php` | Offline, date-stamped upstream lifecycle registry for PHP, Python and Node.js |
 | `04_collectors_php.php` | Web server, PHP runtime, extensions, INI, database, software, cache, security, permissions, time, advanced collectors |
 | `05_report_core.php` | Report assembly; overview, hardware, OS, memory, storage, network, web sections |
 | `06_report_php.php` | PHP runtime/extensions/INI, software, database, cache, security, permissions, time, advanced sections |
-| `06b_css.php` | The complete dark theme, responsive rules and print stylesheet |
-| `07_render.php` | SVG icons, HTML renderer, dashboard, setup, login, settings, error/print views |
+| `06b_css.php` | The complete dark theme, collapsible sections, responsive rules and print stylesheet |
+| `07_render.php` | NaaB SVG logo/favicon, UI icons, HTML renderer, dashboard, setup, login, settings, error/print views |
 | `08_js.php` | Embedded client script and the bootstrap/router (`naab_dispatch`, handlers, CLI) |
 
-Build commands:
+Build command:
 
 ```bash
-php build.php          # production file only
-php build.php --dev    # production + dev/naab-syscheck-dev.php (identical)
+php build.php          # builds naab-syscheck.php
 ```
 
-`build.php` performs no credential injection. The development build is byte-for-byte
-the same application; there is **no demo password or debug endpoint**. Tests create
-their own installation over HTTP. The production file starts uninitialized and shows
-the setup wizard on first visit.
+`build.php` performs no credential injection. The production file starts
+uninitialized and shows the setup wizard on first visit.
 
-`tools/check.php` loads the source in a no-boot mode to build a report and render
-every page in both languages. `tools/http-test.sh` runs the HTTP/security suite
-against a local `php -S` server. `tests/report-regression.php` asserts report
-consistency, units, lifecycle, provenance, aliases, references and the schema
-contract; `tests/report-invariant.php` independently validates a serialized
-export; `tools/cli-report-check.sh` produces a real CLI export through private
-storage and runs that invariant.
+`tools/check.php` loads `naab-syscheck.php` in no-boot mode (`NAAB_SYSCHECK_NO_BOOT`)
+to build a report, render every page, and verify labels, brand assets, and
+default collapsed/expanded section state. `tools/http-test.sh` runs the
+HTTP/security suite against an isolated temporary copy served via `php -S`.
+`tests/report-regression.php` asserts report consistency, units, lifecycle,
+provenance, aliases, references, UI contracts, and schema invariants;
+`tests/report-invariant.php` independently validates a serialized export;
+`tools/cli-report-check.sh` produces a real CLI export through private storage
+and runs that invariant.
 
 ---
 
@@ -68,15 +66,14 @@ storage and runs that invariant.
 
 ```
 naab_bootstrap($config)
-  ├─ normalize configuration, set language
+  ├─ normalize configuration
   ├─ CLI? → --report / --storage helpers, exit
   ├─ generate CSP nonce, send security headers, start output buffer
   └─ naab_dispatch($config, $nonce)
-       ├─ start hardened session (or stop with error page)
        ├─ NaabStore::init()                no → storage error page, stop
        ├─ corrupt existing state           → storage error page, stop
        ├─ merge persisted settings over file defaults
-       ├─ resolve language: ?lang > session > NAAB_LANG cookie > stored default
+       ├─ start hardened session (or stop with error page)
        ├─ IP allowlist check               no → 403, stop
        ├─ not initialized?
        │    ├─ POST setup with CSRF        → validate, hash, initialize, session, 303
@@ -107,7 +104,6 @@ Nothing is cached server-side; each dashboard refresh is a new snapshot.
 
 ```php
 $NAAB_SYSCHECK_CONFIG = [
-    'language'             => 'en',
     'allowed_ips'          => [],
     'trusted_proxies'      => [],
     'command_probes'       => false,
@@ -120,21 +116,15 @@ $NAAB_SYSCHECK_CONFIG = [
 
 There is deliberately no password hash. `naab_config_load()` normalizes file
 values and clamps ranges. After setup, persisted settings merge over the file
-defaults (`naab_config_with_settings()`); allowed persisted keys are language,
-IP allowlist, trusted proxies, probes, sensitive paths and idle timeout.
+defaults (`naab_config_with_settings()`); allowed persisted keys are IP allowlist,
+trusted proxies, probes, sensitive paths and idle timeout.
 
 The Settings page submits all values in one POST. `naab_settings_from_post()`
-validates the language, clamps the timeout to 300–86400 seconds, parses IP lists,
-and returns invalid entries for display. `NaabStore::updateSettings()` re-reads
-the current state under the exclusive state lock before persisting the normalized
-array, so it cannot overwrite a concurrent password change. Login
-attempt/lockout limits remain file-level defaults and are intentionally not
-exposed as an ordinary setting.
-
-Language resolution order is explicit `?lang`, session choice, one-year
-`NAAB_LANG` cookie, then the stored default. The cookie is `HttpOnly`, `SameSite=Lax`
-and `Secure` on HTTPS. No `Accept-Language` detection is performed; a fresh
-installation is English.
+clamps the timeout to 300–86400 seconds, parses IP lists, and returns invalid
+entries for display. `NaabStore::updateSettings()` re-reads the current state
+under the exclusive state lock before persisting the normalized array, so it
+cannot overwrite a concurrent password change. Login attempt/lockout limits remain
+file-level defaults and are intentionally not exposed as an ordinary setting.
 
 ---
 
@@ -578,30 +568,34 @@ and database credentials are never part of a report.
   success/warning/critical colors;
 - system font stack only; monospace is limited to values where it aids reading,
   not used as the page aesthetic;
-- responsive metric grid, summary stats, cards, tables, navigation, forms,
-  settings, authentication pages and dialogs;
-- a complete RTL mode driven by `dir="rtl"` and logical properties/flex alignment;
+- responsive metric grid, summary stats, cards, collapsible section accordions,
+  tables, navigation, forms, settings, authentication pages and dialogs;
 - a print stylesheet that switches to a light palette, hides navigation/controls,
-  avoids page breaks inside sections and prints metric cards on white.
+  expands all sections/details, avoids page breaks inside sections and prints
+  metric cards on white.
 
-`07_render.php` provides the SVG icon set and page shells:
+`07_render.php` provides the NaaB Tech monogram SVG mark, inline SVG data-URI
+favicon (`img-src 'self' data:`), UI SVG icon set, and page shells:
 
 - **setup** — welcome, password + confirmation, show/hide, strength meter,
   one-time notice and deployment reminder;
-- **login** — single password, show/hide, recovery disclosure, language switch;
-- **dashboard** — top bar, section navigation, snapshot hero, summary tiles,
-  metric cards, search/filter tools, section tables, details;
+- **login** — single password, show/hide, recovery disclosure;
+- **dashboard** — top bar with NaaB brand mark, section navigation, snapshot hero,
+  summary tiles, metric cards, search/filter tools, section accordions (Overview
+  open by default, others collapsed until clicked/navigated/filtered), details;
 - **settings** — general, security/access, diagnostics, account password and
   storage information cards;
 - **storage error** — explains that secure storage is unavailable without
   revealing the exact private path;
-- **print/view** — a script-free report layout.
+- **print/view** — an expanded, script-free report layout.
 
 `08_js.php` provides small progressive enhancements: clipboard copy with a
-legacy fallback and timeout, full-text filtering across `data-search` text,
-issues-only filtering, expand/collapse all, password visibility toggles and a
-strength meter. The application remains readable without JavaScript; only the
-convenience controls depend on it.
+legacy fallback and timeout, collapsible section toggles and sidebar jump
+auto-expansion, full-text filtering across `data-search` text, issues-only
+filtering (auto-expanding matching sections and restoring state when cleared),
+expand/collapse all sections and details, password visibility toggles and a
+strength meter. Without JavaScript (`html:not(.has-js)`), all sections stay
+expanded and readable.
 
 ---
 
@@ -642,20 +636,20 @@ No PHP 8-only function is required. `mbstring`, `posix`, `curl`, `openssl`,
 fallback. `json` is required by the report/export design and is bundled in every
 supported PHP build in practice.
 
-Executed for this delivery: PHP **7.4.33, 8.0.25, 8.1.27, 8.3.36, 8.4.27,
-8.5.12 and 8.6.0** in isolated Alpine roots; **PHP 8.2.12 on Windows 11**;
-**PHP 8.4.27 through Nginx 1.28.3 + PHP-FPM** over HTTP, direct local HTTPS and
-a TLS-terminating reverse proxy; and **PHP 8.4.11 on Kali Linux/WSL2** through
-the built-in server and Apache 2.4 `mod_php` (Apache used the pre-final build).
-The 1.0.0 build passed 124/124 HTTP assertions on Windows, all seven Alpine
-versions and both Nginx/FPM HTTP and HTTPS. The 1.2.0 report-accuracy build was
-re-executed on Windows PHP 8.2.12 (128/128 HTTP, 310/310 report consistency) and
-Linux PHP 8.4.11 (310/310 report consistency, real CLI export with schema 2
-invariant); the older version matrix was not re-run for 1.2.0. AlmaLinux, Ubuntu LTS, Debian
-stable, LiteSpeed, IIS, Caddy, Docker/Podman/LXC/Kubernetes, production
-certificate/CDN handling and print-to-PDF output were not executed and remain
-code-review or partial-validation claims. See `TEST-REPORT.md` for exact
-counts, commands and limitations.
+## 15. Verification suite
+
+Reproducible local checks included in the repository:
+
+- `php build.php && php -l naab-syscheck.php`
+- `php tools/check.php` — verifies report build, all labels, HTML pages, brand assets and default collapsed section state
+- `php tests/report-regression.php` — verifies schema v2 invariants, units, lifecycle, redaction, path masking, UI layout and collector edge cases
+- `bash tools/cli-report-check.sh` — CLI `--storage` and `--report` validated against `tests/report-invariant.php`
+- `bash tools/http-test.sh` — HTTP/security end-to-end suite against a local `php -S` instance
+
+AlmaLinux, Ubuntu LTS, Debian stable, LiteSpeed, IIS, Caddy, live
+Docker/Podman/LXC/Kubernetes environments, production TLS certificates/CDN and
+print-to-PDF rendering should be verified in their target deployment
+environment when applicable.
 
 Two final-gate fixes are reflected in this source: the PHP 8.6 nonce uses
 `bin2hex(random_bytes(16))` instead of `base_convert()` on 96 bits, and private

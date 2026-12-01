@@ -32,7 +32,6 @@ function naab_config_load(array $raw)
     $defaults = [
         'allowed_ips'           => [],
         'trusted_proxies'       => [],
-        'language'              => 'en',
         'command_probes'        => false,
         'show_sensitive_paths'  => false,
         'session_idle_timeout'  => 1800,
@@ -44,7 +43,6 @@ function naab_config_load(array $raw)
 
     $config['allowed_ips']          = is_array($config['allowed_ips']) ? array_values($config['allowed_ips']) : [];
     $config['trusted_proxies']      = is_array($config['trusted_proxies']) ? array_values($config['trusted_proxies']) : [];
-    $config['language']             = in_array($config['language'], ['fa', 'en'], true) ? $config['language'] : 'en';
     $config['command_probes']       = (bool) $config['command_probes'];
     $config['show_sensitive_paths'] = (bool) $config['show_sensitive_paths'];
     $config['session_idle_timeout'] = max(60, (int) $config['session_idle_timeout']);
@@ -62,7 +60,7 @@ function naab_config($key, $default = null)
 /** Merge persisted settings (from private storage) over file defaults. */
 function naab_config_with_settings(array $raw, array $settings)
 {
-    $allowed = ['language', 'allowed_ips', 'trusted_proxies', 'command_probes', 'show_sensitive_paths', 'session_idle_timeout'];
+    $allowed = ['allowed_ips', 'trusted_proxies', 'command_probes', 'show_sensitive_paths', 'session_idle_timeout'];
     foreach ($allowed as $key) {
         if (array_key_exists($key, $settings)) {
             $raw[$key] = $settings[$key];
@@ -75,8 +73,7 @@ function naab_config_with_settings(array $raw, array $settings)
 function naab_settings_from_post(array $input, array $base)
 {
     $settings = $base;
-    $settings['language'] = isset($input['language']) && in_array($input['language'], ['fa', 'en'], true)
-        ? $input['language'] : $base['language'];
+    unset($settings['language']);
     $timeout = isset($input['session_idle_timeout']) ? (int) $input['session_idle_timeout'] : (int) $base['session_idle_timeout'];
     $settings['session_idle_timeout'] = max(300, min(86400, $timeout));
     $settings['command_probes'] = !empty($input['command_probes']);
@@ -126,26 +123,6 @@ function naab_parse_ip_list($text)
     return [$valid, $invalid];
 }
 
-/** Persist the visitor's language choice and return it. */
-function naab_set_language($lang)
-{
-    if (!in_array($lang, ['fa', 'en'], true)) {
-        return false;
-    }
-    $_SESSION['naab_lang'] = $lang;
-    $GLOBALS['NAAB_LANG'] = $lang;
-    if (!headers_sent()) {
-        setcookie('NAAB_LANG', $lang, [
-            'expires'  => time() + 31536000,
-            'path'     => '/',
-            'secure'   => naab_is_https(),
-            'httponly' => true,
-            'samesite' => 'Lax',
-        ]);
-    }
-    return true;
-}
-
 /* ---------------------------------------------------------------------------
  * Output escaping / small formatting helpers
  * -------------------------------------------------------------------------*/
@@ -158,16 +135,12 @@ function naab_e($value)
 function naab_t($key, $fallback = null)
 {
     static $cache = [];
-    $lang = isset($GLOBALS['NAAB_LANG']) ? $GLOBALS['NAAB_LANG'] : 'en';
-    $cacheKey = $lang . '|' . $key;
-    if (isset($cache[$cacheKey])) {
-        return $cache[$cacheKey];
+    if (isset($cache[$key])) {
+        return $cache[$key];
     }
     $dict = naab_dictionary();
-    $index = $lang === 'fa' ? 0 : 1;
-    $out = null;
-    if (isset($dict[$key]) && isset($dict[$key][$index])) {
-        $out = $dict[$key][$index];
+    if (isset($dict[$key]) && is_string($dict[$key])) {
+        $out = $dict[$key];
     } elseif ($fallback !== null) {
         $out = $fallback;
     } else {
@@ -178,7 +151,7 @@ function naab_t($key, $fallback = null)
         }
         $out = ucwords(str_replace(['_', '-'], ' ', $short));
     }
-    $cache[$cacheKey] = $out;
+    $cache[$key] = $out;
     return $out;
 }
 

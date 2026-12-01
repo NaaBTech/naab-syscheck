@@ -11,9 +11,8 @@ function naab_label($key)
     if ($dict === null) {
         $dict = naab_dictionary();
     }
-    if (isset($dict[$key])) {
-        $lang = isset($GLOBALS['NAAB_LANG']) ? $GLOBALS['NAAB_LANG'] : 'en';
-        return isset($dict[$key][$lang === 'fa' ? 0 : 1]) ? $dict[$key][$lang === 'fa' ? 0 : 1] : $dict[$key][1];
+    if (isset($dict[$key]) && is_string($dict[$key])) {
+        return $dict[$key];
     }
     return (string) $key;
 }
@@ -69,6 +68,44 @@ function naab_icon($name, $class = 'icon')
     ];
     $body = isset($icons[$name]) ? $icons[$name] : $icons['info'];
     return '<svg class="' . naab_e($class) . '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">' . $body . '</svg>';
+}
+
+function naab_brand_path()
+{
+    return 'M718.00,831.00C810.85,827.02 872.65,811.82 918.19,781.77C927.91,775.36 933.45,770.69 944.51,759.58C961.06,742.95 969.66,731.28 978.45,713.50C990.79,688.56 995.98,666.11 995.99,637.68C996.00,610.56 991.01,587.94 980.07,565.50C961.38,527.19 927.23,498.67 881.21,482.94C874.45,480.63 869.06,478.33 869.22,477.83C869.39,477.33 874.14,474.93 879.77,472.50C932.52,449.78 965.19,410.58 973.13,360.50C974.88,349.46 974.62,327.59 972.59,315.50C966.24,277.56 943.17,242.90 910.00,221.45C872.07,196.93 834.19,185.25 775.00,179.83C759.69,178.43 643.81,177.85 642.49,179.17C641.92,179.75 627.76,232.08 605.46,316.00C598.26,343.10 595.80,352.34 583.44,398.62C577.70,420.14 573.00,438.03 573.00,438.37C573.00,438.72 540.61,439.00 501.03,439.00L429.05,439.00L427.38,435.75C426.46,433.96 420.22,422.82 413.51,411.00C406.80,399.18 380.91,353.50 355.97,309.50C331.03,265.50 305.63,220.72 299.53,210.00L288.42,190.50L227.46,190.24C159.67,189.95 155.62,190.24 143.21,196.29C139.46,198.12 133.70,202.27 129.57,206.13C118.04,216.90 113.75,226.71 109.01,253.10C107.29,262.67 98.06,314.60 88.50,368.50C46.24,606.61 40.55,638.66 33.94,675.67L26.94,714.84L28.45,722.08C31.03,734.48 37.29,745.95 46.64,755.42C57.32,766.24 68.89,773.06 91.69,781.97C120.62,793.27 137.05,806.84 141.40,823.03C142.21,826.04 142.90,827.91 142.93,827.19C142.97,826.47 150.00,786.42 158.55,738.19C178.26,627.08 177.86,629.32 185.05,586.50C188.38,566.70 191.33,549.71 191.62,548.75C192.10,547.10 196.52,547.00 266.02,547.00L339.90,547.00L343.33,553.25C349.77,565.01 383.75,626.47 408.71,671.50C422.42,696.25 444.85,736.75 458.55,761.50C478.54,797.61 484.46,807.51 488.52,811.60C498.17,821.34 511.28,827.98 527.50,831.35C531.70,832.22 696.57,831.92 718.00,831.00ZM665.50,722.51C646.19,720.95 623.00,715.29 623.00,712.12C623.00,711.67 623.41,709.99 623.90,708.40C624.40,706.80 625.57,702.12 626.49,698.00C628.12,690.76 630.50,680.67 636.95,653.75C644.19,623.51 646.33,614.61 649.99,599.50C652.12,590.70 654.81,579.45 655.96,574.50C657.12,569.55 659.40,560.23 661.03,553.78C662.66,547.33 664.00,541.82 664.00,541.53C664.00,541.24 678.29,541.00 695.75,541.01C748.01,541.03 771.59,544.80 796.60,557.13C815.54,566.47 828.24,578.83 836.05,595.50C841.53,607.18 843.45,616.92 843.36,632.50C843.06,684.95 807.79,716.48 742.14,722.98C728.62,724.31 684.56,724.05 665.50,722.51ZM520.88,629.87C520.06,628.57 515.22,617.72 510.14,605.76C505.06,593.81 497.32,576.14 492.95,566.51C488.58,556.88 485.00,548.55 485.00,548.00C485.00,547.36 495.32,547.00 514.00,547.00C540.85,547.00 543.00,547.13 543.00,548.73C543.00,549.69 539.80,562.40 535.88,576.98C531.97,591.57 527.33,609.97 525.57,617.87C522.54,631.55 522.32,632.13 520.88,629.87ZM208.86,438.52C208.60,438.26 210.07,426.22 212.13,411.77C214.19,397.32 217.49,373.80 219.46,359.50C221.43,345.20 223.49,330.57 224.04,327.00C224.59,323.43 225.41,317.80 225.86,314.50L226.69,308.50L232.39,320.35C235.52,326.87 243.41,344.65 249.92,359.85C262.12,388.34 271.06,408.46 279.91,427.35C282.71,433.32 285.00,438.39 285.00,438.60C285.00,439.17 209.43,439.09 208.86,438.52ZM687.00,436.24C687.00,435.66 690.63,421.76 695.06,405.34C699.49,388.93 708.08,357.05 714.15,334.50C720.22,311.95 725.76,291.48 726.46,289.00L727.73,284.50L740.12,284.64C754.61,284.80 768.99,287.45 782.15,292.40C794.51,297.04 801.39,301.39 810.15,310.11C818.53,318.46 823.43,327.09 826.56,339.00C828.92,347.96 828.92,367.24 826.57,375.98C818.28,406.78 791.76,426.39 748.00,434.10C734.62,436.46 687.00,438.13 687.00,436.24Z';
+}
+
+function naab_logo_svg($idSuffix = 'brand')
+{
+    $gradId = 'naab-grad-' . preg_replace('/[^a-z0-9_-]/i', '', (string) $idSuffix);
+    return '<svg class="naab-logo" viewBox="18 170 988 672" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">'
+        . '<defs><linearGradient id="' . $gradId . '" x1="0%" y1="0%" x2="100%" y2="100%">'
+        . '<stop offset="0%" stop-color="#92b4ff"/>'
+        . '<stop offset="55%" stop-color="#648ff0"/>'
+        . '<stop offset="100%" stop-color="#46b8c5"/>'
+        . '</linearGradient></defs>'
+        . '<path fill="url(#' . $gradId . ')" fill-rule="evenodd" d="' . naab_brand_path() . '"/>'
+        . '</svg>';
+}
+
+function naab_favicon_data_uri()
+{
+    static $uri = null;
+    if ($uri === null) {
+        $svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">'
+            . '<defs><linearGradient id="g" x1="0%" y1="0%" x2="100%" y2="100%">'
+            . '<stop offset="0%" stop-color="#92b4ff"/>'
+            . '<stop offset="55%" stop-color="#648ff0"/>'
+            . '<stop offset="100%" stop-color="#46b8c5"/>'
+            . '</linearGradient></defs>'
+            . '<rect width="1024" height="1024" rx="220" fill="#10141c"/>'
+            . '<rect x="24" y="24" width="976" height="976" rx="196" fill="#151b26" stroke="#303b4a" stroke-width="24"/>'
+            . '<g transform="translate(512 512) scale(0.76) translate(-512 -506)">'
+            . '<path fill="url(#g)" fill-rule="evenodd" d="' . naab_brand_path() . '"/>'
+            . '</g></svg>';
+        $uri = 'data:image/svg+xml,' . rawurlencode($svg);
+    }
+    return $uri;
 }
 
 function naab_csrf_field($csrf)
@@ -189,6 +226,11 @@ function naab_render_group(array $group, $print = false)
             if (!empty($item['rec'])) {
                 $searchParts[] = naab_recommendation_text($item['rec']);
             }
+            if (!empty($item['details']) && is_array($item['details'])) {
+                foreach ($item['details'] as $detail) {
+                    $searchParts[] = naab_label($detail['label']) . ' ' . $detail['value'];
+                }
+            }
             $searchBase = implode(' ', $searchParts);
             $html .= '<tr class="row" data-status="' . naab_e($item['status']) . '" data-search="' . naab_e(naab_lower($searchBase)) . '">';
             $isIni = (isset($group['type']) && $group['type'] === 'ini');
@@ -267,18 +309,36 @@ function naab_nav_dot(array $counts)
 function naab_render_section(array $section, $print = false)
 {
     $counts = naab_section_counts($section);
-    $html = '<section class="section" id="sec-' . naab_e($section['id']) . '" aria-labelledby="h-' . naab_e($section['id']) . '">';
-    $html .= '<div class="section-head"><span class="sec-icon">' . naab_icon($section['icon']) . '</span>';
-    $html .= '<h2 id="h-' . naab_e($section['id']) . '">' . naab_e(naab_label($section['label'])) . '</h2>';
-    $html .= '<div class="head-meta">';
+    $secId = naab_e($section['id']);
+    $isDefaultOpen = $print || $section['id'] === 'overview';
+    $cls = 'section' . ($isDefaultOpen ? '' : ' is-collapsed');
+    $html = '<section class="' . $cls . '" id="sec-' . $secId . '" aria-labelledby="h-' . $secId . '">';
+
+    $metaHtml = '<span class="head-meta">';
     if ($counts['critical'] > 0) {
-        $html .= '<span class="count-pill critical">' . $counts['critical'] . ' ' . naab_e(naab_label('ui.critical')) . '</span>';
+        $metaHtml .= '<span class="count-pill critical">' . $counts['critical'] . ' ' . naab_e(naab_label('ui.critical')) . '</span>';
     }
     if ($counts['warning'] > 0) {
-        $html .= '<span class="count-pill warning">' . $counts['warning'] . ' ' . naab_e(naab_label('ui.warning')) . '</span>';
+        $metaHtml .= '<span class="count-pill warning">' . $counts['warning'] . ' ' . naab_e(naab_label('ui.warning')) . '</span>';
     }
-    $html .= '<span class="count-pill">' . $counts['total'] . '</span>';
-    $html .= '</div></div>';
+    $metaHtml .= '<span class="count-pill">' . $counts['total'] . '</span>';
+    $metaHtml .= '</span>';
+
+    if ($print) {
+        $html .= '<div class="section-head section-head-static"><span class="sec-icon">' . naab_icon($section['icon']) . '</span>';
+        $html .= '<h2 id="h-' . $secId . '" class="sec-title">' . naab_e(naab_label($section['label'])) . '</h2>';
+        $html .= $metaHtml . '</div>';
+    } else {
+        $html .= '<div class="section-head"><h2 id="h-' . $secId . '" class="sec-heading">';
+        $html .= '<button type="button" class="section-toggle" aria-expanded="' . ($isDefaultOpen ? 'true' : 'false') . '" aria-controls="sec-body-' . $secId . '">';
+        $html .= '<span class="sec-icon">' . naab_icon($section['icon']) . '</span>';
+        $html .= '<span class="sec-title">' . naab_e(naab_label($section['label'])) . '</span>';
+        $html .= $metaHtml;
+        $html .= '<span class="sec-chevron" aria-hidden="true">' . naab_icon('chevron') . '</span>';
+        $html .= '</button></h2></div>';
+    }
+
+    $html .= '<div class="section-body" id="sec-body-' . $secId . '">';
 
     if (!empty($section['metrics'])) {
         $html .= '<div class="metric-grid">';
@@ -307,32 +367,41 @@ function naab_render_section(array $section, $print = false)
         $html .= '</div></div>';
     }
 
-    $html .= '</section>';
+    $html .= '</div></section>';
     return $html;
 }
 
-function naab_render_document_head($title, $nonce, $lang, $extraClass = '')
+function naab_render_document_head($title, $nonce, $extraClass = '', $withJsFlag = true)
 {
-    $dir = $lang === 'fa' ? 'rtl' : 'ltr';
-    $html = '<!doctype html><html lang="' . naab_e($lang) . '" dir="' . $dir . '"><head>';
+    $html = '<!doctype html><html lang="en" dir="ltr"><head>';
     $html .= '<meta charset="utf-8">';
     $html .= '<meta name="viewport" content="width=device-width, initial-scale=1">';
     $html .= '<meta name="robots" content="noindex,nofollow,noarchive">';
     $html .= '<meta name="color-scheme" content="dark">';
+    $html .= '<meta name="theme-color" content="#10141c">';
+    $html .= '<meta name="application-name" content="NaaB SysCheck">';
+    $html .= '<meta name="author" content="NaaB Tech">';
+    $html .= '<link rel="icon" type="image/svg+xml" href="' . naab_e(naab_favicon_data_uri()) . '">';
     $html .= '<title>' . naab_e($title) . '</title>';
     $html .= '<style nonce="' . naab_e($nonce) . '">' . naab_css() . '</style>';
+    if ($withJsFlag) {
+        $html .= '<script nonce="' . naab_e($nonce) . '">document.documentElement.classList.add(\'has-js\');</script>';
+    }
     $html .= '</head><body class="' . naab_e($extraClass) . '">';
     return $html;
 }
 
-function naab_render_actions($csrf, $lang, $print = false)
+function naab_render_footer_brand()
+{
+    return naab_e(naab_label('ui.footer'))
+        . ' · <a href="https://naabtech.ir" target="_blank" rel="noopener noreferrer">NaaB Tech</a>'
+        . ' · <a href="https://github.com/NaaBTech/naab-syscheck" target="_blank" rel="noopener noreferrer">GitHub</a>';
+}
+
+function naab_render_actions($csrf)
 {
     $self = naab_self_url();
     $html = '<div class="top-actions">';
-    $html .= '<div class="lang" role="group" aria-label="' . naab_e(naab_label('ui.language')) . '">';
-    $html .= '<a href="' . naab_e($self . '?lang=fa') . '" aria-current="' . ($lang === 'fa' ? 'true' : 'false') . '">FA</a>';
-    $html .= '<a href="' . naab_e($self . '?lang=en') . '" aria-current="' . ($lang === 'en' ? 'true' : 'false') . '">EN</a>';
-    $html .= '</div>';
 
     $html .= '<a class="btn" href="' . naab_e($self . '?view=settings') . '" title="' . naab_e(naab_label('ui.settings')) . '" aria-label="' . naab_e(naab_label('ui.settings')) . '">' . naab_icon('sliders') . '<span class="lbl">' . naab_e(naab_label('ui.settings')) . '</span></a>';
 
@@ -354,17 +423,16 @@ function naab_render_actions($csrf, $lang, $print = false)
 
 function naab_render_dashboard(array $report, $csrf, $nonce, $print = false)
 {
-    $lang = $GLOBALS['NAAB_LANG'];
     $summary = $report['summary'];
     $env = $report['environment'];
 
-    $html = naab_render_document_head('NaaB SysCheck — ' . naab_label($print ? 'ui.report' : 'ui.dashboard'), $nonce, $lang, $print ? 'print-view' : '');
+    $html = naab_render_document_head('NaaB SysCheck — ' . naab_label($print ? 'ui.report' : 'ui.dashboard'), $nonce, $print ? 'print-view' : '', !$print);
 
     if (!$print) {
         $html .= '<a class="skip" href="#main">' . naab_e(naab_label('ui.skip')) . '</a>';
         $html .= '<header class="topbar"><div class="topbar-in">';
-        $html .= '<div class="brand"><span class="brand-mark">' . naab_icon('shield') . '</span><div><div class="brand-name">' . naab_e(naab_label('app.name')) . '</div><div class="brand-sub">' . naab_e(naab_label('app.tagline')) . '</div></div></div>';
-        $html .= naab_render_actions($csrf, $lang);
+        $html .= '<div class="brand"><span class="brand-mark">' . naab_logo_svg('topbar') . '</span><div><div class="brand-name">' . naab_e(naab_label('app.name')) . '</div><div class="brand-sub">' . naab_e(naab_label('app.tagline')) . '</div></div></div>';
+        $html .= naab_render_actions($csrf);
         $html .= '</div></header>';
     } else {
         $html .= '<main class="shell print-shell">';
@@ -425,6 +493,7 @@ function naab_render_dashboard(array $report, $csrf, $nonce, $print = false)
         $html .= '<div class="toolbar">';
         $html .= '<label class="search">' . naab_icon('search') . '<span class="sr-only">' . naab_e(naab_label('ui.search')) . '</span><input id="diagnostic-search" type="search" autocomplete="off" placeholder="' . naab_e(naab_label('ui.search_placeholder')) . '"></label>';
         $html .= '<label class="toggle"><input type="checkbox" id="issues-only">' . naab_e(naab_label('ui.issues_only')) . '</label>';
+        $html .= '<button type="button" class="btn" id="toggle-sections" data-label-expand="' . naab_e(naab_label('ui.expand_sections')) . '" data-label-collapse="' . naab_e(naab_label('ui.collapse_sections')) . '">' . naab_icon('layers') . '<span>' . naab_e(naab_label('ui.expand_sections')) . '</span></button>';
         $html .= '<button type="button" class="btn" id="expand-all" data-label-expand="' . naab_e(naab_label('ui.expand_all')) . '" data-label-collapse="' . naab_e(naab_label('ui.collapse_all')) . '">' . naab_icon('chevron') . '<span>' . naab_e(naab_label('ui.expand_all')) . '</span></button>';
         $html .= '<span class="result-count" id="result-count" aria-live="polite"></span>';
         $html .= '</div>';
@@ -443,7 +512,7 @@ function naab_render_dashboard(array $report, $csrf, $nonce, $print = false)
 
     if (!$print) {
         $html .= '</div>';
-        $html .= '<footer class="page-foot"><span>' . naab_e(naab_label('ui.footer')) . '</span><span>' . naab_e(naab_label('ui.snapshot')) . ' · v' . naab_e($report['app_version']) . '</span></footer>';
+        $html .= '<footer class="page-foot"><span>' . naab_render_footer_brand() . '</span><span>' . naab_e(naab_label('ui.snapshot')) . ' · v' . naab_e($report['app_version']) . '</span></footer>';
     } else {
         $html .= '</main>';
     }
@@ -459,20 +528,15 @@ function naab_render_dashboard(array $report, $csrf, $nonce, $print = false)
  * Authentication / setup / error pages
  * -------------------------------------------------------------------------*/
 
-function naab_render_auth_layout($title, $nonce, $contentHtml, $lang)
+function naab_render_auth_layout($title, $nonce, $contentHtml)
 {
-    $self = naab_self_url();
-    $html = naab_render_document_head($title, $nonce, $lang, 'auth-body');
+    $html = naab_render_document_head($title, $nonce, 'auth-body', false);
     $html .= '<div class="auth-wrap">';
-    $html .= '<div class="auth-lang"><div class="lang" role="group" aria-label="' . naab_e(naab_label('ui.language')) . '">';
-    $html .= '<a href="' . naab_e($self . '?lang=fa') . '" aria-current="' . ($lang === 'fa' ? 'true' : 'false') . '">FA</a>';
-    $html .= '<a href="' . naab_e($self . '?lang=en') . '" aria-current="' . ($lang === 'en' ? 'true' : 'false') . '">EN</a>';
-    $html .= '</div></div>';
     $html .= '<div class="auth-card">';
-    $html .= '<div class="auth-brand"><span class="brand-mark">' . naab_icon('shield') . '</span><div><h1>' . naab_e(naab_label('app.name')) . '</h1><p>' . naab_e(naab_label('app.tagline')) . '</p></div></div>';
+    $html .= '<div class="auth-brand"><span class="brand-mark">' . naab_logo_svg('auth') . '</span><div><h1>' . naab_e(naab_label('app.name')) . '</h1><p>' . naab_e(naab_label('app.tagline')) . '</p></div></div>';
     $html .= $contentHtml;
     $html .= '</div>';
-    $html .= '<p class="auth-foot">' . naab_e(naab_label('ui.footer')) . '</p>';
+    $html .= '<p class="auth-foot">' . naab_render_footer_brand() . '</p>';
     $html .= '</div>';
     $html .= '<script nonce="' . naab_e($nonce) . '">' . naab_auth_js() . '</script>';
     $html .= '</body></html>';
@@ -481,7 +545,6 @@ function naab_render_auth_layout($title, $nonce, $contentHtml, $lang)
 
 function naab_render_login($csrf, $nonce, $errorKey = null, $lockedSeconds = 0)
 {
-    $lang = $GLOBALS['NAAB_LANG'];
     $content = '';
     if ($lockedSeconds > 0) {
         $content .= '<div class="alert error">' . naab_icon('lock') . '<span>' . naab_e(naab_label('ui.login_locked')) . ' ' . (int) $lockedSeconds . ' ' . naab_e(naab_label('ui.login_locked_wait')) . '</span></div>';
@@ -502,12 +565,11 @@ function naab_render_login($csrf, $nonce, $errorKey = null, $lockedSeconds = 0)
     $content .= '<li>' . naab_e(naab_label('login.recovery_step_2')) . '</li>';
     $content .= '<li>' . naab_e(naab_label('login.recovery_step_3')) . '</li>';
     $content .= '</ol><p>' . naab_e(naab_label('login.recovery_note')) . '</p></details>';
-    return naab_render_auth_layout(naab_label('ui.login'), $nonce, $content, $lang);
+    return naab_render_auth_layout(naab_label('ui.login'), $nonce, $content);
 }
 
 function naab_render_setup($csrf, $nonce, $errorKey = null)
 {
-    $lang = $GLOBALS['NAAB_LANG'];
     $content = '';
     if ($errorKey !== null) {
         $content .= '<div class="alert error">' . naab_icon('alert') . '<span>' . naab_e(naab_label($errorKey)) . '</span></div>';
@@ -535,21 +597,16 @@ function naab_render_setup($csrf, $nonce, $errorKey = null)
     $content .= '<li>' . naab_e(naab_label('login.recovery_step_2')) . '</li>';
     $content .= '<li>' . naab_e(naab_label('login.recovery_step_3')) . '</li>';
     $content .= '</ol><p>' . naab_e(naab_label('login.recovery_note')) . '</p></details>';
-    return naab_render_auth_layout(naab_label('setup.welcome'), $nonce, $content, $lang);
+    return naab_render_auth_layout(naab_label('setup.welcome'), $nonce, $content);
 }
 
 function naab_render_settings($csrf, $nonce, array $settings, array $messages = [])
 {
-    $lang = $GLOBALS['NAAB_LANG'];
     $self = naab_self_url();
-    $html = naab_render_document_head(naab_label('settings.title') . ' — ' . naab_label('app.name'), $nonce, $lang);
+    $html = naab_render_document_head(naab_label('settings.title') . ' — ' . naab_label('app.name'), $nonce, '', false);
     $html .= '<header class="topbar"><div class="topbar-in">';
-    $html .= '<div class="brand"><span class="brand-mark">' . naab_icon('shield') . '</span><div><div class="brand-name">' . naab_e(naab_label('app.name')) . '</div><div class="brand-sub">' . naab_e(naab_label('app.tagline')) . '</div></div></div>';
+    $html .= '<div class="brand"><span class="brand-mark">' . naab_logo_svg('settings') . '</span><div><div class="brand-name">' . naab_e(naab_label('app.name')) . '</div><div class="brand-sub">' . naab_e(naab_label('app.tagline')) . '</div></div></div>';
     $html .= '<div class="top-actions">';
-    $html .= '<div class="lang" role="group" aria-label="' . naab_e(naab_label('ui.language')) . '">';
-    $html .= '<a href="' . naab_e($self . '?view=settings&lang=fa') . '" aria-current="' . ($lang === 'fa' ? 'true' : 'false') . '">FA</a>';
-    $html .= '<a href="' . naab_e($self . '?view=settings&lang=en') . '" aria-current="' . ($lang === 'en' ? 'true' : 'false') . '">EN</a>';
-    $html .= '</div>';
     $html .= '<a class="btn" href="' . naab_e($self) . '">' . naab_icon('grid') . '<span class="lbl">' . naab_e(naab_label('ui.dashboard')) . '</span></a>';
     $html .= '<form class="inline" method="post" action="' . naab_e($self . '?action=logout') . '" data-confirm="' . naab_e(naab_label('ui.logout_confirm')) . '">' . naab_hidden_fields($csrf, 'logout');
     $html .= '<button class="btn btn-quiet" type="submit">' . naab_icon('logout') . '<span class="lbl">' . naab_e(naab_label('ui.logout')) . '</span></button></form>';
@@ -573,15 +630,10 @@ function naab_render_settings($csrf, $nonce, array $settings, array $messages = 
 
     $html .= '<section class="settings-card"><h2>' . naab_icon('globe') . naab_e(naab_label('settings.general')) . '</h2>';
     $html .= '<p class="card-desc">' . naab_e(naab_label('settings.general_desc')) . '</p>';
-    $html .= '<div class="settings-grid">';
-    $html .= '<div class="field"><label for="set-lang">' . naab_e(naab_label('settings.language')) . '</label><select id="set-lang" name="language">';
-    $html .= '<option value="en"' . ($settings['language'] === 'en' ? ' selected' : '') . '>' . naab_e(naab_label('ui.language_en')) . '</option>';
-    $html .= '<option value="fa"' . ($settings['language'] === 'fa' ? ' selected' : '') . '>' . naab_e(naab_label('ui.language_fa')) . '</option>';
-    $html .= '</select><p class="field-hint">' . naab_e(naab_label('settings.language_help')) . '</p></div>';
     $html .= '<div class="field"><label for="set-timeout">' . naab_e(naab_label('settings.session_timeout')) . '</label>';
     $html .= '<input id="set-timeout" name="session_idle_timeout" type="number" min="300" max="86400" step="60" value="' . naab_e((string) $settings['session_idle_timeout']) . '">';
     $html .= '<p class="field-hint">' . naab_e(naab_label('settings.session_timeout_help')) . '</p></div>';
-    $html .= '</div></section>';
+    $html .= '</section>';
 
     $html .= '<section class="settings-card"><h2>' . naab_icon('server') . naab_e(naab_label('settings.diagnostics')) . '</h2>';
     $html .= '<p class="card-desc">' . naab_e(naab_label('settings.diagnostics_desc')) . '</p>';
@@ -619,10 +671,16 @@ function naab_render_settings($csrf, $nonce, array $settings, array $messages = 
     $html .= '<form method="post" action="' . naab_e($self . '?action=change_password') . '" autocomplete="off">';
     $html .= naab_hidden_fields($csrf, 'change_password');
     $html .= '<div class="settings-grid">';
-    $html .= '<div class="field"><label for="cur-pw">' . naab_e(naab_label('settings.current_password')) . '</label><input id="cur-pw" name="current_password" type="password" required maxlength="1024" autocomplete="current-password"></div>';
-    $html .= '<div class="field"><label for="new-pw">' . naab_e(naab_label('settings.new_password')) . '</label><input id="new-pw" name="new_password" type="password" required minlength="12" maxlength="1024" autocomplete="new-password">';
+    $html .= '<div class="field"><label for="cur-pw">' . naab_e(naab_label('settings.current_password')) . '</label>';
+    $html .= '<div class="pw-wrap"><input id="cur-pw" name="current_password" type="password" required maxlength="1024" autocomplete="current-password" spellcheck="false">';
+    $html .= '<button type="button" class="pw-toggle" data-toggle-password="cur-pw" data-label-show="' . naab_e(naab_label('ui.show_password')) . '" data-label-hide="' . naab_e(naab_label('ui.hide_password')) . '">' . naab_e(naab_label('ui.show_password')) . '</button></div></div>';
+    $html .= '<div class="field"><label for="new-pw">' . naab_e(naab_label('settings.new_password')) . '</label>';
+    $html .= '<div class="pw-wrap"><input id="new-pw" name="new_password" type="password" required minlength="12" maxlength="1024" autocomplete="new-password" spellcheck="false">';
+    $html .= '<button type="button" class="pw-toggle" data-toggle-password="new-pw" data-label-show="' . naab_e(naab_label('ui.show_password')) . '" data-label-hide="' . naab_e(naab_label('ui.hide_password')) . '">' . naab_e(naab_label('ui.show_password')) . '</button></div>';
     $html .= '<div class="strength" data-strength-for="new-pw" data-label-weak="' . naab_e(naab_label('setup.strength_weak')) . '" data-label-fair="' . naab_e(naab_label('setup.strength_fair')) . '" data-label-good="' . naab_e(naab_label('setup.strength_good')) . '" data-label-strong="' . naab_e(naab_label('setup.strength_strong')) . '"><span class="strength-track"><i></i></span><span class="strength-text"></span></div></div>';
-    $html .= '<div class="field"><label for="new-pw2">' . naab_e(naab_label('setup.confirm_password')) . '</label><input id="new-pw2" name="new_password_confirm" type="password" required minlength="12" maxlength="1024" autocomplete="new-password"></div>';
+    $html .= '<div class="field"><label for="new-pw2">' . naab_e(naab_label('setup.confirm_password')) . '</label>';
+    $html .= '<div class="pw-wrap"><input id="new-pw2" name="new_password_confirm" type="password" required minlength="12" maxlength="1024" autocomplete="new-password" spellcheck="false">';
+    $html .= '<button type="button" class="pw-toggle" data-toggle-password="new-pw2" data-label-show="' . naab_e(naab_label('ui.show_password')) . '" data-label-hide="' . naab_e(naab_label('ui.hide_password')) . '">' . naab_e(naab_label('ui.show_password')) . '</button></div></div>';
     $html .= '</div>';
     $html .= '<div class="settings-actions"><button class="btn" type="submit">' . naab_icon('key') . naab_e(naab_label('settings.change_password')) . '</button></div>';
     $html .= '</form></section>';
@@ -651,7 +709,6 @@ function naab_render_settings($csrf, $nonce, array $settings, array $messages = 
 
 function naab_render_storage_error($nonce)
 {
-    $lang = $GLOBALS['NAAB_LANG'];
     $content = '<h2>' . naab_e(naab_label('storage.title')) . '</h2>';
     $content .= '<div class="alert error">' . naab_icon('alert') . '<span>' . naab_e(naab_label('storage.body')) . '</span></div>';
     $content .= '<p class="auth-sub">' . naab_e(naab_label('storage.explain')) . '</p>';
@@ -662,15 +719,14 @@ function naab_render_storage_error($nonce)
     $content .= '<li>' . naab_e(naab_label('storage.fix_temp')) . '</li>';
     $content .= '</ul></div>';
     $content .= '<p class="auth-foot">' . naab_e(naab_label('storage.detail')) . '</p>';
-    return naab_render_auth_layout(naab_label('storage.title'), $nonce, $content, $lang);
+    return naab_render_auth_layout(naab_label('storage.title'), $nonce, $content);
 }
 
 function naab_render_error_page($titleKey, $messageKey, $nonce, $statusCode = 400)
 {
-    $lang = $GLOBALS['NAAB_LANG'];
     $content = '<div class="alert error">' . naab_icon('alert') . '<span>' . naab_e(naab_label($messageKey)) . '</span></div>';
-    $content .= '<p class="auth-foot">' . naab_e(naab_label('ui.footer')) . '</p>';
-    return naab_render_auth_layout(naab_label($titleKey), $nonce, $content, $lang);
+    $content .= '<p class="auth-foot">' . naab_render_footer_brand() . '</p>';
+    return naab_render_auth_layout(naab_label($titleKey), $nonce, $content);
 }
 
 function naab_self_url()

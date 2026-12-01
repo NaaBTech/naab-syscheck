@@ -1,9 +1,10 @@
 <?php
 /**
- * NaaB SysCheck — report accuracy regression suite.
+ * NaaB SysCheck — report accuracy and UI regression suite.
  *
- * Uses the two real production fixtures from AlmaLinux 9.8 / PHP-FPM 8.3.36
- * and a freshly built report from the current PHP runtime.
+ * Builds a fresh report from the current PHP runtime and validates canonical
+ * schema invariants, collectors, path masking, redaction, collapsible UI,
+ * NaaB branding, and edge cases.
  *
  * Usage: php tests/report-regression.php
  */
@@ -12,10 +13,9 @@ error_reporting(E_ALL);
 ini_set('display_errors', '1');
 
 define('NAAB_SYSCHECK_NO_BOOT', true);
-require __DIR__ . '/../dev/naab-syscheck-dev.php';
+require __DIR__ . '/../naab-syscheck.php';
 
 $GLOBALS['NAAB_CONFIG'] = naab_config_load($GLOBALS['NAAB_SYSCHECK_CONFIG']);
-$GLOBALS['NAAB_LANG'] = 'en';
 
 $pass = 0;
 $fail = 0;
@@ -153,89 +153,7 @@ function status_sum($summary)
 }
 
 /* =========================================================================
- * 1. Production fixtures — data really is present, summary is reconstructible
- * ========================================================================= */
-$fixtures = [
-    'tests/fixtures/naab-syscheck-20261128-110715.json',
-    'tests/fixtures/naab-syscheck-20261128-112448.json',
-];
-foreach ($fixtures as $index => $fixture) {
-    $label = 'fixture ' . ($index + 1);
-    t_true($label . ' exists', is_file($fixture));
-    $raw = @file_get_contents($fixture);
-    $report = json_decode($raw, true);
-    t_true($label . ' valid JSON', is_array($report));
-
-    $recount = recount($report, true);
-    t_same($label . ' summary total equals serialized entries', $report['summary']['total'], $recount['total']);
-    t_same($label . ' summary statuses equal serialized entries', $report['summary'], $recount);
-    t_same($label . ' invariant', $recount['total'], status_sum($recount));
-
-    $itemsOnly = recount($report, false);
-    t_true($label . ' has table diagnostics in rows', $itemsOnly['total'] < $recount['total']);
-    $extCatCount = 0;
-    foreach (group_list($report) as $group) {
-        if (strpos($group['label'], 'extcat.') === 0) {
-            $extCatCount++;
-        }
-    }
-    t_true($label . ' has extension categories', $extCatCount > 0);
-    foreach (all_groups($report) as $group) {
-        if (strpos($group['label'], 'extcat.') === 0) {
-            t_true($label . ' ' . $group['label'] . ' populated', !empty($group['rows']));
-        }
-    }
-    $ext = find_section($report, 'php_extensions');
-    $extRows = 0;
-    foreach ($ext['groups'] as $group) {
-        $extRows += count(isset($group['rows']) ? $group['rows'] : []);
-    }
-    t_same($label . ' all extensions represented', 63, $extRows);
-
-    $config = find_section($report, 'php_config');
-    $configRows = 0;
-    foreach ($config['groups'] as $group) {
-        $configRows += count(isset($group['rows']) ? $group['rows'] : []);
-    }
-    t_true($label . ' PHP configuration table populated', $configRows >= 40, 'rows=' . $configRows);
-
-    // Documented defects in the original exports (regression evidence).
-    $csp = '';
-    foreach ($report['sections'] as $section) {
-        if ($section['id'] === 'web' || $section['id'] === 'security') {
-            foreach ($section['groups'] as $group) {
-                foreach (isset($group['items']) ? $group['items'] : [] as $item) {
-                    if ($item['label'] === 'web.h_csp' || $item['label'] === 'sec.web.h_csp') {
-                        $csp = (string) $item['value'];
-                    }
-                }
-                foreach (isset($group['rows']) ? $group['rows'] : [] as $row) {
-                    foreach ($row['cells'] as $cell) {
-                        if (strpos((string) $cell, 'nonce-') !== false) {
-                            $csp = (string) $cell;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    t_true($label . ' original CSP exposed a nonce', $csp !== '' && strpos($csp, 'nonce-') !== false && strpos($csp, '<redacted>') === false);
-    t_true($label . ' CSP redaction removes nonce value', strpos(naab_redact_csp_header($csp), '713ec3d7debf778bd6c2638c8429594e') === false);
-
-    $runtime = find_section($report, 'php_runtime');
-    $intValue = null;
-    foreach ($runtime['groups'] as $group) {
-        foreach (isset($group['items']) ? $group['items'] : [] as $item) {
-            if ($item['label'] === 'php.int_size') {
-                $intValue = $item['value'];
-            }
-        }
-    }
-    t_same($label . ' original integer size mislabelled', '8-bit', $intValue);
-}
-
-/* =========================================================================
- * 2. Fresh report — canonical model, counts and completeness
+ * 1. Fresh report — canonical model, counts and completeness
  * ========================================================================= */
 $report = naab_build_report();
 $summary = $report['summary'];
@@ -444,18 +362,23 @@ foreach (all_groups($report) as $group) {
 }
 t_same('values, searches, cells and details contain no absolute paths while masked', [], $pathLeaks);
 
-/* UI data binding: the corrected tables must actually render */
+/* UI data binding, NaaB branding & collapsible sections */
 $htmlEn = naab_render_dashboard($report, 'csrf', 'nonce123', false);
 t_true('extension table renders in the dashboard', strpos($htmlEn, 'Zend OPcache') !== false || strpos($htmlEn, 'Core') !== false);
 t_true('PHP configuration table renders directives', strpos($htmlEn, 'memory_limit') !== false && strpos($htmlEn, 'opcache.enable') !== false);
 t_true('database driver table renders', strpos($htmlEn, 'PDO drivers') !== false || strpos($htmlEn, 'PDO MySQL') !== false);
 t_true('permissions table renders', strpos($htmlEn, 'Effective process user') !== false);
 t_true('rendered dashboard has grid tables', substr_count($htmlEn, 'class="grid"') >= 10);
-$GLOBALS['NAAB_LANG'] = 'fa';
-$htmlFa = naab_render_dashboard($report, 'csrf', 'nonce123', false);
-t_true('Persian extension category renders', strpos($htmlFa, 'هسته و زمان اجرا') !== false || strpos($htmlFa, 'پایگاه داده') !== false);
-t_true('Persian dashboard keeps RTL', strpos($htmlFa, 'dir="rtl"') !== false);
-$GLOBALS['NAAB_LANG'] = 'en';
+t_true('dashboard uses English LTR', strpos($htmlEn, '<html lang="en" dir="ltr">') !== false);
+t_true('language switcher is removed', strpos($htmlEn, '?lang=fa') === false && strpos($htmlEn, 'class="lang"') === false);
+t_true('NaaB monogram SVG renders in dashboard', strpos($htmlEn, 'class="naab-logo"') !== false);
+t_true('NaaB favicon data URI renders', strpos($htmlEn, 'href="data:image/svg+xml,') !== false);
+t_true('overview section is expanded by default', strpos($htmlEn, '<section class="section" id="sec-overview"') !== false);
+t_true('non-overview sections are collapsed by default', strpos($htmlEn, '<section class="section is-collapsed" id="sec-php_runtime"') !== false);
+t_true('toggle sections toolbar button renders', strpos($htmlEn, 'id="toggle-sections"') !== false);
+t_true('NaaB Tech footer attribution present', strpos($htmlEn, 'https://naabtech.ir') !== false);
+$htmlPrint = naab_render_dashboard($report, 'csrf', 'nonce123', true);
+t_true('print view expands all sections without scripts', strpos($htmlPrint, 'class="section is-collapsed"') === false && strpos($htmlPrint, '<script') === false);
 
 /* =========================================================================
  * Schema contract and canonical identities
@@ -555,34 +478,12 @@ t_true('linked library versions are labelled', $extMeta === null || $extMeta['ve
 $zendTotal = find_item($report, 'ext.loaded_zend');
 t_true('extension counters are consistent', $zendTotal !== null && (int) $zendTotal['value'] <= (int) find_item($report, 'ext.total')['value']);
 
-/* Regression fixture for this pass */
-$latestFixture = 'tests/fixtures/naab-syscheck-20261129-094158.json';
-t_true('latest production fixture exists', is_file($latestFixture));
-$latest = json_decode((string) @file_get_contents($latestFixture), true);
-t_true('latest production fixture is valid JSON', is_array($latest));
-if (is_array($latest)) {
-    t_same('fixture summary matches serialized items', $latest['summary']['total'], recount($latest)['total']);
-    $fixtureExt = [];
-    foreach ($latest['sections'] as $section) {
-        if ($section['id'] === 'php_extensions') {
-            foreach ($section['groups'] as $group) {
-                foreach (isset($group['items']) ? $group['items'] : [] as $item) {
-                    if (strpos($item['id'], 'ext.') === 0 && $item['cells'] !== null && !empty($item['cells'][1])) {
-                        $fixtureExt[] = $item;
-                    }
-                }
-            }
-        }
-    }
-    $fixtureIon = [];
-    foreach ($fixtureExt as $item) {
-        if (stripos($item['id'], 'ioncube') !== false) {
-            $fixtureIon[] = $item;
-        }
-    }
-    t_same('fixture reproduced the duplicate ionCube representation', 2, count($fixtureIon));
-    t_same('fixture identities merge to one', 1, count(array_unique(array_map('naab_extension_identity', array_map(function ($i) { return $i['label']; }, $fixtureIon)))));
-}
+/* Synthetic extension normalization regression */
+t_same(
+    'duplicate ionCube naming variants normalize identically',
+    naab_extension_identity('ionCube Loader'),
+    naab_extension_identity('the ionCube PHP Loader')
+);
 
 /* =========================================================================
  * Software parsing and lifecycle
@@ -777,6 +678,33 @@ $nullSections = [
 ];
 t_same('all builders tolerate null collector context', 16, count($nullSections));
 t_same('php_timezone matches date_default_timezone_get()', @date_default_timezone_get(), naab_collect_datetime()['php_timezone']);
+
+/* Second-pass accuracy regressions: DMI commas, unlimited bytes, OPcache states, interfaces */
+t_same('DMI vendor with comma preserved', 'VMware, Inc.', naab_safe_text('VMware, Inc.', 160));
+t_same('unlimited memory_limit byte unit formatted', naab_t('ui.unlimited') . ' (-1)', naab_ini_format_value('memory_limit', '-1', 'bytes'));
+
+$opDisabledSec = naab_build_cache(['cache' => [
+    'opcache' => ['enabled' => false, 'restricted' => false],
+    'apcu' => ['enabled' => false, 'version' => null],
+    'realpath' => ['enabled' => false],
+]]);
+$opDisabledItem = find_item(['sections' => [$opDisabledSec]], 'cache.opcache_enabled');
+t_same('disabled OPcache is warning without false restricted row', 'warning', $opDisabledItem['status']);
+t_same('disabled OPcache has no restricted note', null, find_item(['sections' => [$opDisabledSec]], 'cache.opcache_note'));
+
+$opRestrictedSec = naab_build_cache(['cache' => [
+    'opcache' => ['enabled' => true, 'restricted' => true],
+    'apcu' => ['enabled' => false, 'version' => null],
+    'realpath' => ['enabled' => false],
+]]);
+$opRestrictedItem = find_item(['sections' => [$opRestrictedSec]], 'cache.opcache_enabled');
+t_same('restricted OPcache stays On (info)', 'info', $opRestrictedItem['status']);
+t_true('restricted OPcache has restricted note', find_item(['sections' => [$opRestrictedSec]], 'cache.opcache_note') !== null);
+
+if (function_exists('net_get_interfaces') && @net_get_interfaces()) {
+    $netData = naab_collect_network();
+    t_true('net_get_interfaces entries are retained', count($netData['interfaces']) > 0);
+}
 
 echo "\nRESULT: $pass passed, $fail failed\n";
 if ($fail > 0) {

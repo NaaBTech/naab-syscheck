@@ -29,7 +29,6 @@
  *  ---------------------------------------------------------------------------
  *  DEFAULTS (change them in Settings, not here)
  *  ---------------------------------------------------------------------------
- *  language              string   'en' (English, default, LTR) or 'fa' (RTL).
  *  allowed_ips           array    Optional IPv4/IPv6 addresses or CIDR ranges.
  *  trusted_proxies       array    Proxies whose X-Forwarded-* headers are trusted.
  *  command_probes        bool     Allow allow-listed read-only version probes.

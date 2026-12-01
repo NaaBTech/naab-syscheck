@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# HTTP functional and security tests for NaaB SysCheck (development only).
+# HTTP functional and security tests for NaaB SysCheck.
 # Requires a running server: php -S 127.0.0.1:8099 -t .
-# The suite resets only this installation's private data directory.
+# Copies naab-syscheck.php to temporary test entrypoints so private state is
+# isolated and cleaned up on exit.
 set -u
 
 BASE="http://127.0.0.1:8099"
-DEV="$BASE/dev/naab-syscheck-dev.php"
-PROD="$BASE/naab-syscheck.php"
-FILE_DEV="dev/naab-syscheck-dev.php"
 FILE_PROD="naab-syscheck.php"
+TMP_APP=".tmp-http-syscheck-$$.php"
+TMP_IP=".tmp-http-ip-$$.php"
+APP="$BASE/$TMP_APP"
+PROD="$BASE/naab-syscheck.php"
+
 WORK="$(mktemp -d)"
 JAR="$WORK/jar"
 JAR2="$WORK/jar2"
@@ -45,35 +48,31 @@ reset_store() {
   ' "$dir"
 }
 
-setup_instance() {
-  local url="$1" jar="$2" body="$3" password="$4"
-  curl -sS -c "$jar" -b "$jar" -o "$body" "$url?lang=en"
-  local token
-  token=$(csrf_from "$body")
-  curl -sS -c "$jar" -b "$jar" -o /dev/null -X POST \
-    --data-urlencode "action=setup" --data-urlencode "csrf=$token" \
-    --data-urlencode "password=$password" --data-urlencode "password_confirm=$password" \
-    "$url?action=setup"
-}
-
 cleanup() {
   rm -rf "$WORK"
-  reset_store "$(storage_path "$FILE_DEV")"
-  reset_store "$(storage_path dev/naab-syscheck-ip.php)"
-  rm -f dev/naab-syscheck-ip.php
+  reset_store "$(storage_path "$TMP_APP")"
+  reset_store "$(storage_path "$TMP_IP")"
+  rm -f "$TMP_APP" "$TMP_IP"
 }
 trap cleanup EXIT
 
-echo "== 0. Reset development installation =="
-reset_store "$(storage_path "$FILE_DEV")"
-DEV_STORE=$(storage_path "$FILE_DEV")
-[ -n "$DEV_STORE" ] && ok "private storage path available" || bad "no private storage path"
-[ -f "$DEV_STORE/state.json" ] && bad "state should not exist before setup" || ok "no state before first run"
+[ -f "$FILE_PROD" ] || { echo "naab-syscheck.php not found; run php build.php first" >&2; exit 2; }
+cp "$FILE_PROD" "$TMP_APP"
+
+echo "== 0. Reset isolated test installation =="
+reset_store "$(storage_path "$TMP_APP")"
+APP_STORE=$(storage_path "$TMP_APP")
+[ -n "$APP_STORE" ] && ok "private storage path available" || bad "no private storage path"
+[ -f "$APP_STORE/state.json" ] && bad "state should not exist before setup" || ok "no state before first run"
 
 echo "== 1. First-run setup page =="
-code=$(curl -sS -c "$JAR" -b "$JAR" -D "$HDR" -o "$BODY" -w '%{http_code}' "$DEV")
+code=$(curl -sS -c "$JAR" -b "$JAR" -D "$HDR" -o "$BODY" -w '%{http_code}' "$APP")
 [ "$code" = "200" ] && ok "setup page returns 200" || bad "setup page status $code"
-contains "English is default (ltr)" "$BODY" 'dir="ltr"'
+contains "English LTR document" "$BODY" '<html lang="en" dir="ltr">'
+contains "NaaB monogram SVG present" "$BODY" 'class="naab-logo"'
+contains "inline favicon present" "$BODY" 'href="data:image/svg+xml,'
+contains "NaaB Tech footer attribution present" "$BODY" 'https://naabtech.ir'
+not_contains "no language switcher" "$BODY" '?lang=fa'
 contains "setup welcome" "$BODY" 'Welcome to NaaB SysCheck'
 contains "create password field" "$BODY" 'id="setup-pw"'
 contains "confirm password field" "$BODY" 'id="setup-pw2"'
@@ -101,43 +100,45 @@ CSRF=$(csrf_from "$BODY")
 
 echo "== 2. Setup validation =="
 code=$(curl -sS -c "$JAR" -b "$JAR" -o "$BODY" -w '%{http_code}' -X POST \
-  --data "action=setup&password=short&password_confirm=short" "$DEV?action=setup")
+  --data "action=setup&password=short&password_confirm=short" "$APP?action=setup")
 [ "$code" = "403" ] && ok "setup without CSRF rejected (403)" || bad "setup CSRF status $code"
 code=$(curl -sS -c "$JAR" -b "$JAR" -o "$BODY" -w '%{http_code}' -X POST \
   --data-urlencode "action=setup" --data-urlencode "csrf=$CSRF" \
-  --data-urlencode "password=short" --data-urlencode "password_confirm=short" "$DEV?action=setup")
+  --data-urlencode "password=short" --data-urlencode "password_confirm=short" "$APP?action=setup")
 [ "$code" = "200" ] && ok "short password rejected" || bad "short password status $code"
 contains "short password message" "$BODY" 'at least 12 characters'
 not_contains "no state after rejected setup" "$BODY" 'id="sec-php_runtime"'
-[ -f "$DEV_STORE/state.json" ] && bad "state created by rejected setup" || ok "no state after rejected setup"
+[ -f "$APP_STORE/state.json" ] && bad "state created by rejected setup" || ok "no state after rejected setup"
 
 CSRF=$(csrf_from "$BODY")
 code=$(curl -sS -c "$JAR" -b "$JAR" -o "$BODY" -w '%{http_code}' -X POST \
   --data-urlencode "action=setup" --data-urlencode "csrf=$CSRF" \
-  --data-urlencode "password=$PW" --data-urlencode "password_confirm=Different-Passphrase-2026" "$DEV?action=setup")
+  --data-urlencode "password=$PW" --data-urlencode "password_confirm=Different-Passphrase-2026" "$APP?action=setup")
 [ "$code" = "200" ] && ok "mismatched confirmation rejected" || bad "mismatch status $code"
 contains "mismatch message" "$BODY" 'do not match'
-[ -f "$DEV_STORE/state.json" ] && bad "state created by mismatch" || ok "no state after mismatch"
+[ -f "$APP_STORE/state.json" ] && bad "state created by mismatch" || ok "no state after mismatch"
 
-echo "== 3. Complete setup =="
+echo "== 3. Complete setup & dashboard =="
 CSRF=$(csrf_from "$BODY")
 code=$(curl -sS -c "$JAR" -b "$JAR" -D "$HDR" -o "$BODY" -w '%{http_code}' -X POST \
   --data-urlencode "action=setup" --data-urlencode "csrf=$CSRF" \
-  --data-urlencode "password=$PW" --data-urlencode "password_confirm=$PW" "$DEV?action=setup")
+  --data-urlencode "password=$PW" --data-urlencode "password_confirm=$PW" "$APP?action=setup")
 [ "$code" = "303" ] && ok "setup completes with redirect (303)" || bad "setup status $code"
-contains "redirect to dashboard" "$HDR" "Location: /dev/naab-syscheck-dev.php"
-[ -f "$DEV_STORE/state.json" ] && ok "private state file created" || bad "state file missing"
-php -r '$s=json_decode(file_get_contents($argv[1]),true); exit(is_array($s) && isset($s["password_hash"]) && strlen($s["password_hash"])>20 ? 0 : 1);' "$DEV_STORE/state.json" \
+contains "redirect to dashboard" "$HDR" "Location: /$TMP_APP"
+[ -f "$APP_STORE/state.json" ] && ok "private state file created" || bad "state file missing"
+php -r '$s=json_decode(file_get_contents($argv[1]),true); exit(is_array($s) && isset($s["password_hash"]) && strlen($s["password_hash"])>20 ? 0 : 1);' "$APP_STORE/state.json" \
   && ok "state contains a hashed password" || bad "state hash invalid"
-not_contains "plain password not stored" "$DEV_STORE/state.json" "$PW"
-[ "$(php "$FILE_DEV" --storage | grep -c 'outside web root: yes')" = "1" ] && ok "storage is outside the web root" || bad "storage not outside web root"
+not_contains "plain password not stored" "$APP_STORE/state.json" "$PW"
+[ "$(php "$TMP_APP" --storage | grep -c 'outside web root: yes')" = "1" ] && ok "storage is outside the web root" || bad "storage not outside web root"
 new_cookie=$(grep -i 'NAABSYSCHECK' "$JAR" | awk '{print $7}')
 if [ -n "$new_cookie" ] && [ "$new_cookie" != "$old_cookie" ]; then ok "session regenerated during setup"; else bad "session not regenerated during setup"; fi
 
-code=$(curl -sS -c "$JAR" -b "$JAR" -o "$BODY" -w '%{http_code}' "$DEV?lang=en")
+code=$(curl -sS -c "$JAR" -b "$JAR" -o "$BODY" -w '%{http_code}' "$APP")
 [ "$code" = "200" ] && ok "dashboard after setup returns 200" || bad "dashboard status $code"
-contains "overview section" "$BODY" 'id="sec-overview"'
-contains "php runtime section" "$BODY" 'id="sec-php_runtime"'
+contains "overview section open by default" "$BODY" 'class="section" id="sec-overview"'
+contains "php runtime section collapsed by default" "$BODY" 'class="section is-collapsed" id="sec-php_runtime"'
+contains "toggle sections toolbar button" "$BODY" 'id="toggle-sections"'
+contains "has-js flag in dashboard head" "$BODY" "classList.add('has-js')"
 contains "overview metric cards" "$BODY" 'class="metric-grid"'
 contains "settings link" "$BODY" 'view=settings'
 contains "dark dashboard surface" "$BODY" '--card:#1b2330'
@@ -150,119 +151,109 @@ not_contains "no password hash in dashboard" "$BODY" '$2y$'
 CSRF=$(csrf_from "$BODY")
 code=$(curl -sS -c "$JAR" -b "$JAR" -o "$BODY" -w '%{http_code}' -X POST \
   --data-urlencode "action=setup" --data-urlencode "csrf=$CSRF" \
-  --data-urlencode "password=Another-Passphrase-2026" --data-urlencode "password_confirm=Another-Passphrase-2026" "$DEV?action=setup")
+  --data-urlencode "password=Another-Passphrase-2026" --data-urlencode "password_confirm=Another-Passphrase-2026" "$APP?action=setup")
 [ "$code" = "400" ] && ok "setup route disabled after initialization" || bad "setup route status $code"
 contains "setup unavailable message" "$BODY" 'no longer available'
 
 echo "== 4. Login =="
-curl -sS -c "$JAR2" -b "$JAR2" -o "$BODY" "$DEV?lang=en"
+curl -sS -c "$JAR2" -b "$JAR2" -o "$BODY" "$APP"
 contains "login page no username field" "$BODY" 'name="password"'
 not_contains "login page has no username input" "$BODY" 'name="username"'
 contains "password recovery instructions" "$BODY" 'Forgot your password?'
 contains "recovery mentions private directory" "$BODY" '.naab-syscheck'
 CSRF=$(csrf_from "$BODY")
 code=$(curl -sS -c "$JAR2" -b "$JAR2" -o "$BODY" -w '%{http_code}' -X POST \
-  --data-urlencode "action=login" --data-urlencode "csrf=$CSRF" --data-urlencode "password=wrong-password" "$DEV?action=login")
+  --data-urlencode "action=login" --data-urlencode "csrf=$CSRF" --data-urlencode "password=wrong-password" "$APP?action=login")
 [ "$code" = "200" ] && ok "invalid password rejected" || bad "invalid password status $code"
 contains "invalid password message" "$BODY" 'Incorrect password'
 not_contains "no dashboard after failed login" "$BODY" 'id="sec-php_runtime"'
 CSRF=$(csrf_from "$BODY")
 old_login_cookie=$(grep -i 'NAABSYSCHECK' "$JAR2" | awk '{print $7}')
 code=$(curl -sS -c "$JAR2" -b "$JAR2" -o /dev/null -w '%{http_code}' -X POST \
-  --data-urlencode "action=login" --data-urlencode "csrf=$CSRF" --data-urlencode "password=$PW" "$DEV?action=login")
+  --data-urlencode "action=login" --data-urlencode "csrf=$CSRF" --data-urlencode "password=$PW" "$APP?action=login")
 [ "$code" = "303" ] && ok "valid login redirects (303)" || bad "login status $code"
 new_login_cookie=$(grep -i 'NAABSYSCHECK' "$JAR2" | awk '{print $7}')
 if [ -n "$new_login_cookie" ] && [ "$new_login_cookie" != "$old_login_cookie" ]; then ok "session ID regenerated on login"; else bad "session not regenerated on login"; fi
 
 echo "== 5. Settings =="
-curl -sS -c "$JAR3" -b "$JAR3" -o "$BODY" "$DEV?view=settings&lang=en"
+curl -sS -c "$JAR3" -b "$JAR3" -o "$BODY" "$APP?view=settings"
 contains "settings requires authentication" "$BODY" 'name="password"'
 not_contains "no settings without auth" "$BODY" 'id="set-ips"'
 
-curl -sS -c "$JAR2" -b "$JAR2" -o "$BODY" "$DEV?view=settings&lang=en"
+curl -sS -c "$JAR2" -b "$JAR2" -o "$BODY" "$APP?view=settings"
 contains "settings page renders" "$BODY" 'id="set-ips"'
-contains "settings has general card" "$BODY" 'Default language'
+contains "settings has general card" "$BODY" 'General'
+not_contains "settings has no language dropdown" "$BODY" 'id="set-lang"'
 contains "settings storage information" "$BODY" '.naab-syscheck'
 contains "settings recovery hint" "$BODY" 'delete the .naab-syscheck folder'
 contains "settings dark surface" "$BODY" '--card:#1b2330'
 CSRF=$(csrf_from "$BODY")
 code=$(curl -sS -c "$JAR2" -b "$JAR2" -o "$BODY" -w '%{http_code}' -X POST \
-  --data "action=save_settings" "$DEV?action=save_settings")
+  --data "action=save_settings" "$APP?action=save_settings")
 [ "$code" = "403" ] && ok "settings without CSRF rejected (403)" || bad "settings CSRF status $code"
 
-# A 403 page has no form; fetch the settings page again for a current token.
-curl -sS -c "$JAR2" -b "$JAR2" -o "$BODY" "$DEV?view=settings&lang=en"
+curl -sS -c "$JAR2" -b "$JAR2" -o "$BODY" "$APP?view=settings"
 CSRF=$(csrf_from "$BODY")
 code=$(curl -sS -c "$JAR2" -b "$JAR2" -o "$BODY" -w '%{http_code}' -X POST \
   --data-urlencode "action=save_settings" --data-urlencode "csrf=$CSRF" \
-  --data-urlencode "language=en" --data-urlencode "session_idle_timeout=10" "$DEV?action=save_settings")
+  --data-urlencode "session_idle_timeout=10" "$APP?action=save_settings")
 [ "$code" = "200" ] && ok "invalid timeout rejected" || bad "invalid timeout status $code"
 contains "timeout error message" "$BODY" 'between 300 and 86400'
 
 CSRF=$(csrf_from "$BODY")
 code=$(curl -sS -c "$JAR2" -b "$JAR2" -o "$BODY" -w '%{http_code}' -X POST \
   --data-urlencode "action=save_settings" --data-urlencode "csrf=$CSRF" \
-  --data-urlencode "language=en" --data-urlencode "session_idle_timeout=1800" \
-  --data-urlencode "allowed_ips=999.999.999.999" "$DEV?action=save_settings")
+  --data-urlencode "session_idle_timeout=1800" \
+  --data-urlencode "allowed_ips=999.999.999.999" "$APP?action=save_settings")
 [ "$code" = "200" ] && ok "invalid IP rejected" || bad "invalid IP status $code"
 contains "invalid IP message" "$BODY" 'not valid'
 
 CSRF=$(csrf_from "$BODY")
 code=$(curl -sS -c "$JAR2" -b "$JAR2" -D "$HDR" -o /dev/null -w '%{http_code}' -X POST \
   --data-urlencode "action=save_settings" --data-urlencode "csrf=$CSRF" \
-  --data-urlencode "language=fa" --data-urlencode "session_idle_timeout=900" \
+  --data-urlencode "session_idle_timeout=900" \
   --data-urlencode "command_probes=1" --data-urlencode "allowed_ips=" --data-urlencode "trusted_proxies=" \
-  "$DEV?action=save_settings")
+  "$APP?action=save_settings")
 [ "$code" = "303" ] && ok "valid settings saved" || bad "save settings status $code"
-php -r '$s=json_decode(file_get_contents($argv[1]),true); $x=$s["settings"]??[]; exit(($x["language"]??"")==="fa" && ($x["session_idle_timeout"]??0)===900 && !empty($x["command_probes"]) ? 0 : 1);' "$DEV_STORE/state.json" \
+php -r '$s=json_decode(file_get_contents($argv[1]),true); $x=$s["settings"]??[]; exit(($x["session_idle_timeout"]??0)===900 && !empty($x["command_probes"]) ? 0 : 1);' "$APP_STORE/state.json" \
   && ok "settings persisted to private state" || bad "settings not persisted"
 
-curl -sS -c "$JAR4" -b "$JAR4" -o "$BODY" "$DEV"
-contains "stored default language applies to new visitors (rtl)" "$BODY" 'dir="rtl"'
-curl -sS -c "$JAR4" -b "$JAR4" -o "$BODY" "$DEV?lang=en"
-contains "language switch to English" "$BODY" 'dir="ltr"'
-curl -sS -c "$JAR4" -b "$JAR4" -o "$BODY" "$DEV"
-contains "language choice persists in browser" "$BODY" 'dir="ltr"'
-not_contains "no script injection via lang" "$BODY" 'lang=<'
-curl -sS -c "$JAR4" -b "$JAR4" -o "$BODY" "$DEV?lang=%3Cscript%3Ealert(1)%3C%2Fscript%3E"
-not_contains "invalid lang not reflected" "$BODY" '<script>alert(1)</script>'
-
 echo "== 6. Change password and session invalidation =="
-curl -sS -c "$JAR2" -b "$JAR2" -o "$BODY" "$DEV?view=settings&lang=en"
+curl -sS -c "$JAR2" -b "$JAR2" -o "$BODY" "$APP?view=settings"
 CSRF=$(csrf_from "$BODY")
 code=$(curl -sS -c "$JAR2" -b "$JAR2" -o "$BODY" -w '%{http_code}' -X POST \
   --data-urlencode "action=change_password" --data-urlencode "csrf=$CSRF" \
   --data-urlencode "current_password=nope" --data-urlencode "new_password=New-Test-Passphrase-2026" \
-  --data-urlencode "new_password_confirm=New-Test-Passphrase-2026" "$DEV?action=change_password")
+  --data-urlencode "new_password_confirm=New-Test-Passphrase-2026" "$APP?action=change_password")
 [ "$code" = "200" ] && ok "wrong current password rejected" || bad "wrong password status $code"
 contains "wrong current password message" "$BODY" 'current password is incorrect'
 CSRF=$(csrf_from "$BODY")
 code=$(curl -sS -c "$JAR2" -b "$JAR2" -o /dev/null -w '%{http_code}' -X POST \
   --data-urlencode "action=change_password" --data-urlencode "csrf=$CSRF" \
   --data-urlencode "current_password=$PW" --data-urlencode "new_password=New-Test-Passphrase-2026" \
-  --data-urlencode "new_password_confirm=New-Test-Passphrase-2026" "$DEV?action=change_password")
+  --data-urlencode "new_password_confirm=New-Test-Passphrase-2026" "$APP?action=change_password")
 [ "$code" = "303" ] && ok "password changed" || bad "change password status $code"
 
-curl -sS -c "$JAR" -b "$JAR" -o "$BODY" "$DEV"
+curl -sS -c "$JAR" -b "$JAR" -o "$BODY" "$APP"
 contains "other sessions invalidated by password change" "$BODY" 'name="password"'
 not_contains "no report for old sessions" "$BODY" 'id="sec-php_runtime"'
 
-curl -sS -c "$JAR3" -b "$JAR3" -o "$BODY" "$DEV"
+curl -sS -c "$JAR3" -b "$JAR3" -o "$BODY" "$APP"
 CSRF=$(csrf_from "$BODY")
 code=$(curl -sS -c "$JAR3" -b "$JAR3" -o "$BODY" -w '%{http_code}' -X POST \
-  --data-urlencode "action=login" --data-urlencode "csrf=$CSRF" --data-urlencode "password=$PW" "$DEV?action=login")
+  --data-urlencode "action=login" --data-urlencode "csrf=$CSRF" --data-urlencode "password=$PW" "$APP?action=login")
 [ "$code" = "200" ] && ok "old password rejected after change" || bad "old password status $code"
 CSRF=$(csrf_from "$BODY")
 code=$(curl -sS -c "$JAR3" -b "$JAR3" -o /dev/null -w '%{http_code}' -X POST \
-  --data-urlencode "action=login" --data-urlencode "csrf=$CSRF" --data-urlencode "password=New-Test-Passphrase-2026" "$DEV?action=login")
+  --data-urlencode "action=login" --data-urlencode "csrf=$CSRF" --data-urlencode "password=New-Test-Passphrase-2026" "$APP?action=login")
 [ "$code" = "303" ] && ok "new password works" || bad "new password status $code"
 
 echo "== 7. Export and print =="
-curl -sS -c "$JAR2" -b "$JAR2" -o "$BODY" "$DEV?lang=en"
+curl -sS -c "$JAR2" -b "$JAR2" -o "$BODY" "$APP"
 contains "settings persisted probes visible" "$BODY" 'Version probes'
 CSRF=$(csrf_from "$BODY")
 code=$(curl -sS -c "$JAR2" -b "$JAR2" -D "$HDR" -o "$WORK/report.json" -w '%{http_code}' -X POST \
-  --data-urlencode "action=export" --data-urlencode "csrf=$CSRF" "$DEV?action=export")
+  --data-urlencode "action=export" --data-urlencode "csrf=$CSRF" "$APP?action=export")
 [ "$code" = "200" ] && ok "export returns 200" || bad "export status $code"
 contains "export content type" "$HDR" "application/json"
 contains "export disposition" "$HDR" "Content-Disposition: attachment"
@@ -291,47 +282,45 @@ php -r '
 ' "$WORK/report.json" \
   && ok "exported summary matches canonical unique checks" || bad "exported summary does not match serialized checks"
 
-# Use a fresh, definitely anonymous session.
-curl -sS -c "$WORK/jar-anon" -b "$WORK/jar-anon" -o "$WORK/loginpage" "$DEV"
+curl -sS -c "$WORK/jar-anon" -b "$WORK/jar-anon" -o "$WORK/loginpage" "$APP"
 anon_csrf=$(csrf_from "$WORK/loginpage")
 code=$(curl -sS -c "$WORK/jar-anon" -b "$WORK/jar-anon" -o "$WORK/unauth.json" -w '%{http_code}' -X POST \
-  --data-urlencode "action=export" --data-urlencode "csrf=$anon_csrf" "$DEV?action=export")
+  --data-urlencode "action=export" --data-urlencode "csrf=$anon_csrf" "$APP?action=export")
 [ "$code" = "401" ] && ok "unauthenticated export is 401" || bad "unauth export status $code"
 contains "unauthorized JSON body" "$WORK/unauth.json" 'unauthorized'
-code=$(curl -sS -o /dev/null -w '%{http_code}' "$DEV?action=export")
+code=$(curl -sS -o /dev/null -w '%{http_code}' "$APP?action=export")
 [ "$code" = "405" ] && ok "GET export rejected (405)" || bad "GET export status $code"
 
-code=$(curl -sS -c "$JAR2" -b "$JAR2" -o "$BODY" -w '%{http_code}' "$DEV?lang=en&action=print")
+code=$(curl -sS -c "$JAR2" -b "$JAR2" -o "$BODY" -w '%{http_code}' "$APP?action=print")
 [ "$code" = "200" ] && ok "authenticated print returns report" || bad "print status $code"
 contains "print report has sections" "$BODY" 'id="sec-overview"'
+not_contains "print view has no collapsed sections" "$BODY" 'class="section is-collapsed"'
 not_contains "print view has no toolbar" "$BODY" 'id="diagnostic-search"'
 not_contains "print view has no script" "$BODY" '<script'
 contains "print metric cards" "$BODY" 'class="metric-grid"'
 
 echo "== 8. Refresh, logout and auth boundaries =="
-CSRF=$(csrf_from "$BODY")
-# print view has no CSRF field in the toolbar; fetch dashboard for a token.
-curl -sS -c "$JAR2" -b "$JAR2" -o "$BODY" "$DEV?lang=en"
+curl -sS -c "$JAR2" -b "$JAR2" -o "$BODY" "$APP"
 CSRF=$(csrf_from "$BODY")
 code=$(curl -sS -c "$JAR2" -b "$JAR2" -o /dev/null -w '%{http_code}' -X POST \
-  --data-urlencode "action=refresh" --data-urlencode "csrf=$CSRF" "$DEV?action=refresh")
+  --data-urlencode "action=refresh" --data-urlencode "csrf=$CSRF" "$APP?action=refresh")
 [ "$code" = "303" ] && ok "refresh redirects (303)" || bad "refresh status $code"
 code=$(curl -sS -c "$JAR2" -b "$JAR2" -o /dev/null -w '%{http_code}' -X POST \
-  --data-urlencode "action=logout" --data-urlencode "csrf=$CSRF" "$DEV?action=logout")
+  --data-urlencode "action=logout" --data-urlencode "csrf=$CSRF" "$APP?action=logout")
 [ "$code" = "303" ] && ok "logout redirects (303)" || bad "logout status $code"
-curl -sS -c "$JAR2" -b "$JAR2" -o "$BODY" "$DEV"
+curl -sS -c "$JAR2" -b "$JAR2" -o "$BODY" "$APP"
 contains "session ended after logout" "$BODY" 'name="password"'
 not_contains "no report after logout" "$BODY" 'id="sec-php_runtime"'
-code=$(curl -sS -o /dev/null -w '%{http_code}' "$DEV?action=print")
+code=$(curl -sS -o /dev/null -w '%{http_code}' "$APP?action=print")
 [ "$code" = "200" ] && ok "print requires authentication" || bad "unauth print status $code"
 
 echo "== 9. Forwarded header spoofing =="
-curl -sS -c "$JAR4" -b "$JAR4" -H 'X-Forwarded-For: 1.2.3.4' -H 'X-Real-IP: 1.2.3.4' -o "$BODY" "$DEV"
+curl -sS -c "$JAR4" -b "$JAR4" -H 'X-Forwarded-For: 1.2.3.4' -H 'X-Real-IP: 1.2.3.4' -o "$BODY" "$APP"
 not_contains "spoofed X-Forwarded-For ignored" "$BODY" '1.2.3.4'
 not_contains "spoofed X-Real-IP ignored" "$BODY" '1.2.3.4'
 
 echo "== 10. Production file first run =="
-code=$(curl -sS -o "$BODY" -w '%{http_code}' "$PROD?lang=en")
+code=$(curl -sS -o "$BODY" -w '%{http_code}' "$PROD")
 [ "$code" = "200" ] && ok "production file shows setup wizard" || bad "production status $code"
 contains "production setup page" "$BODY" 'Welcome to NaaB SysCheck'
 not_contains "production exposes no diagnostics" "$BODY" 'id="sec-php_runtime"'
@@ -340,49 +329,47 @@ not_contains "production has no embedded demo password" "$BODY" 'demo-password'
 [ "$(grep -c 'naab-demo-password' "$FILE_PROD")" = "0" ] && ok "production has no demo credential" || bad "demo credential present"
 
 echo "== 11. IP allowlist (isolated installation) =="
-cp "$FILE_PROD" dev/naab-syscheck-ip.php
-IP_FILE="dev/naab-syscheck-ip.php"
-IP_URL="$BASE/dev/naab-syscheck-ip.php"
-reset_store "$(storage_path "$IP_FILE")"
+cp "$FILE_PROD" "$TMP_IP"
+IP_URL="$BASE/$TMP_IP"
+reset_store "$(storage_path "$TMP_IP")"
 IP_JAR="$WORK/ipjar"
-curl -sS -c "$IP_JAR" -b "$IP_JAR" -o "$BODY" "$IP_URL?lang=en"
+curl -sS -c "$IP_JAR" -b "$IP_JAR" -o "$BODY" "$IP_URL"
 CSRF=$(csrf_from "$BODY")
 curl -sS -c "$IP_JAR" -b "$IP_JAR" -o /dev/null -X POST \
   --data-urlencode "action=setup" --data-urlencode "csrf=$CSRF" \
   --data-urlencode "password=Ip-Test-Passphrase-2026" --data-urlencode "password_confirm=Ip-Test-Passphrase-2026" "$IP_URL?action=setup"
-curl -sS -c "$IP_JAR" -b "$IP_JAR" -o "$BODY" "$IP_URL?view=settings&lang=en"
+curl -sS -c "$IP_JAR" -b "$IP_JAR" -o "$BODY" "$IP_URL?view=settings"
 CSRF=$(csrf_from "$BODY")
 curl -sS -c "$IP_JAR" -b "$IP_JAR" -o /dev/null -X POST \
   --data-urlencode "action=save_settings" --data-urlencode "csrf=$CSRF" \
-  --data-urlencode "language=en" --data-urlencode "session_idle_timeout=1800" \
+  --data-urlencode "session_idle_timeout=1800" \
   --data-urlencode "allowed_ips=203.0.113.7" "$IP_URL?action=save_settings"
-code=$(curl -sS -o "$BODY" -w '%{http_code}' "$IP_URL?lang=en")
+code=$(curl -sS -o "$BODY" -w '%{http_code}' "$IP_URL")
 [ "$code" = "403" ] && ok "IP allowlist blocks unknown client (403)" || bad "IP allowlist status $code"
 contains "IP denied message" "$BODY" 'not allowed'
 not_contains "no diagnostics for blocked IP" "$BODY" 'id="sec-php_runtime"'
-IP_STORE=$(storage_path "$IP_FILE")
-rm -f "$IP_FILE"
-reset_store "$IP_STORE"
+reset_store "$(storage_path "$TMP_IP")"
+rm -f "$TMP_IP"
 
 echo "== 12. Corrupt state fails closed =="
-cp "$DEV_STORE/state.json" "$WORK/state.bak"
-printf '{corrupt' > "$DEV_STORE/state.json"
-code=$(curl -sS -o "$BODY" -w '%{http_code}' "$DEV")
+cp "$APP_STORE/state.json" "$WORK/state.bak"
+printf '{corrupt' > "$APP_STORE/state.json"
+code=$(curl -sS -o "$BODY" -w '%{http_code}' "$APP")
 [ "$code" = "500" ] && ok "corrupt state rejected (500)" || bad "corrupt state status $code"
 contains "storage failure page" "$BODY" 'Private storage is unavailable'
 not_contains "no setup offered on corrupt state" "$BODY" 'Welcome to NaaB SysCheck'
 not_contains "no diagnostics on corrupt state" "$BODY" 'id="sec-php_runtime"'
-cp "$WORK/state.bak" "$DEV_STORE/state.json"
+cp "$WORK/state.bak" "$APP_STORE/state.json"
 
 echo "== 13. Login throttling =="
-php -r 'foreach (glob($argv[1] . "/.throttle-*") as $f) { @unlink($f); }' "$DEV_STORE"
+php -r 'foreach (glob($argv[1] . "/.throttle-*") as $f) { @unlink($f); }' "$APP_STORE"
 JAR5="$WORK/jar5"
-curl -sS -c "$JAR5" -b "$JAR5" -o "$BODY" "$DEV"
+curl -sS -c "$JAR5" -b "$JAR5" -o "$BODY" "$APP"
 CSRF=$(csrf_from "$BODY")
 locked=0
 for i in 1 2 3 4 5 6; do
   code=$(curl -sS -c "$JAR5" -b "$JAR5" -o "$BODY" -w '%{http_code}' -X POST \
-    --data-urlencode "action=login" --data-urlencode "csrf=$CSRF" --data-urlencode "password=bad-$i" "$DEV?action=login")
+    --data-urlencode "action=login" --data-urlencode "csrf=$CSRF" --data-urlencode "password=bad-$i" "$APP?action=login")
   if [ "$code" = "429" ]; then locked=1; fi
   CSRF=$(csrf_from "$BODY")
 done

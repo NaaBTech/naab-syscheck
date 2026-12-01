@@ -1,0 +1,12 @@
+# Local dev / test scratch artifacts
+dev/
+*.tmp
+*.log
+.naab-syscheck/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

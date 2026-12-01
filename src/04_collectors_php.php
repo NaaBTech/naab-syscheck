@@ -791,6 +791,10 @@ function naab_collect_cache()
         'source' => [],
     ];
 
+    $opcacheIniEnabled = PHP_SAPI === 'cli'
+        ? naab_ini_bool(@ini_get('opcache.enable_cli'))
+        : naab_ini_bool(@ini_get('opcache.enable'));
+
     if (function_exists('opcache_get_status')) {
         $status = @opcache_get_status(false);
         if (is_array($status)) {
@@ -798,6 +802,7 @@ function naab_collect_cache()
             $cache['source'][] = 'opcache_get_status(false)';
             $cache['opcache'] = [
                 'enabled'        => !empty($status['opcache_enabled']),
+                'restricted'     => false,
                 'hit_rate'       => isset($status['opcache_statistics']['opcache_hit_rate']) ? round((float) $status['opcache_statistics']['opcache_hit_rate'], 1) : null,
                 'hits'           => isset($status['opcache_statistics']['hits']) ? (int) $status['opcache_statistics']['hits'] : null,
                 'misses'         => isset($status['opcache_statistics']['misses']) ? (int) $status['opcache_statistics']['misses'] : null,
@@ -811,8 +816,11 @@ function naab_collect_cache()
                 'jit'            => isset($status['jit']['enabled']) ? (bool) $status['jit']['enabled'] : null,
             ];
         } else {
-            $cache['opcache'] = ['enabled' => false, 'restricted' => true];
+            $restricted = $opcacheIniEnabled === true;
+            $cache['opcache'] = ['enabled' => $restricted, 'restricted' => $restricted];
         }
+    } elseif ($opcacheIniEnabled === true) {
+        $cache['opcache'] = ['enabled' => true, 'restricted' => true];
     }
 
     $cache['apcu'] = [

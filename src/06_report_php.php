@@ -346,6 +346,9 @@ function naab_ini_format_value($name, $value, $unit = null)
         if ($bytes === null) {
             return $raw;
         }
+        if ($bytes < 0) {
+            return naab_t('ui.unlimited') . ' (' . $raw . ')';
+        }
         if ($bytes >= 1024 || preg_match('/[KMGTP]B?$/i', $raw)) {
             return $raw . ' (' . naab_fmt_bytes($bytes) . ')';
         }
@@ -1108,7 +1111,7 @@ function naab_build_cache(array $ctx)
     $groups = [];
     $o = $c['opcache'];
 
-    if ($o !== null && isset($o['enabled']) && $o['enabled']) {
+    if ($o !== null && !empty($o['enabled']) && empty($o['restricted'])) {
         $groups[] = naab_group('group.opcache', [
             naab_item('cache.opcache_enabled', naab_t('ui.on'), NStatus::GOOD, ['source' => 'opcache_get_status(false)']),
             naab_item('cache.opcache_hit_rate', $o['hit_rate'] !== null ? $o['hit_rate'] . '%' : null, NStatus::INFO),
@@ -1121,10 +1124,14 @@ function naab_build_cache(array $ctx)
             naab_item('cache.opcache_restart_pending', $o['restart_pending'] ? naab_t('ui.yes') : naab_t('ui.no'), $o['restart_pending'] ? NStatus::WARNING : NStatus::GOOD),
             naab_item('cache.opcache_jit', $o['jit'] === null ? null : naab_fmt_bool($o['jit']), NStatus::INFO),
         ]);
+    } elseif ($o !== null && !empty($o['restricted'])) {
+        $groups[] = naab_group('group.opcache', [
+            naab_item('cache.opcache_enabled', naab_t('ui.on'), NStatus::INFO, ['source' => 'ini_get()']),
+            naab_item('cache.opcache_note', naab_t('ui.restricted'), NStatus::INFO, ['availability' => 'restricted']),
+        ]);
     } elseif ($o !== null) {
         $groups[] = naab_group('group.opcache', [
             naab_item('cache.opcache_enabled', naab_t('ui.off'), NStatus::WARNING, ['desc' => 'desc.opcache_disabled']),
-            naab_item('cache.opcache_note', naab_t('ui.restricted'), NStatus::INFO),
         ]);
     } else {
         $groups[] = naab_group('group.opcache', [

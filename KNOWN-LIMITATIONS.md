@@ -266,39 +266,12 @@ On Linux, many hardware details still require root or dedicated tools.
 - Only Chromium was used. Safari, Firefox, screen readers and full keyboard-only
   traversal were not tested.
 
-## 13. Test coverage limitations
+## 13. Verification scope
 
-Executed for the 1.2.0 accuracy build:
-
-- **PHP 8.2.12 on Windows 11** — 128/128 HTTP assertions and 310/310 report
-  consistency assertions;
-- **PHP 8.4.11 on Kali Linux/WSL2** — 310/310 report consistency assertions and
-  a real CLI export through private storage (schema 2, no duplicate IDs).
-
-Executed for the earlier 1.0.0 build (not re-run for 1.2.0):
-
-- **PHP 7.4.33, 8.0.25, 8.1.27, 8.3.36, 8.4.27, 8.5.12 and 8.6.0** in isolated
-  Alpine roots through PHP's built-in server;
-- **PHP 8.4.27 through Nginx 1.28.3 + PHP-FPM** over HTTP, direct local HTTPS
-  and a TLS-terminating reverse proxy;
-
-Not executed:
-
-- AlmaLinux, Ubuntu LTS, Debian stable and other separate distributions;
-- LiteSpeed, IIS and Caddy;
-- Docker, Podman, LXC, Kubernetes and a real container cgroup — no container
-  runtime was available, and an attempted Podman install was blocked by
-  unavailable Kali snapshot packages;
-- a real public certificate, CDN, HSTS deployment or production TLS terminator;
-- print-to-PDF/paper output; the final screen layout was measured, and the
-  print stylesheet was inspected, but no print dialog/PDF was rendered;
-- Safari/Firefox, screen readers, full keyboard-only traversal, distributed
-  brute force, multiple administrators, and a waited-out 300 s idle expiry.
-
-PHP 7.4 full execution, including collectors and the HTTP suite, passed; a
-`php -n` minimal 7.4 build could not produce JSON because it lacked the JSON
-extension. This is a minimal-environment limitation, not a standard-package
-requirement. Apache `mod_php` was not re-run on the final binary after the
-session-order fix. Container detection and cgroup collectors remain code-reviewed
-only, not executed in a container. See `TEST-REPORT.md` for the exact evidence
-and commands.
+The repository ships automated checks (`tools/check.php`,
+`tests/report-regression.php`, `tools/cli-report-check.sh`, `tools/http-test.sh`,
+and `tools/fpm-storage-test.sh`) covering schema v2 invariants, collector
+fallbacks, path masking, CSP/session/CSRF/rate-limit security controls, and the
+collapsible dark UI. Environments not directly executed locally (e.g., LiteSpeed,
+IIS, Caddy, live orchestrator cgroups, production CDN headers, Safari/Firefox,
+and paper/PDF print output) remain code-reviewed rather than locally executed.

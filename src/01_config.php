@@ -8,10 +8,6 @@
  * ==========================================================================*/
 
 $NAAB_SYSCHECK_CONFIG = [
-    // Default interface language for visitors who have not chosen one.
-    // 'en' = English (LTR), 'fa' = Persian (RTL).
-    'language'             => 'en',
-
     // Optional defaults for Settings (the UI is the normal way to change these).
     // IPv4/IPv6 addresses or CIDR ranges; empty = any client may reach login.
     'allowed_ips'          => [],

@@ -7,12 +7,12 @@ hosting customers, developers and support teams. Upload one PHP file, open it in
 a browser, create a password, and get an authenticated, structured report about
 the machine your PHP code is actually running on.
 
-- Version: **1.2.0** (final diagnostic-accuracy release)
+- Version: **1.2.0**
 - Production file: **`naab-syscheck.php`** (the only file you upload)
-- Release size: **506,567 bytes**
-- SHA-256: **`c3e91b3d722da9c4fbe91b789ff5cdf6cc51c2082028e1e70af41fd2c60e8fcf`**
-- License: MIT
-- Default interface: **English, dark theme**; Persian (RTL) is included
+- Release size: **460,202 bytes**
+- SHA-256: **`143ff649eebe125b10b445f93156c0b711045a61b1de9ecf9671b27920e30b41`**
+- License: [MIT](LICENSE)
+- Interface: **English, dark theme** (embedded NaaB monogram mark & SVG data-URI favicon)
 
 It is not a `phpinfo()` page with a new coat of paint. Every value is collected
 independently, labelled with its source where useful, and reported honestly —
@@ -63,14 +63,14 @@ The dashboard has 17 diagnostic sections:
 
 The dashboard provides:
 
-- a professional dark interface from 320 px to 1920 px;
+- a professional dark interface from 320 px to 1920 px with the NaaB Tech monogram mark and inline SVG favicon;
+- collapsible diagnostic sections (Overview open by default; remaining sections expand on click, sidebar jump, search filter, or via **Expand all sections**);
 - full-text search over labels, values, descriptions and sources;
 - an “Only items needing attention” filter (warnings + critical);
 - per-section and total status counts, plus distinct unique checks and
   actionable findings — never a made-up health percentage;
 - expandable details, copy any value, copy the full text report;
-- authenticated JSON export and a print layout;
-- English (LTR) and Persian (RTL), remembered between visits;
+- authenticated JSON export and an expanded, script-free print layout;
 - keyboard access (`/` focuses search), skip link and visible focus states.
 
 ---
@@ -92,27 +92,9 @@ is handled per collector. One failed probe never breaks the dashboard.
 beyond a standard PHP build. Sessions are required; if they cannot start, the
 application refuses access rather than running unauthenticated.
 
-Executed for this delivery:
-
-- **PHP 7.4.33, 8.0.25, 8.1.27, 8.3.36, 8.4.27, 8.5.12 and 8.6.0** in isolated
-  Alpine roots, through PHP's built-in server;
-- **PHP 8.2.12 on Windows 11** (CLI and built-in server);
-- **PHP 8.4.27 through Nginx 1.28.3 + PHP-FPM**, over HTTP, direct local HTTPS,
-  and a TLS-terminating reverse proxy;
-- **PHP 8.4.11 on Kali Linux/WSL2** built-in server and Apache 2.4 `mod_php`
-  (the Apache run used the pre-final build).
-
-Every 1.0.0 HTTP suite run passed **124/124**. The 1.2.0 accuracy release was
-re-executed on Windows PHP 8.2.12 (**128/128** HTTP, **310/310** report
-consistency) and Linux PHP 8.4.11 (**310/310** report consistency plus a real
-CLI export with the serialized invariant). AlmaLinux, Ubuntu LTS, Debian
-stable, LiteSpeed, IIS, Caddy, Docker/Podman/LXC/Kubernetes, a production
-certificate/CDN and actual print-to-PDF output were **not executed** and are
-not claimed as tested. See `TEST-REPORT.md` for the exact environment matrix,
-counts and remaining limitations.
-
 No Composer, database, external service, CDN, external font or internet access
-is used at runtime.
+is used at runtime. See `KNOWN-LIMITATIONS.md` for collector-level and platform
+constraints.
 
 ---
 
@@ -273,7 +255,6 @@ change anything here.
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| Default language | English | Language for visitors who have not chosen one. Your own choice is also remembered in this browser. |
 | Idle session timeout | 1800 s | Sign out after this many seconds without activity (300–86400). |
 | Software version probes | Off | Runs a small fixed allow-list of read-only version commands. No shell string, no user input. |
 | IP allowlist | Empty | IPv4/IPv6 addresses or CIDR ranges allowed to sign in. Empty allows any client to reach the login form; authentication still applies. |
@@ -307,21 +288,22 @@ scans the filesystem for executables, and never changes server state.
 
 ## 7. Using the dashboard
 
-1. Choose a section from the left navigation (desktop) or the chip bar (mobile).
+1. Choose a section from the left navigation (desktop) or the chip bar (mobile)
+   to jump directly to and expand it, or click any section header to toggle it.
 2. Read the status tiles: **Good**, **Warning**, **Critical**, **Unknown**,
    **Total**. “Unknown” means “not readable in this environment”, not “disabled”
    and not zero.
-3. Use **Search** to filter all tables by label, value, description or source.
+3. Use **Search** to filter all tables by label, value, description or source
+   (matching sections open automatically while filtering).
 4. Enable **Only items needing attention** to see warnings and criticals.
-5. Expand individual **Details**, or use **Expand all details / Collapse all**.
+5. Toggle sections with **Expand all sections / Collapse all sections**, or
+   expand individual row **Details** with **Expand all details / Collapse all**.
 6. **Copy** an individual value, or **Copy full report** for a plain-text
    snapshot of the visible report.
 7. **Refresh system information** collects a fresh snapshot.
 8. **Export JSON** downloads the authenticated report; **Print report** opens a
-   clean, script-free print layout.
-9. Switch **FA / EN** at any time. The choice is stored in a one-year cookie and
-   in the session.
-10. **Log out** ends the session.
+   clean, expanded, script-free print layout.
+9. **Log out** ends the session.
 
 Every dashboard states that the values describe the environment at request time.
 This is a diagnostic snapshot, not continuous monitoring.
@@ -548,18 +530,17 @@ Development sources live in `src/`; `build.php` concatenates them into the
 single production file.
 
 ```bash
-php build.php                # build naab-syscheck.php
-php build.php --dev          # also build dev/naab-syscheck-dev.php (identical; no demo credentials)
-php -l naab-syscheck.php     # syntax check
-php tools/check.php          # collectors, translations and rendered pages
-php tests/report-regression.php  # JSON consistency, including the production fixtures
+php build.php                    # build naab-syscheck.php
+php -l naab-syscheck.php         # syntax check
+php tools/check.php              # collectors, labels and rendered pages
+php tests/report-regression.php  # JSON consistency, accuracy & UI regression suite
 bash tools/cli-report-check.sh   # real CLI report through private storage + invariant check
-php tools/http-test.sh       # HTTP/security suite (requires: php -S 127.0.0.1:8099 -t .)
+bash tools/http-test.sh          # HTTP/security suite (requires: php -S 127.0.0.1:8099 -t .)
 ```
 
-The development build is **identical** to production: it contains no demo
-password or debug endpoint. The HTTP suite performs first-time setup over HTTP
-with a temporary password.
+`naab-syscheck.php` contains no demo password or debug endpoint. The HTTP suite
+tests a temporary isolated copy over HTTP with an ephemeral passphrase and cleans
+up on exit.
 
 Useful CLI helpers (no server required):
 
@@ -572,10 +553,18 @@ These CLI helpers do not authenticate and do not modify the server; run them
 only from a trusted local shell. On a production web server, prefer the
 authenticated dashboard export.
 
-See `TECHNICAL-DOCUMENTATION.md`, `TEST-REPORT.md` and `KNOWN-LIMITATIONS.md` for
-architecture, exact test evidence and remaining limits.
+See `TECHNICAL-DOCUMENTATION.md` and `KNOWN-LIMITATIONS.md` for architecture and
+environment limitations.
 
 ---
+
+## About NaaB Tech
+
+Built by **NaaB Tech**:
+
+- Website: <https://naabtech.ir>
+- GitHub: <https://github.com/NaaBTech>
+- Contact: `info@naabtech.ir`
 
 ## Scope
 

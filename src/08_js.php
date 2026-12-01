@@ -161,7 +161,7 @@ function naab_js()
             if (section.hidden) {
                 return;
             }
-            var heading = section.querySelector('h2');
+            var heading = section.querySelector('.sec-title') || section.querySelector('h2');
             lines.push('', '## ' + (heading ? heading.textContent.trim() : ''));
             all('.group', section).forEach(function (group) {
                 if (group.hidden) {
@@ -207,18 +207,93 @@ function naab_js()
         });
     }
 
-    /* ---------------- search / filter ---------------- */
+    /* ---------------- collapsible sections & search / filter ---------------- */
     var search = doc.getElementById('diagnostic-search');
     var issues = doc.getElementById('issues-only');
     var counter = doc.getElementById('result-count');
     var noResults = doc.getElementById('no-results');
+    var sectionsBtn = doc.getElementById('toggle-sections');
     var rows = all('tr.row');
     var groups = all('[data-group]');
     var sections = all('section.section');
+    var preFilterOpen = null;
+
+    function isSectionOpen(section) {
+        return !section.classList.contains('is-collapsed');
+    }
+
+    function setSectionOpen(section, open) {
+        section.classList.toggle('is-collapsed', !open);
+        var btn = section.querySelector('.section-toggle');
+        if (btn) {
+            btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+        }
+    }
+
+    function syncSectionsButton() {
+        if (!sectionsBtn || !sections.length) {
+            return;
+        }
+        var allOpen = sections.every(isSectionOpen);
+        var label = sectionsBtn.querySelector('span');
+        if (label) {
+            label.textContent = allOpen
+                ? (sectionsBtn.getAttribute('data-label-collapse') || 'Collapse all sections')
+                : (sectionsBtn.getAttribute('data-label-expand') || 'Expand all sections');
+        }
+    }
+
+    sections.forEach(function (section) {
+        var toggle = section.querySelector('.section-toggle');
+        if (toggle) {
+            toggle.addEventListener('click', function () {
+                setSectionOpen(section, !isSectionOpen(section));
+                syncSectionsButton();
+            });
+        }
+    });
+
+    if (sectionsBtn) {
+        sectionsBtn.addEventListener('click', function () {
+            var targetOpen = !sections.every(isSectionOpen);
+            sections.forEach(function (section) {
+                setSectionOpen(section, targetOpen);
+            });
+            syncSectionsButton();
+        });
+        syncSectionsButton();
+    }
+
+    if (window.location.hash && window.location.hash.indexOf('#sec-') === 0) {
+        var initialTarget = doc.getElementById(window.location.hash.slice(1));
+        if (initialTarget) {
+            setSectionOpen(initialTarget, true);
+            syncSectionsButton();
+        }
+    }
+
+    all('.nav a[href^="#sec-"]').forEach(function (link) {
+        link.addEventListener('click', function () {
+            var id = link.getAttribute('href').slice(1);
+            var target = doc.getElementById(id);
+            if (target) {
+                setSectionOpen(target, true);
+                syncSectionsButton();
+            }
+            all('.nav a.active').forEach(function (active) {
+                active.classList.remove('active');
+            });
+            link.classList.add('active');
+        });
+    });
 
     function applyFilter() {
         var query = lower(search ? search.value.trim() : '');
         var onlyIssues = !!(issues && issues.checked);
+        var filterActive = !!(query || onlyIssues);
+        if (filterActive && preFilterOpen === null) {
+            preFilterOpen = sections.map(isSectionOpen);
+        }
         var visible = 0;
         rows.forEach(function (row) {
             var haystack = lower(row.getAttribute('data-search'));
@@ -239,18 +314,25 @@ function naab_js()
                 anyVisible = true;
             }
         });
-        sections.forEach(function (section) {
+        sections.forEach(function (section, index) {
             var hasRow = section.querySelector('tr.row:not([hidden])');
             section.hidden = !hasRow;
-            if (hasRow) {
+            if (filterActive && hasRow) {
                 anyVisible = true;
+                setSectionOpen(section, true);
+            } else if (!filterActive && preFilterOpen !== null && index < preFilterOpen.length) {
+                setSectionOpen(section, preFilterOpen[index]);
             }
         });
+        if (!filterActive) {
+            preFilterOpen = null;
+        }
+        syncSectionsButton();
         if (counter) {
-            counter.textContent = (query || onlyIssues) ? String(visible) : '';
+            counter.textContent = filterActive ? String(visible) : '';
         }
         if (noResults) {
-            noResults.hidden = anyVisible || (!query && !onlyIssues);
+            noResults.hidden = anyVisible || !filterActive;
         }
     }
     var filterTimer = null;
@@ -321,6 +403,7 @@ function naab_js()
 
     /* ---------------- print helper ---------------- */
     window.addEventListener('beforeprint', function () {
+        sections.forEach(function (section) { setSectionOpen(section, true); });
         all('details.det').forEach(function (detail) { detail.open = true; });
     });
 
@@ -406,13 +489,16 @@ function naab_cli_entry()
             exit(0);
         }
         if ($arg === '--report') {
-            $GLOBALS['NAAB_LANG'] = isset($GLOBALS['NAAB_LANG']) ? $GLOBALS['NAAB_LANG'] : 'en';
             if (NaabStore::init()) {
                 $GLOBALS['NAAB_CONFIG'] = naab_config_with_settings((array) $GLOBALS['NAAB_SYSCHECK_CONFIG'], NaabStore::settings());
-                $GLOBALS['NAAB_LANG'] = $GLOBALS['NAAB_CONFIG']['language'];
             }
             $report = naab_build_report();
-            echo json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE), PHP_EOL;
+            $json = json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+            if ($json === false) {
+                fwrite(STDERR, 'Error: failed to encode JSON report' . PHP_EOL);
+                exit(1);
+            }
+            echo $json, PHP_EOL;
             exit(0);
         }
     }
@@ -450,18 +536,6 @@ function naab_dispatch(array $config, $nonce)
         http_response_code(500);
         echo naab_render_error_page('ui.access_denied', 'ui.session_error', $nonce, 500);
         return;
-    }
-
-    // Language: explicit choice > session > long-lived cookie > stored default.
-    $requested = naab_get('lang');
-    if ($requested !== null && in_array($requested, ['fa', 'en'], true)) {
-        naab_set_language($requested);
-    } elseif (isset($_SESSION['naab_lang']) && in_array($_SESSION['naab_lang'], ['fa', 'en'], true)) {
-        $GLOBALS['NAAB_LANG'] = $_SESSION['naab_lang'];
-    } elseif (isset($_COOKIE['NAAB_LANG']) && in_array($_COOKIE['NAAB_LANG'], ['fa', 'en'], true)) {
-        naab_set_language($_COOKIE['NAAB_LANG']);
-    } else {
-        $GLOBALS['NAAB_LANG'] = $config['language'];
     }
 
     $allowedIps = (array) $config['allowed_ips'];
@@ -586,7 +660,6 @@ function naab_dispatch(array $config, $nonce)
 function naab_settings_view(array $config)
 {
     return [
-        'language'             => $config['language'],
         'session_idle_timeout' => (int) $config['session_idle_timeout'],
         'command_probes'       => (bool) $config['command_probes'],
         'show_sensitive_paths' => (bool) $config['show_sensitive_paths'],
@@ -648,7 +721,7 @@ function naab_handle_setup($nonce)
     $_SESSION['naab_last'] = time();
     $_SESSION['naab_fails'] = 0;
     naab_csrf_rotate();
-    naab_redirect(naab_self_url() . '?lang=' . $GLOBALS['NAAB_LANG']);
+    naab_redirect(naab_self_url());
 }
 
 function naab_handle_login(array $config, $nonce)
@@ -780,13 +853,11 @@ function naab_bootstrap(array $rawConfig)
 {
     if (defined('NAAB_SYSCHECK_NO_BOOT') && NAAB_SYSCHECK_NO_BOOT) {
         $GLOBALS['NAAB_CONFIG'] = naab_config_load($rawConfig);
-        $GLOBALS['NAAB_LANG'] = $GLOBALS['NAAB_CONFIG']['language'];
         return;
     }
 
     $config = naab_config_load($rawConfig);
     $GLOBALS['NAAB_CONFIG'] = $config;
-    $GLOBALS['NAAB_LANG'] = $config['language'];
 
     if (PHP_SAPI === 'cli') {
         naab_cli_entry();

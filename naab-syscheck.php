@@ -30,7 +30,6 @@
  *  ---------------------------------------------------------------------------
  *  DEFAULTS (change them in Settings, not here)
  *  ---------------------------------------------------------------------------
- *  language              string   'en' (English, default, LTR) or 'fa' (RTL).
  *  allowed_ips           array    Optional IPv4/IPv6 addresses or CIDR ranges.
  *  trusted_proxies       array    Proxies whose X-Forwarded-* headers are trusted.
  *  command_probes        bool     Allow allow-listed read-only version probes.
@@ -70,10 +69,6 @@
  * ==========================================================================*/
 
 $NAAB_SYSCHECK_CONFIG = [
-    // Default interface language for visitors who have not chosen one.
-    // 'en' = English (LTR), 'fa' = Persian (RTL).
-    'language'             => 'en',
-
     // Optional defaults for Settings (the UI is the normal way to change these).
     // IPv4/IPv6 addresses or CIDR ranges; empty = any client may reach login.
     'allowed_ips'          => [],
@@ -129,7 +124,6 @@ function naab_config_load(array $raw)
     $defaults = [
         'allowed_ips'           => [],
         'trusted_proxies'       => [],
-        'language'              => 'en',
         'command_probes'        => false,
         'show_sensitive_paths'  => false,
         'session_idle_timeout'  => 1800,
@@ -141,7 +135,6 @@ function naab_config_load(array $raw)
 
     $config['allowed_ips']          = is_array($config['allowed_ips']) ? array_values($config['allowed_ips']) : [];
     $config['trusted_proxies']      = is_array($config['trusted_proxies']) ? array_values($config['trusted_proxies']) : [];
-    $config['language']             = in_array($config['language'], ['fa', 'en'], true) ? $config['language'] : 'en';
     $config['command_probes']       = (bool) $config['command_probes'];
     $config['show_sensitive_paths'] = (bool) $config['show_sensitive_paths'];
     $config['session_idle_timeout'] = max(60, (int) $config['session_idle_timeout']);
@@ -159,7 +152,7 @@ function naab_config($key, $default = null)
 /** Merge persisted settings (from private storage) over file defaults. */
 function naab_config_with_settings(array $raw, array $settings)
 {
-    $allowed = ['language', 'allowed_ips', 'trusted_proxies', 'command_probes', 'show_sensitive_paths', 'session_idle_timeout'];
+    $allowed = ['allowed_ips', 'trusted_proxies', 'command_probes', 'show_sensitive_paths', 'session_idle_timeout'];
     foreach ($allowed as $key) {
         if (array_key_exists($key, $settings)) {
             $raw[$key] = $settings[$key];
@@ -172,8 +165,7 @@ function naab_config_with_settings(array $raw, array $settings)
 function naab_settings_from_post(array $input, array $base)
 {
     $settings = $base;
-    $settings['language'] = isset($input['language']) && in_array($input['language'], ['fa', 'en'], true)
-        ? $input['language'] : $base['language'];
+    unset($settings['language']);
     $timeout = isset($input['session_idle_timeout']) ? (int) $input['session_idle_timeout'] : (int) $base['session_idle_timeout'];
     $settings['session_idle_timeout'] = max(300, min(86400, $timeout));
     $settings['command_probes'] = !empty($input['command_probes']);
@@ -223,26 +215,6 @@ function naab_parse_ip_list($text)
     return [$valid, $invalid];
 }
 
-/** Persist the visitor's language choice and return it. */
-function naab_set_language($lang)
-{
-    if (!in_array($lang, ['fa', 'en'], true)) {
-        return false;
-    }
-    $_SESSION['naab_lang'] = $lang;
-    $GLOBALS['NAAB_LANG'] = $lang;
-    if (!headers_sent()) {
-        setcookie('NAAB_LANG', $lang, [
-            'expires'  => time() + 31536000,
-            'path'     => '/',
-            'secure'   => naab_is_https(),
-            'httponly' => true,
-            'samesite' => 'Lax',
-        ]);
-    }
-    return true;
-}
-
 /* ---------------------------------------------------------------------------
  * Output escaping / small formatting helpers
  * -------------------------------------------------------------------------*/
@@ -255,16 +227,12 @@ function naab_e($value)
 function naab_t($key, $fallback = null)
 {
     static $cache = [];
-    $lang = isset($GLOBALS['NAAB_LANG']) ? $GLOBALS['NAAB_LANG'] : 'en';
-    $cacheKey = $lang . '|' . $key;
-    if (isset($cache[$cacheKey])) {
-        return $cache[$cacheKey];
+    if (isset($cache[$key])) {
+        return $cache[$key];
     }
     $dict = naab_dictionary();
-    $index = $lang === 'fa' ? 0 : 1;
-    $out = null;
-    if (isset($dict[$key]) && isset($dict[$key][$index])) {
-        $out = $dict[$key][$index];
+    if (isset($dict[$key]) && is_string($dict[$key])) {
+        $out = $dict[$key];
     } elseif ($fallback !== null) {
         $out = $fallback;
     } else {
@@ -275,7 +243,7 @@ function naab_t($key, $fallback = null)
         }
         $out = ucwords(str_replace(['_', '-'], ' ', $short));
     }
-    $cache[$cacheKey] = $out;
+    $cache[$key] = $out;
     return $out;
 }
 
@@ -2468,11 +2436,11 @@ function naab_collect_os()
     $dmiVendor  = naab_read_file('/sys/class/dmi/id/sys_vendor', 512);
     if ($dmiProduct !== null) {
         $os['virt_evidence'][] = 'dmi_product_name';
-        $os['dmi_product'] = naab_safe_version(trim($dmiProduct));
+        $os['dmi_product'] = naab_safe_text($dmiProduct, 160);
     }
     if ($dmiVendor !== null) {
         $os['virt_evidence'][] = 'dmi_sys_vendor';
-        $os['dmi_vendor'] = naab_safe_version(trim($dmiVendor));
+        $os['dmi_vendor'] = naab_safe_text($dmiVendor, 160);
     }
     if ($os['virt_evidence']) {
         $os['virtualization'] = 'virtualized_or_vm_indicators';
@@ -2663,13 +2631,13 @@ function naab_collect_hardware()
     $boardName   = naab_read_file('/sys/class/dmi/id/board_name', 256);
     $bios        = naab_read_file('/sys/class/dmi/id/bios_version', 256);
     if ($boardVendor !== null) {
-        $h['board_vendor'] = naab_safe_version(trim($boardVendor));
+        $h['board_vendor'] = naab_safe_text($boardVendor, 160);
     }
     if ($boardName !== null) {
-        $h['board_name'] = naab_safe_version(trim($boardName));
+        $h['board_name'] = naab_safe_text($boardName, 160);
     }
     if ($bios !== null) {
-        $h['bios_version'] = naab_safe_version(trim($bios));
+        $h['bios_version'] = naab_safe_text($bios, 160);
     }
 
     return $h;
@@ -2863,7 +2831,7 @@ function naab_collect_network()
         'server_addr'   => naab_safe_text(naab_server('SERVER_ADDR'), 60),
         'server_name'   => naab_safe_text(naab_server('SERVER_NAME')),
         'request_host'  => naab_safe_text(naab_server('HTTP_HOST')),
-        'server_port'   => naab_server('SERVER_PORT'),
+        'server_port'   => naab_safe_text(naab_server('SERVER_PORT'), 16),
         'protocol'      => naab_safe_text(naab_server('SERVER_PROTOCOL'), 30),
         'scheme'        => null,
         'https'         => !empty($httpsContext['https']),
@@ -2920,30 +2888,50 @@ function naab_collect_network()
             $n['interface_source'] = 'net_get_interfaces()';
             $n['source'][] = 'net_get_interfaces()';
             foreach ($raw as $name => $entry) {
-                if (!preg_match('/^[A-Za-z0-9_.:@-]{1,32}$/', (string) $name)) {
+                $rawName = naab_safe_text((string) $name, 80);
+                if ($rawName === null) {
                     continue;
                 }
+                $descName = isset($entry['description']) && is_string($entry['description']) ? naab_safe_text($entry['description'], 80) : null;
+                $isGuid = (bool) preg_match('/^\{[0-9A-Fa-f-]{20,}\}$/', $rawName);
+                $displayName = ($isGuid && $descName !== null) ? $descName : $rawName;
                 $addresses = [];
+                $hasLoopAddr = false;
                 if (isset($entry['unicast']) && is_array($entry['unicast'])) {
                     foreach ($entry['unicast'] as $unicast) {
                         if (!isset($unicast['address']) || filter_var($unicast['address'], FILTER_VALIDATE_IP) === false) {
                             continue;
                         }
                         $address = $unicast['address'];
+                        if ($address === '127.0.0.1' || $address === '::1') {
+                            $hasLoopAddr = true;
+                        }
                         if (isset($unicast['prefix']) && is_numeric($unicast['prefix'])) {
                             $address .= '/' . (int) $unicast['prefix'];
                         }
                         $addresses[] = $address;
                     }
                 }
-                $interfaceMap[(string) $name] = [
-                    'name'      => (string) $name,
+                $mac = isset($entry['mac']) && is_string($entry['mac']) && trim($entry['mac']) !== '00:00:00:00:00:00'
+                    ? naab_safe_text(trim($entry['mac']), 30) : null;
+                $mtu = isset($entry['mtu']) && is_numeric($entry['mtu']) && (int) $entry['mtu'] > 0
+                    ? (int) $entry['mtu'] : null;
+                $isLoopback = $rawName === 'lo'
+                    || stripos($rawName, 'loopback') !== false
+                    || ($descName !== null && stripos($descName, 'loopback') !== false)
+                    || $hasLoopAddr;
+                $interfaceMap[$rawName] = [
+                    'id'        => $rawName,
+                    'name'      => $displayName,
                     'state'     => isset($entry['up']) ? (!empty($entry['up']) ? 'up' : 'down') : null,
                     'addresses' => $addresses,
-                    'mac'       => null,
-                    'mtu'       => null,
-                    'loopback'  => (string) $name === 'lo' || stripos((string) $name, 'loopback') !== false,
+                    'mac'       => $mac,
+                    'mtu'       => $mtu,
+                    'loopback'  => $isLoopback,
                 ];
+                if (count($interfaceMap) >= 20) {
+                    break;
+                }
             }
         }
     }
@@ -2962,6 +2950,7 @@ function naab_collect_network()
             $mtu = naab_read_file('/sys/class/net/' . $iface . '/mtu', 32);
             if (!isset($interfaceMap[$iface])) {
                 $interfaceMap[$iface] = [
+                    'id'        => $iface,
                     'name'      => $iface,
                     'state'     => $state !== null ? naab_safe_text(trim($state), 20) : null,
                     'addresses' => [],
@@ -2973,10 +2962,10 @@ function naab_collect_network()
             if ($interfaceMap[$iface]['state'] === null && $state !== null) {
                 $interfaceMap[$iface]['state'] = naab_safe_text(trim($state), 20);
             }
-            if ($mac !== null && trim($mac) !== '00:00:00:00:00:00') {
+            if ($interfaceMap[$iface]['mac'] === null && $mac !== null && trim($mac) !== '00:00:00:00:00:00') {
                 $interfaceMap[$iface]['mac'] = naab_safe_text(trim($mac), 30);
             }
-            if ($mtu !== null && ctype_digit(trim($mtu))) {
+            if ($interfaceMap[$iface]['mtu'] === null && $mtu !== null && ctype_digit(trim($mtu))) {
                 $interfaceMap[$iface]['mtu'] = (int) trim($mtu);
             }
         }
@@ -2985,16 +2974,26 @@ function naab_collect_network()
     $n['interfaces'] = array_values($interfaceMap);
 
     // Derive a visible IPv4/IPv6 address from the interface list only when the
-    // web server did not provide SERVER_ADDR. Never invent addresses.
+    // web server did not provide SERVER_ADDR. Prefer active, non-loopback links.
     if ($n['ipv4'] === null || $n['ipv6'] === null) {
-        foreach ($n['interfaces'] as $iface) {
-            foreach ($iface['addresses'] as $address) {
-                $ip = explode('/', $address, 2)[0];
-                if ($n['ipv4'] === null && filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
-                    $n['ipv4'] = $ip;
+        $passes = [
+            function ($iface) { return empty($iface['loopback']) && $iface['state'] === 'up'; },
+            function ($iface) { return empty($iface['loopback']); },
+            function ($iface) { return true; },
+        ];
+        foreach ($passes as $match) {
+            foreach ($n['interfaces'] as $iface) {
+                if (!$match($iface)) {
+                    continue;
                 }
-                if ($n['ipv6'] === null && filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) {
-                    $n['ipv6'] = $ip;
+                foreach ($iface['addresses'] as $address) {
+                    $ip = explode('/', $address, 2)[0];
+                    if ($n['ipv4'] === null && filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+                        $n['ipv4'] = $ip;
+                    }
+                    if ($n['ipv6'] === null && filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) {
+                        $n['ipv6'] = $ip;
+                    }
                 }
             }
         }
@@ -3019,9 +3018,7 @@ function naab_collect_network()
 }
 
 /* ============================================================================
- *  TRANSLATIONS — embedded, no external service required.
- *  Format: 'key' => ['Persian', 'English'].
- *  English is the default interface language; Persian is a full RTL option.
+ *  LABELS & MESSAGES — embedded English strings, no external service required.
  * ==========================================================================*/
 
 function naab_dictionary()
@@ -3032,1055 +3029,1052 @@ function naab_dictionary()
     }
     $dict = [
         /* ---- application / navigation ---------------------------------- */
-        'app.name' => ['NaaB SysCheck', 'NaaB SysCheck'],
-        'app.tagline' => ['ابزار حرفه‌ای بررسی و عیب‌یابی سرور و هاست', 'Professional server & hosting environment diagnostics'],
-        'ui.dashboard' => ['داشبورد', 'Dashboard'],
-        'ui.overview' => ['نمای کلی', 'Overview'],
-        'ui.nav' => ['بخش‌ها', 'Sections'],
-        'ui.language' => ['زبان', 'Language'],
-        'ui.language_fa' => ['فارسی', 'Persian'],
-        'ui.language_en' => ['English', 'English'],
-        'ui.sign_in' => ['ورود', 'Sign in'],
-        'ui.login' => ['ورود به داشبورد', 'Sign in to the dashboard'],
-        'ui.login_hint' => ['برای مشاهده اطلاعات سرور، رمز عبور را وارد کنید.', 'Enter the password to view server diagnostics.'],
-        'ui.password' => ['رمز عبور', 'Password'],
-        'ui.logout' => ['خروج', 'Log out'],
-        'ui.search' => ['جستجو', 'Search'],
-        'ui.search_placeholder' => ['جستجو در همه بخش‌ها…', 'Search all diagnostics…'],
-        'ui.refresh' => ['بروزرسانی اطلاعات', 'Refresh system information'],
-        'ui.export_json' => ['خروجی JSON', 'Export JSON'],
-        'ui.print' => ['چاپ گزارش', 'Print report'],
-        'ui.copy_report' => ['کپی گزارش کامل', 'Copy full report'],
-        'ui.copy' => ['کپی', 'Copy'],
-        'ui.copied' => ['کپی شد', 'Copied'],
-        'ui.copy_failed' => ['کپی ناموفق بود', 'Copy failed'],
-        'ui.expand_all' => ['باز کردن همه جزئیات', 'Expand all details'],
-        'ui.collapse_all' => ['بستن همه جزئیات', 'Collapse all details'],
-        'ui.good' => ['سالم', 'Good'],
-        'ui.warning' => ['هشدار', 'Warning'],
-        'ui.critical' => ['بحرانی', 'Critical'],
-        'ui.info' => ['اطلاعات', 'Information'],
-        'ui.unknown' => ['نامشخص', 'Unknown'],
-        'ui.total_checks' => ['کل بررسی‌ها', 'Total checks'],
-        'ui.unique_checks' => ['بررسی‌های یکتا', 'Unique checks'],
-        'ui.actionable_findings' => ['یافته‌های قابل اقدام', 'Actionable findings'],
-        'ui.count_scope' => ['شمارش‌ها فقط بررسی‌های یکتا را شامل می‌شوند؛ نمایش تکراری یک یافته در چند بخش دوباره شمرده نمی‌شود.', 'Counts cover unique checks only; a finding repeated in another section is not counted again.'],
-        'ui.not_observable' => ['قابل مشاهده نیست', 'Not observable'],
-        'ui.unlimited' => ['نامحدود', 'Unlimited'],
-        'ini.samesite_default' => ['تنظیم نشده — مرورگر پیش‌فرض خود را اعمال می‌کند', 'Not configured — the browser applies its own default'],
-        'ui.good_checks' => ['بررسی‌های سالم', 'Good checks'],
-        'ui.warning_checks' => ['هشدارها', 'Warnings'],
-        'ui.critical_checks' => ['موارد بحرانی', 'Critical checks'],
-        'ui.unknown_checks' => ['نامشخص', 'Unknown checks'],
-        'ui.summary' => ['خلاصه وضعیت', 'Diagnostic summary'],
-        'ui.snapshot' => ['تصویر لحظه‌ای', 'Snapshot'],
-        'ui.snapshot_note' => ['این اطلاعات وضعیت سرور را فقط در لحظه اجرای این درخواست نشان می‌دهد و پایش پیوسته نیست.', 'This information reflects the server only at the moment of this request. It is not continuous monitoring.'],
-        'ui.generated_at' => ['زمان تولید گزارش', 'Report generated at'],
-        'ui.source' => ['منبع', 'Source'],
-        'ui.recommendation' => ['توصیه', 'Recommendation'],
-        'ui.details' => ['جزئیات', 'Details'],
-        'ui.status' => ['وضعیت', 'Status'],
-        'ui.value' => ['مقدار', 'Value'],
-        'ui.close' => ['بستن', 'Close'],
-        'ui.issues_only' => ['فقط موارد نیازمند توجه', 'Only items needing attention'],
-        'ui.no_results' => ['موردی با این جستجو یافت نشد.', 'No diagnostics match this search.'],
-        'ui.setup_title' => ['تنظیم اولیه لازم است', 'Initial configuration required'],
-        'ui.setup_body' => ['رمز عبور هنوز تنظیم نشده است. تا زمانی که یک هش امن در فایل قرار نگیرد، هیچ اطلاعات تشخیصی نمایش داده نمی‌شود.', 'No password has been configured. Until a secure password hash is set in the file, no diagnostic information is exposed.'],
-        'ui.setup_cmd' => ['هش رمز را با دستور زیر بسازید و در بخش password_hash قرار دهید:', 'Generate a password hash with the command below and place it in password_hash:'],
-        'ui.setup_cli' => ['همچنین می‌توانید در خط فرمان اجرا کنید:', 'You can also run the built-in helper from the command line:'],
-        'ui.login_error' => ['رمز عبور نادرست است.', 'Incorrect password.'],
-        'ui.login_missing' => ['رمز عبور را وارد کنید.', 'Enter the password.'],
-        'ui.login_locked' => ['تلاش‌های ناموفق زیاد بوده است. ورود موقتاً قفل شده است.', 'Too many failed attempts. Sign-in is temporarily locked.'],
-        'ui.login_locked_wait' => ['ثانیه دیگر دوباره تلاش کنید.', 'seconds until you can try again.'],
-        'ui.csrf_error' => ['توکن امنیتی معتبر نیست. صفحه را دوباره بارگذاری کنید.', 'The security token is invalid. Reload the page.'],
-        'ui.session_error' => ['نشست امن قابل ایجاد نیست، بنابراین ورود ممکن نیست. تنظیمات session در PHP را بررسی کنید.', 'A secure session could not be started, so sign-in is not possible. Check the PHP session configuration.'],
-        'ui.ip_denied' => ['دسترسی از این نشانی IP مجاز نیست.', 'Access from this IP address is not allowed.'],
-        'ui.access_denied' => ['دسترسی مجاز نیست.', 'Access denied.'],
-        'ui.print_note' => ['گزارش تشخیصی — تصویر لحظه‌ای، نه پایش پیوسته', 'Diagnostic report — a point-in-time snapshot, not continuous monitoring'],
-        'ui.footer' => ['NaaB SysCheck — بررسی محیط سرور. پس از پایان کار فایل را حذف کنید.', 'NaaB SysCheck — server environment inspection. Delete the file when you are done.'],
-        'ui.hidden_path' => ['••• (مسیر پنهان)', '••• (path hidden)'],
-        'ui.redacted' => ['••• (محرمانه)', '••• (redacted)'],
-        'ui.none' => ['هیچ', 'None'],
-        'ui.on' => ['روشن', 'On'],
-        'ui.off' => ['خاموش', 'Off'],
-        'ui.yes' => ['بله', 'Yes'],
-        'ui.no' => ['خیر', 'No'],
-        'ui.available' => ['در دسترس', 'Available'],
-        'ui.not_available' => ['در دسترس نیست', 'Not available'],
-        'ui.detected' => ['شناسایی شد', 'Detected'],
-        'ui.not_detected' => ['شناسایی نشد', 'Not detected'],
-        'ui.not_applicable' => ['قابل اعمال نیست', 'Not applicable'],
-        'ui.not_configured' => ['پیکربندی نشده', 'Not configured'],
-        'ui.not_supported' => ['پشتیبانی نمی‌شود', 'Not supported'],
-        'ui.not_observed' => ['قابل مشاهده نیست', 'Not observable'],
-        'ui.binary_present' => ['فایل اجرایی موجود است', 'Binary present'],
-        'ui.restricted' => ['محدود شده', 'Restricted'],
-        'ui.pci_device' => ['شناسه دستگاه PCI', 'PCI device'],
-        'ui.logout_confirm' => ['از حساب خارج می‌شوید؟', 'Sign out?'],
-        'ui.skip' => ['پرش به محتوای اصلی', 'Skip to main content'],
-        'ui.menu' => ['منو', 'Menu'],
-        'ui.environment' => ['محیط اجرا', 'Environment'],
-        'ui.report' => ['گزارش', 'Report'],
-        'ui.settings' => ['تنظیمات', 'Settings'],
-        'ui.show_password' => ['نمایش', 'Show'],
-        'ui.hide_password' => ['پنهان', 'Hide'],
-        'ui.back_dashboard' => ['بازگشت به داشبورد', 'Back to dashboard'],
+        'app.name' => 'NaaB SysCheck',
+        'app.tagline' => 'Professional server & hosting environment diagnostics',
+        'ui.dashboard' => 'Dashboard',
+        'ui.overview' => 'Overview',
+        'ui.nav' => 'Sections',
+        'ui.sign_in' => 'Sign in',
+        'ui.login' => 'Sign in to the dashboard',
+        'ui.login_hint' => 'Enter the password to view server diagnostics.',
+        'ui.password' => 'Password',
+        'ui.logout' => 'Log out',
+        'ui.search' => 'Search',
+        'ui.search_placeholder' => 'Search all diagnostics…',
+        'ui.refresh' => 'Refresh system information',
+        'ui.export_json' => 'Export JSON',
+        'ui.print' => 'Print report',
+        'ui.copy_report' => 'Copy full report',
+        'ui.copy' => 'Copy',
+        'ui.copied' => 'Copied',
+        'ui.copy_failed' => 'Copy failed',
+        'ui.expand_all' => 'Expand all details',
+        'ui.collapse_all' => 'Collapse all details',
+        'ui.expand_sections' => 'Expand all sections',
+        'ui.collapse_sections' => 'Collapse all sections',
+        'ui.good' => 'Good',
+        'ui.warning' => 'Warning',
+        'ui.critical' => 'Critical',
+        'ui.info' => 'Information',
+        'ui.unknown' => 'Unknown',
+        'ui.total_checks' => 'Total checks',
+        'ui.unique_checks' => 'Unique checks',
+        'ui.actionable_findings' => 'Actionable findings',
+        'ui.count_scope' => 'Counts cover unique checks only; a finding repeated in another section is not counted again.',
+        'ui.not_observable' => 'Not observable',
+        'ui.unlimited' => 'Unlimited',
+        'ini.samesite_default' => 'Not configured — the browser applies its own default',
+        'ui.good_checks' => 'Good checks',
+        'ui.warning_checks' => 'Warnings',
+        'ui.critical_checks' => 'Critical checks',
+        'ui.unknown_checks' => 'Unknown checks',
+        'ui.summary' => 'Diagnostic summary',
+        'ui.snapshot' => 'Snapshot',
+        'ui.snapshot_note' => 'This information reflects the server only at the moment of this request. It is not continuous monitoring.',
+        'ui.generated_at' => 'Report generated at',
+        'ui.source' => 'Source',
+        'ui.recommendation' => 'Recommendation',
+        'ui.details' => 'Details',
+        'ui.status' => 'Status',
+        'ui.value' => 'Value',
+        'ui.close' => 'Close',
+        'ui.issues_only' => 'Only items needing attention',
+        'ui.no_results' => 'No diagnostics match this search.',
+        'ui.setup_title' => 'Initial configuration required',
+        'ui.setup_body' => 'No password has been configured. Until a secure password hash is set in the file, no diagnostic information is exposed.',
+        'ui.setup_cmd' => 'Generate a password hash with the command below and place it in password_hash:',
+        'ui.setup_cli' => 'You can also run the built-in helper from the command line:',
+        'ui.login_error' => 'Incorrect password.',
+        'ui.login_missing' => 'Enter the password.',
+        'ui.login_locked' => 'Too many failed attempts. Sign-in is temporarily locked.',
+        'ui.login_locked_wait' => 'seconds until you can try again.',
+        'ui.csrf_error' => 'The security token is invalid. Reload the page.',
+        'ui.session_error' => 'A secure session could not be started, so sign-in is not possible. Check the PHP session configuration.',
+        'ui.ip_denied' => 'Access from this IP address is not allowed.',
+        'ui.access_denied' => 'Access denied.',
+        'ui.print_note' => 'Diagnostic report — a point-in-time snapshot, not continuous monitoring',
+        'ui.footer' => 'NaaB SysCheck — server environment inspection. Delete the file when you are done.',
+        'ui.hidden_path' => '••• (path hidden)',
+        'ui.redacted' => '••• (redacted)',
+        'ui.none' => 'None',
+        'ui.on' => 'On',
+        'ui.off' => 'Off',
+        'ui.yes' => 'Yes',
+        'ui.no' => 'No',
+        'ui.available' => 'Available',
+        'ui.not_available' => 'Not available',
+        'ui.detected' => 'Detected',
+        'ui.not_detected' => 'Not detected',
+        'ui.not_applicable' => 'Not applicable',
+        'ui.not_configured' => 'Not configured',
+        'ui.not_supported' => 'Not supported',
+        'ui.not_observed' => 'Not observable',
+        'ui.binary_present' => 'Binary present',
+        'ui.restricted' => 'Restricted',
+        'ui.pci_device' => 'PCI device',
+        'ui.logout_confirm' => 'Sign out?',
+        'ui.skip' => 'Skip to main content',
+        'ui.menu' => 'Menu',
+        'ui.environment' => 'Environment',
+        'ui.report' => 'Report',
+        'ui.settings' => 'Settings',
+        'ui.show_password' => 'Show',
+        'ui.hide_password' => 'Hide',
+        'ui.back_dashboard' => 'Back to dashboard',
 
         /* ---- first-run setup ------------------------------------------- */
-        'setup.welcome' => ['به NaaB SysCheck خوش آمدید', 'Welcome to NaaB SysCheck'],
-        'setup.intro' => ['ابزار بررسی سرور تقریباً آماده است. برای محافظت از اطلاعات سرور یک رمز عبور بسازید.', 'Your server diagnostics tool is almost ready. Create a password to protect your server information.'],
-        'setup.create_password' => ['ساخت رمز عبور', 'Create password'],
-        'setup.confirm_password' => ['تکرار رمز عبور', 'Confirm password'],
-        'setup.password_hint' => ['حداقل ۱۲ کاراکتر. عبارت‌های طولانی و چندکلمه‌ای توصیه می‌شوند.', 'At least 12 characters. Long passphrases are recommended.'],
-        'setup.submit' => ['تکمیل نصب', 'Complete setup'],
-        'setup.once_note' => ['این نصب فقط یک‌بار انجام می‌شود. رمز به‌صورت خودکار هش و در فضای خصوصی ذخیره می‌شود؛ هرگز آن را نمی‌بینید.', 'Setup runs only once. Your password is hashed and stored in private storage automatically; you never handle the hash.'],
-        'setup.err_length' => ['رمز عبور باید حداقل ۱۲ کاراکتر باشد.', 'The password must be at least 12 characters long.'],
-        'setup.err_mismatch' => ['رمز عبور و تکرار آن یکسان نیستند.', 'The passwords do not match.'],
-        'setup.err_storage' => ['ذخیره‌سازی امن رمز ممکن نشد. مجوزهای پوشه خصوصی را بررسی کنید.', 'The password could not be stored securely. Check the private storage permissions.'],
-        'setup.err_unavailable' => ['این نصب دیگر در دسترس نیست.', 'This setup is no longer available.'],
-        'setup.err_locked' => ['تلاش‌های ناموفق زیاد بوده است. چند دقیقه صبر کنید و صفحه را دوباره بارگذاری کنید.', 'Too many setup attempts. Wait a few minutes and reload this page.'],
-        'setup.deploy_note' => ['اگر این فایل از اینترنت در دسترس است، همین حالا نصب را کامل کنید. در صورت امکان تا پایان نصب دسترسی به فایل را در سطح وب‌سرور محدود کنید.', 'If this file is reachable from the internet, complete setup now. If possible, restrict access to the file at the web-server level until setup is finished.'],
-        'setup.strength_weak' => ['ضعیف', 'Weak'],
-        'setup.strength_fair' => ['متوسط', 'Fair'],
-        'setup.strength_good' => ['خوب', 'Good'],
-        'setup.strength_strong' => ['قوی', 'Strong'],
+        'setup.welcome' => 'Welcome to NaaB SysCheck',
+        'setup.intro' => 'Your server diagnostics tool is almost ready. Create a password to protect your server information.',
+        'setup.create_password' => 'Create password',
+        'setup.confirm_password' => 'Confirm password',
+        'setup.password_hint' => 'At least 12 characters. Long passphrases are recommended.',
+        'setup.submit' => 'Complete setup',
+        'setup.once_note' => 'Setup runs only once. Your password is hashed and stored in private storage automatically; you never handle the hash.',
+        'setup.err_length' => 'The password must be at least 12 characters long.',
+        'setup.err_mismatch' => 'The passwords do not match.',
+        'setup.err_storage' => 'The password could not be stored securely. Check the private storage permissions.',
+        'setup.err_unavailable' => 'This setup is no longer available.',
+        'setup.err_locked' => 'Too many setup attempts. Wait a few minutes and reload this page.',
+        'setup.deploy_note' => 'If this file is reachable from the internet, complete setup now. If possible, restrict access to the file at the web-server level until setup is finished.',
+        'setup.strength_weak' => 'Weak',
+        'setup.strength_fair' => 'Fair',
+        'setup.strength_good' => 'Good',
+        'setup.strength_strong' => 'Strong',
 
         /* ---- password recovery ---------------------------------------- */
-        'login.recovery_title' => ['رمز عبور را فراموش کرده‌اید؟', 'Forgot your password?'],
-        'login.recovery_body' => ['این ابزار حساب کاربری یا ایمیل ندارد. برای بازنشانی، داده‌های محلی احراز هویت را حذف کنید:', 'There is no account or email system. To reset, remove the local authentication data:'],
-        'login.recovery_step_1' => ['در کنترل‌پنل هاست، File Manager را باز کنید و نمایش فایل‌های مخفی را فعال کنید.', 'Open File Manager in your hosting control panel and enable hidden files.'],
-        'login.recovery_step_2' => ['پوشه .naab-syscheck را در پوشه خانه حساب کاربری حذف کنید.', 'Delete the .naab-syscheck folder in your account home directory.'],
-        'login.recovery_step_3' => ['صفحه را دوباره بارگذاری کنید و رمز جدید بسازید.', 'Reload this page and create a new password.'],
-        'login.recovery_note' => ['این کار فقط احراز هویت و تنظیمات محلی همین ابزار را بازنشانی می‌کند و به فایل‌های دیگر سرور دست نمی‌زند.', 'This resets only this tool’s local authentication and settings; no other server files are touched.'],
+        'login.recovery_title' => 'Forgot your password?',
+        'login.recovery_body' => 'There is no account or email system. To reset, remove the local authentication data:',
+        'login.recovery_step_1' => 'Open File Manager in your hosting control panel and enable hidden files.',
+        'login.recovery_step_2' => 'Delete the .naab-syscheck folder in your account home directory.',
+        'login.recovery_step_3' => 'Reload this page and create a new password.',
+        'login.recovery_note' => 'This resets only this tool’s local authentication and settings; no other server files are touched.',
 
         /* ---- settings -------------------------------------------------- */
-        'settings.title' => ['تنظیمات', 'Settings'],
-        'settings.subtitle' => ['گزینه‌های این نصب را مدیریت کنید. بیشتر کاربران فقط به رمز عبور و زبان نیاز دارند.', 'Manage this installation. Most users only need the password and language.'],
-        'settings.general' => ['عمومی', 'General'],
-        'settings.general_desc' => ['زبان پیش‌فرض و مدت نشست.', 'Default language and session lifetime.'],
-        'settings.language' => ['زبان پیش‌فرض', 'Default language'],
-        'settings.language_help' => ['برای بازدیدکنندگانی که هنوز زبانی انتخاب نکرده‌اند. انتخاب شما در این مرورگر نیز ذخیره می‌شود.', 'Used for visitors who have not chosen a language. Your own choice is also remembered in this browser.'],
-        'settings.session_timeout' => ['پایان نشست غیرفعال (ثانیه)', 'Idle session timeout (seconds)'],
-        'settings.session_timeout_help' => ['بین ۳۰۰ و ۸۶۴۰۰ ثانیه. پس از این مدت باید دوباره وارد شوید.', 'Between 300 and 86400 seconds. You will need to sign in again after this period.'],
-        'settings.diagnostics' => ['جمع‌آوری اطلاعات', 'Diagnostic collection'],
-        'settings.diagnostics_desc' => ['همه بررسی‌ها فقط خواندنی هستند. این گزینه‌ها فقط دامنه جمع‌آوری را تغییر می‌دهند.', 'All checks are read-only. These options only change what is collected.'],
-        'settings.command_probes' => ['بررسی نسخه نرم‌افزارها', 'Software version probes'],
-        'settings.command_probes_help' => ['اجرای تعداد محدودی دستور نسخه با فهرست ثابت و زمان‌بندی کوتاه. به‌طور پیش‌فرض خاموش است.', 'Runs a small, fixed allowlist of read-only version commands with short timeouts. Off by default.'],
-        'settings.probes_warning' => ['با فعال بودن این گزینه، PHP می‌تواند فایل‌های اجرایی محدودی را اجرا کند. فقط در صورت نیاز و با شناخت سرور فعال کنید.', 'With this enabled, PHP may execute a limited set of binaries. Enable only if needed and if you understand the server.'],
-        'settings.sensitive_paths' => ['نمایش مسیرهای کامل', 'Show full filesystem paths'],
-        'settings.sensitive_paths_help' => ['مسیرها به‌طور پیش‌فرض پنهان می‌شوند. با فعال کردن این گزینه، مسیر ریشه اسناد، فایل PHP، فایل‌های INI، مسیر include، پوشه خانه و پوشه‌های موقت در داشبورد و خروجی JSON نمایش داده می‌شوند. گزارش را فقط با افراد مورد اعتماد به اشتراک بگذارید.', 'Paths are masked by default. Enabling this shows the document root, PHP script, INI files, include path, home directory and temporary directories in the dashboard and JSON export. Share such reports only with people you trust.'],
-        'settings.sensitive_paths_warning' => ['مسیرهای کامل در گزارش فعال است. پیش از ارسال گزارش به بیرون، این گزینه را خاموش کنید.', 'Full filesystem paths are enabled in reports. Turn this off before sharing a report externally.'],
-        'settings.access' => ['دسترسی', 'Access'],
-        'settings.access_desc' => ['محدود کردن دسترسی و پیکربندی پروکسی معکوس.', 'Restrict access and configure reverse proxies.'],
-        'settings.allowed_ips' => ['فهرست IPهای مجاز', 'Allowed IP addresses'],
-        'settings.allowed_ips_help' => ['هر خط یک IPv4/IPv6 یا CIDR. خالی = همه می‌توانند صفحه ورود را ببینند (ورود همچنان لازم است).', 'One IPv4/IPv6 address or CIDR per line. Empty = anyone may reach the login page (sign-in is still required).'],
-        'settings.trusted_proxies' => ['پروکسی‌های مورد اعتماد', 'Trusted proxies'],
-        'settings.trusted_proxies_help' => ['فقط در صورت قرار داشتن پشت پروکسی یا متعادل‌کننده باری که کنترلش می‌کنید. خالی = هدرهای Forwarded نادیده گرفته می‌شوند.', 'Only if you are behind a proxy or load balancer you control. Empty = Forwarded headers are ignored.'],
-        'settings.current_ip' => ['IP فعلی شما', 'Your current IP'],
-        'settings.ip_lockout_warning' => ['IP فعلی شما در فهرست مجاز نیست. با ذخیره این فهرست، دسترسی شما قطع می‌شود.', 'Your current IP is not in the allowlist. Saving it will lock you out.'],
-        'settings.save' => ['ذخیره تنظیمات', 'Save settings'],
-        'settings.saved' => ['تنظیمات ذخیره شد.', 'Settings saved.'],
-        'settings.security' => ['رمز عبور', 'Password'],
-        'settings.security_desc' => ['رمز عبور این نصب را تغییر دهید. حداقل ۱۲ کاراکتر.', 'Change this installation’s password. Minimum 12 characters.'],
-        'settings.current_password' => ['رمز فعلی', 'Current password'],
-        'settings.new_password' => ['رمز جدید', 'New password'],
-        'settings.change_password' => ['تغییر رمز عبور', 'Change password'],
-        'settings.password_changed' => ['رمز عبور تغییر کرد.', 'Password changed.'],
-        'settings.err_current' => ['رمز فعلی نادرست است.', 'The current password is incorrect.'],
-        'settings.err_password_mismatch' => ['رمز جدید و تکرار آن یکسان نیستند.', 'The new password and confirmation do not match.'],
-        'settings.err_password_length' => ['رمز جدید باید حداقل ۱۲ کاراکتر باشد.', 'The new password must be at least 12 characters long.'],
-        'settings.err_save' => ['تنظیمات ذخیره نشد. مجوزهای ذخیره‌سازی خصوصی را بررسی کنید.', 'Settings could not be saved. Check the private storage permissions.'],
-        'settings.err_ip' => ['این مقادیر IP معتبر نیستند:', 'These IP values are not valid:'],
-        'settings.err_timeout' => ['مهلت نشست باید بین ۳۰۰ و ۸۶۴۰۰ ثانیه باشد.', 'The session timeout must be between 300 and 86400 seconds.'],
-        'settings.storage' => ['ذخیره‌سازی خصوصی', 'Private storage'],
-        'settings.storage_desc' => ['رمز و تنظیمات در پوشه‌ای خارج از ریشه وب نگهداری می‌شوند.', 'Your password hash and settings live in a directory outside the web root.'],
-        'settings.storage_path' => ['مسیر داده', 'Data directory'],
-        'settings.storage_outside' => ['خارج از ریشه وب', 'Outside web root'],
-        'settings.storage_mode' => ['مجوز پوشه', 'Directory mode'],
-        'settings.storage_backend' => ['نوع ذخیره‌سازی', 'Storage backend'],
-        'settings.storage_persistent' => ['پایدار', 'Persistent'],
-        'settings.storage_temporary' => ['موقت (پوشه temp سیستم)', 'Temporary (system temp directory)'],
-        'settings.storage_tmp_notice' => ['این نصب از پوشه موقت سیستم استفاده می‌کند زیرا پوشه خانه حساب قابل نوشتن نیست. رمز و تنظیمات با مجوز 0700/0600 محافظت می‌شوند، اما سرویس پاک‌سازی فایل‌های موقت، تعمیرات هاست یا راه‌اندازی مجدد سرور ممکن است این پوشه را حذف کند. در آن صورت صفحه ایجاد رمز دوباره نمایش داده می‌شود و باید رمز تازه‌ای تعیین کنید.', 'This installation uses the system temporary directory because the account home directory is not writable. Your password hash and settings stay protected by 0700/0600 permissions, but temporary-file cleanup, host maintenance or a server restart may remove this directory. If that happens the setup page appears again and you will need to create a password.'],
-        'settings.installed_at' => ['زمان نصب', 'Installed at'],
-        'settings.recovery_hint' => ['برای بازنشانی رمز، پوشه .naab-syscheck نمایش‌داده‌شده در بالا را حذف کنید و صفحه را دوباره بارگذاری کنید. فایل‌های دیگر سرور دست‌نخورده می‌مانند.', 'To reset the password, delete the .naab-syscheck folder shown above and reload this page. Other server files are untouched.'],
+        'settings.title' => 'Settings',
+        'settings.subtitle' => 'Manage this installation. Most users only need the password and language.',
+        'settings.general' => 'General',
+        'settings.general_desc' => 'Default language and session lifetime.',
+        'settings.session_timeout' => 'Idle session timeout (seconds)',
+        'settings.session_timeout_help' => 'Between 300 and 86400 seconds. You will need to sign in again after this period.',
+        'settings.diagnostics' => 'Diagnostic collection',
+        'settings.diagnostics_desc' => 'All checks are read-only. These options only change what is collected.',
+        'settings.command_probes' => 'Software version probes',
+        'settings.command_probes_help' => 'Runs a small, fixed allowlist of read-only version commands with short timeouts. Off by default.',
+        'settings.probes_warning' => 'With this enabled, PHP may execute a limited set of binaries. Enable only if needed and if you understand the server.',
+        'settings.sensitive_paths' => 'Show full filesystem paths',
+        'settings.sensitive_paths_help' => 'Paths are masked by default. Enabling this shows the document root, PHP script, INI files, include path, home directory and temporary directories in the dashboard and JSON export. Share such reports only with people you trust.',
+        'settings.sensitive_paths_warning' => 'Full filesystem paths are enabled in reports. Turn this off before sharing a report externally.',
+        'settings.access' => 'Access',
+        'settings.access_desc' => 'Restrict access and configure reverse proxies.',
+        'settings.allowed_ips' => 'Allowed IP addresses',
+        'settings.allowed_ips_help' => 'One IPv4/IPv6 address or CIDR per line. Empty = anyone may reach the login page (sign-in is still required).',
+        'settings.trusted_proxies' => 'Trusted proxies',
+        'settings.trusted_proxies_help' => 'Only if you are behind a proxy or load balancer you control. Empty = Forwarded headers are ignored.',
+        'settings.current_ip' => 'Your current IP',
+        'settings.ip_lockout_warning' => 'Your current IP is not in the allowlist. Saving it will lock you out.',
+        'settings.save' => 'Save settings',
+        'settings.saved' => 'Settings saved.',
+        'settings.security' => 'Password',
+        'settings.security_desc' => 'Change this installation’s password. Minimum 12 characters.',
+        'settings.current_password' => 'Current password',
+        'settings.new_password' => 'New password',
+        'settings.change_password' => 'Change password',
+        'settings.password_changed' => 'Password changed.',
+        'settings.err_current' => 'The current password is incorrect.',
+        'settings.err_password_mismatch' => 'The new password and confirmation do not match.',
+        'settings.err_password_length' => 'The new password must be at least 12 characters long.',
+        'settings.err_save' => 'Settings could not be saved. Check the private storage permissions.',
+        'settings.err_ip' => 'These IP values are not valid:',
+        'settings.err_timeout' => 'The session timeout must be between 300 and 86400 seconds.',
+        'settings.storage' => 'Private storage',
+        'settings.storage_desc' => 'Your password hash and settings live in a directory outside the web root.',
+        'settings.storage_path' => 'Data directory',
+        'settings.storage_outside' => 'Outside web root',
+        'settings.storage_mode' => 'Directory mode',
+        'settings.storage_backend' => 'Storage backend',
+        'settings.storage_persistent' => 'Persistent',
+        'settings.storage_temporary' => 'Temporary (system temp directory)',
+        'settings.storage_tmp_notice' => 'This installation uses the system temporary directory because the account home directory is not writable. Your password hash and settings stay protected by 0700/0600 permissions, but temporary-file cleanup, host maintenance or a server restart may remove this directory. If that happens the setup page appears again and you will need to create a password.',
+        'settings.installed_at' => 'Installed at',
+        'settings.recovery_hint' => 'To reset the password, delete the .naab-syscheck folder shown above and reload this page. Other server files are untouched.',
 
         /* ---- storage failure ------------------------------------------ */
-        'storage.title' => ['ذخیره‌سازی خصوصی در دسترس نیست', 'Private storage is unavailable'],
-        'storage.body' => ['NaaB SysCheck نتوانست یک پوشه خصوصی و قابل نوشتن خارج از ریشه وب ایجاد کند، بنابراین برای جلوگیری از افشای اطلاعات متوقف شد.', 'NaaB SysCheck could not create a private, writable directory outside the web root, so it stopped to avoid exposing information.'],
-        'storage.explain' => ['رمز عبور و تنظیمات هرگز در پوشه عمومی ذخیره نمی‌شوند. یکی از موارد زیر را بررسی کنید:', 'Passwords and settings are never stored in a public folder. Check one of the following:'],
-        'storage.fix_home' => ['اطمینان حاصل کنید PHP می‌تواند در پوشه خانه حساب (خارج از public_html) بنویسد.', 'Make sure PHP can write to your account home directory (outside public_html).'],
-        'storage.fix_basedir' => ['اگر open_basedir فعال است، پوشه خانه را مجاز کنید.', 'If open_basedir is enabled, allow the account home directory.'],
-        'storage.fix_host' => ['اگر مشکل ادامه داشت، از پشتیبانی هاست بخواهید نوشتن در پوشه خانه را فعال کند.', 'If it persists, ask your host to allow writing to the account home directory.'],
-        'storage.fix_temp' => ['پوشه موقت سیستم (مثلاً /tmp) باید برای کاربر اجرای PHP قابل نوشتن و خارج از ریشه وب باشد.', 'The system temporary directory (for example /tmp) must be writable by the PHP user and outside the web root.'],
-        'storage.detail' => ['هیچ اطلاعات تشخیصی تا زمان حل این مشکل نمایش داده نمی‌شود. برای عیب‌یابی محلی می‌توانید در خط فرمان php naab-syscheck.php --storage را اجرا کنید.', 'No diagnostics are shown until this is resolved. For local troubleshooting you can run php naab-syscheck.php --storage from the command line.'],
+        'storage.title' => 'Private storage is unavailable',
+        'storage.body' => 'NaaB SysCheck could not create a private, writable directory outside the web root, so it stopped to avoid exposing information.',
+        'storage.explain' => 'Passwords and settings are never stored in a public folder. Check one of the following:',
+        'storage.fix_home' => 'Make sure PHP can write to your account home directory (outside public_html).',
+        'storage.fix_basedir' => 'If open_basedir is enabled, allow the account home directory.',
+        'storage.fix_host' => 'If it persists, ask your host to allow writing to the account home directory.',
+        'storage.fix_temp' => 'The system temporary directory (for example /tmp) must be writable by the PHP user and outside the web root.',
+        'storage.detail' => 'No diagnostics are shown until this is resolved. For local troubleshooting you can run php naab-syscheck.php --storage from the command line.',
 
-        'status.good' => ['سالم', 'Good'],
-        'status.warning' => ['هشدار', 'Warning'],
-        'status.critical' => ['بحرانی', 'Critical'],
-        'status.info' => ['اطلاعات', 'Information'],
-        'status.unknown' => ['نامشخص', 'Unknown'],
+        'status.good' => 'Good',
+        'status.warning' => 'Warning',
+        'status.critical' => 'Critical',
+        'status.info' => 'Information',
+        'status.unknown' => 'Unknown',
 
-        'unit.second_short' => ['ثانیه', 's'],
-        'unit.minute' => ['دقیقه', 'min'],
-        'unit.hour' => ['ساعت', 'h'],
-        'unit.day' => ['روز', 'd'],
-        'unit.cores' => ['هسته', 'cores'],
-        'unit.flags' => ['قابلیت', 'flags'],
-        'unit.values' => ['مقدار', 'values'],
-        'unit.seconds' => ['ثانیه', 'seconds'],
-        'unit.hours' => ['ساعت', 'hours'],
-        'unit.minutes' => ['دقیقه', 'minutes'],
-        'unit.entries' => ['ورودی', 'entries'],
+        'unit.second_short' => 's',
+        'unit.minute' => 'min',
+        'unit.hour' => 'h',
+        'unit.day' => 'd',
+        'unit.cores' => 'cores',
+        'unit.flags' => 'flags',
+        'unit.values' => 'values',
+        'unit.seconds' => 'seconds',
+        'unit.hours' => 'hours',
+        'unit.minutes' => 'minutes',
+        'unit.entries' => 'entries',
 
         /* ---- sections --------------------------------------------------- */
-        'section.overview' => ['نمای کلی', 'Overview'],
-        'section.hardware' => ['سخت‌افزار', 'Hardware'],
-        'section.os' => ['سیستم‌عامل', 'Operating system'],
-        'section.memory' => ['حافظه', 'Memory'],
-        'section.storage' => ['فضای ذخیره‌سازی', 'Storage'],
-        'section.network' => ['شبکه', 'Network'],
-        'section.web' => ['وب‌سرور', 'Web server'],
-        'section.php_runtime' => ['محیط اجرای PHP', 'PHP runtime'],
-        'section.php_extensions' => ['افزونه‌های PHP', 'PHP extensions'],
-        'section.php_config' => ['تنظیمات PHP', 'PHP configuration'],
-        'section.software' => ['نرم‌افزارها و سرویس‌ها', 'Software & services'],
-        'section.database' => ['درایورهای پایگاه داده', 'Database drivers'],
-        'section.cache' => ['کش و کارایی', 'Cache & performance'],
-        'section.security' => ['امنیت', 'Security'],
-        'section.permissions' => ['دسترسی‌ها', 'Permissions'],
-        'section.datetime' => ['تاریخ و زمان', 'Date & time'],
-        'section.advanced' => ['اطلاعات پیشرفته', 'Advanced information'],
+        'section.overview' => 'Overview',
+        'section.hardware' => 'Hardware',
+        'section.os' => 'Operating system',
+        'section.memory' => 'Memory',
+        'section.storage' => 'Storage',
+        'section.network' => 'Network',
+        'section.web' => 'Web server',
+        'section.php_runtime' => 'PHP runtime',
+        'section.php_extensions' => 'PHP extensions',
+        'section.php_config' => 'PHP configuration',
+        'section.software' => 'Software & services',
+        'section.database' => 'Database drivers',
+        'section.cache' => 'Cache & performance',
+        'section.security' => 'Security',
+        'section.permissions' => 'Permissions',
+        'section.datetime' => 'Date & time',
+        'section.advanced' => 'Advanced information',
 
         /* ---- groups ----------------------------------------------------- */
-        'group.overview_metrics' => ['شاخص‌های کلیدی', 'Key metrics'],
-        'group.overview_environment' => ['محیط سرور', 'Server environment'],
-        'group.cpu' => ['پردازنده', 'Processor'],
-        'group.cpu_limits' => ['محدودیت‌ها و بار پردازنده', 'CPU limits & load'],
-        'group.gpu' => ['کارت گرافیک', 'Graphics'],
-        'group.board' => ['مادربرد', 'Motherboard'],
-        'group.virtualization' => ['مجازی‌سازی', 'Virtualization'],
-        'group.os_identity' => ['شناسه سیستم‌عامل', 'OS identity'],
-        'group.kernel' => ['هسته و معماری', 'Kernel & architecture'],
-        'group.os_time' => ['زمان اجرا', 'Runtime'],
-        'group.container' => ['کانتینر', 'Container'],
-        'group.memory_host' => ['حافظه میزبان', 'Host memory'],
-        'group.memory_swap' => ['فضای Swap', 'Swap'],
-        'group.memory_cgroup' => ['سهمیه حافظه کانتینر', 'Container memory limit'],
-        'group.memory_php' => ['حافظه PHP', 'PHP memory'],
-        'group.storage_primary' => ['فضای اصلی', 'Primary volume'],
-        'group.storage_paths' => ['مسیرهای مرتبط', 'Related paths'],
-        'group.storage_status' => ['وضعیت دسترسی', 'Access status'],
-        'group.network_server' => ['شبکه سرور', 'Server network'],
-        'group.network_client' => ['کلاینت درخواست', 'Request client'],
-        'group.network_interfaces' => ['اینترفیس‌های شبکه', 'Network interfaces'],
-        'group.network_dns' => ['DNS', 'DNS'],
-        'group.network_extensions' => ['قابلیت‌های شبکه PHP', 'PHP network capabilities'],
-        'group.web_server' => ['وب‌سرور و اجرا', 'Web server & execution'],
-        'group.web_headers' => ['هدرهای امنیتی پاسخ', 'Response security headers'],
-        'group.web_modules' => ['ماژول‌های وب‌سرور', 'Web server modules'],
-        'group.php_core' => ['هسته PHP', 'PHP core'],
-        'group.php_config_files' => ['فایل‌های تنظیمات و مسیرها', 'Configuration files & paths'],
-        'group.php_limits' => ['محدودیت‌های اجرا', 'Execution limits'],
-        'group.php_flags' => ['پرچم‌های پیکربندی', 'Configuration flags'],
-        'group.php_process' => ['پردازش جاری PHP', 'Current PHP process'],
-        'group.php_inventory' => ['موجودی محیط', 'Environment inventory'],
-        'group.ext_summary' => ['خلاصه افزونه‌ها', 'Extension summary'],
-        'group.ext_meta' => ['نسخه کتابخانه‌های وابسته', 'Library versions'],
-        'group.ini_table' => ['جدول دستورالعمل‌های PHP', 'PHP directives'],
-        'group.sw_languages' => ['زبان‌های برنامه‌نویسی', 'Programming languages'],
-        'group.sw_web_servers' => ['وب‌سرورها', 'Web servers'],
-        'group.sw_databases' => ['نرم‌افزارهای پایگاه داده', 'Database software'],
-        'group.sw_cache' => ['نرم‌افزارهای کش', 'Cache software'],
-        'group.sw_dev_tools' => ['ابزارهای توسعه', 'Development tools'],
-        'group.sw_utilities' => ['ابزارهای سیستمی', 'Server utilities'],
-        'group.sw_media' => ['ابزارهای رسانه', 'Media tools'],
-        'group.sw_containers' => ['کانتینر و مجازی‌سازی', 'Containers & virtualization'],
-        'group.sw_system' => ['مدیریت سیستم', 'System management'],
-        'group.sw_policy' => ['سیاست اجرای دستورات', 'Command execution policy'],
-        'group.db_drivers' => ['درایورهای موجود', 'Available drivers'],
-        'group.db_pdo' => ['PDO', 'PDO'],
-        'group.opcache' => ['OPcache', 'OPcache'],
-        'group.apcu' => ['APCu', 'APCu'],
-        'group.realpath' => ['کش مسیر واقعی', 'Realpath cache'],
-        'group.php_security' => ['امنیت PHP', 'PHP security'],
-        'group.web_security' => ['امنیت وب', 'Web security'],
-        'group.os_security' => ['امنیت سیستم‌عامل', 'Operating system security'],
-        'group.security_alert' => ['هشدار امنیتی', 'Security alert'],
-        'group.permissions_table' => ['دسترسی مسیرها', 'Path permissions'],
-        'group.permissions_meta' => ['اطلاعات تکمیلی', 'Additional information'],
-        'group.time_now' => ['زمان فعلی', 'Current time'],
-        'group.time_sync' => ['همگام‌سازی زمان', 'Time synchronization'],
-        'group.adv_config' => ['پیکربندی و فرآیند', 'Configuration & process'],
-        'group.adv_env' => ['متغیرهای محیطی (مجاز)', 'Environment variables (allow-listed)'],
-        'group.adv_server' => ['متغیرهای سرور (مجاز)', 'Server variables (allow-listed)'],
-        'group.adv_rlimits' => ['محدودیت منابع فرآیند', 'Process resource limits'],
-        'group.adv_constants' => ['ثابت‌های PHP', 'PHP constants'],
+        'group.overview_metrics' => 'Key metrics',
+        'group.overview_environment' => 'Server environment',
+        'group.cpu' => 'Processor',
+        'group.cpu_limits' => 'CPU limits & load',
+        'group.gpu' => 'Graphics',
+        'group.board' => 'Motherboard',
+        'group.virtualization' => 'Virtualization',
+        'group.os_identity' => 'OS identity',
+        'group.kernel' => 'Kernel & architecture',
+        'group.os_time' => 'Runtime',
+        'group.container' => 'Container',
+        'group.memory_host' => 'Host memory',
+        'group.memory_swap' => 'Swap',
+        'group.memory_cgroup' => 'Container memory limit',
+        'group.memory_php' => 'PHP memory',
+        'group.storage_primary' => 'Primary volume',
+        'group.storage_paths' => 'Related paths',
+        'group.storage_status' => 'Access status',
+        'group.network_server' => 'Server network',
+        'group.network_client' => 'Request client',
+        'group.network_interfaces' => 'Network interfaces',
+        'group.network_dns' => 'DNS',
+        'group.network_extensions' => 'PHP network capabilities',
+        'group.web_server' => 'Web server & execution',
+        'group.web_headers' => 'Response security headers',
+        'group.web_modules' => 'Web server modules',
+        'group.php_core' => 'PHP core',
+        'group.php_config_files' => 'Configuration files & paths',
+        'group.php_limits' => 'Execution limits',
+        'group.php_flags' => 'Configuration flags',
+        'group.php_process' => 'Current PHP process',
+        'group.php_inventory' => 'Environment inventory',
+        'group.ext_summary' => 'Extension summary',
+        'group.ext_meta' => 'Library versions',
+        'group.ini_table' => 'PHP directives',
+        'group.sw_languages' => 'Programming languages',
+        'group.sw_web_servers' => 'Web servers',
+        'group.sw_databases' => 'Database software',
+        'group.sw_cache' => 'Cache software',
+        'group.sw_dev_tools' => 'Development tools',
+        'group.sw_utilities' => 'Server utilities',
+        'group.sw_media' => 'Media tools',
+        'group.sw_containers' => 'Containers & virtualization',
+        'group.sw_system' => 'System management',
+        'group.sw_policy' => 'Command execution policy',
+        'group.db_drivers' => 'Available drivers',
+        'group.db_pdo' => 'PDO',
+        'group.opcache' => 'OPcache',
+        'group.apcu' => 'APCu',
+        'group.realpath' => 'Realpath cache',
+        'group.php_security' => 'PHP security',
+        'group.web_security' => 'Web security',
+        'group.os_security' => 'Operating system security',
+        'group.security_alert' => 'Security alert',
+        'group.permissions_table' => 'Path permissions',
+        'group.permissions_meta' => 'Additional information',
+        'group.time_now' => 'Current time',
+        'group.time_sync' => 'Time synchronization',
+        'group.adv_config' => 'Configuration & process',
+        'group.adv_env' => 'Environment variables (allow-listed)',
+        'group.adv_server' => 'Server variables (allow-listed)',
+        'group.adv_rlimits' => 'Process resource limits',
+        'group.adv_constants' => 'PHP constants',
 
-        'extcat.core' => ['هسته و زمان اجرا', 'Core & runtime'],
-        'extcat.database' => ['پایگاه داده', 'Database'],
-        'extcat.security' => ['امنیت و رمزنگاری', 'Security & encryption'],
-        'extcat.network' => ['شبکه', 'Networking'],
-        'extcat.image' => ['تصویر و رسانه', 'Image & media'],
-        'extcat.xml' => ['XML و پردازش اسناد', 'XML & document processing'],
-        'extcat.performance' => ['کارایی و کش', 'Performance & cache'],
-        'extcat.text' => ['متن و بومی‌سازی', 'Text & localization'],
-        'extcat.archive' => ['آرشیو و فشرده‌سازی', 'Archive & compression'],
-        'extcat.system' => ['سیستم و فرآیند', 'System & process'],
-        'extcat.other' => ['سایر افزونه‌ها', 'Other extensions'],
+        'extcat.core' => 'Core & runtime',
+        'extcat.database' => 'Database',
+        'extcat.security' => 'Security & encryption',
+        'extcat.network' => 'Networking',
+        'extcat.image' => 'Image & media',
+        'extcat.xml' => 'XML & document processing',
+        'extcat.performance' => 'Performance & cache',
+        'extcat.text' => 'Text & localization',
+        'extcat.archive' => 'Archive & compression',
+        'extcat.system' => 'System & process',
+        'extcat.other' => 'Other extensions',
 
         /* ---- overview / hardware labels -------------------------------- */
-        'overview.os' => ['سیستم‌عامل', 'Operating system'],
-        'overview.hostname' => ['نام میزبان', 'Server hostname'],
-        'overview.cpu_model' => ['مدل پردازنده', 'CPU model'],
-        'overview.cpu_cores' => ['هسته‌های CPU قابل مشاهده', 'Visible CPU cores'],
-        'overview.ram_total' => ['کل حافظه', 'Total RAM'],
-        'overview.ram_available' => ['حافظه در دسترس', 'Available RAM'],
-        'overview.ram_usage' => ['مصرف حافظه', 'RAM usage'],
-        'overview.disk_total' => ['کل فضای دیسک', 'Total disk space'],
-        'overview.disk_used' => ['فضای مصرف‌شده', 'Used disk space'],
-        'overview.disk_free' => ['فضای آزاد', 'Free disk space'],
-        'overview.php_version' => ['نسخه PHP', 'PHP version'],
-        'overview.php_sapi' => ['SAPI در PHP', 'PHP SAPI'],
-        'overview.web_server' => ['وب‌سرور', 'Web server'],
-        'overview.uptime' => ['مدت روشن بودن سیستم', 'System uptime'],
-        'overview.server_time' => ['زمان سرور', 'Server time'],
-        'overview.timezone' => ['منطقه زمانی', 'Timezone'],
-        'overview.architecture' => ['معماری', 'Architecture'],
-        'overview.environment' => ['نوع محیط', 'Environment type'],
-        'overview.os_family' => ['خانواده سیستم‌عامل', 'OS family'],
-        'overview.kernel' => ['هسته', 'Kernel'],
-        'overview.container' => ['کانتینر', 'Container'],
-        'overview.virtualization' => ['مجازی‌سازی', 'Virtualization'],
-        'overview.cpu_quota' => ['سهمیه CPU', 'CPU quota'],
-        'overview.php_memory_limit' => ['محدودیت حافظه PHP', 'PHP memory limit'],
-        'overview.disk_filesystem' => ['فایل‌سیستم', 'Filesystem'],
+        'overview.os' => 'Operating system',
+        'overview.hostname' => 'Server hostname',
+        'overview.cpu_model' => 'CPU model',
+        'overview.cpu_cores' => 'Visible CPU cores',
+        'overview.ram_total' => 'Total RAM',
+        'overview.ram_available' => 'Available RAM',
+        'overview.ram_usage' => 'RAM usage',
+        'overview.disk_total' => 'Total disk space',
+        'overview.disk_used' => 'Used disk space',
+        'overview.disk_free' => 'Free disk space',
+        'overview.php_version' => 'PHP version',
+        'overview.php_sapi' => 'PHP SAPI',
+        'overview.web_server' => 'Web server',
+        'overview.uptime' => 'System uptime',
+        'overview.server_time' => 'Server time',
+        'overview.timezone' => 'Timezone',
+        'overview.architecture' => 'Architecture',
+        'overview.environment' => 'Environment type',
+        'overview.os_family' => 'OS family',
+        'overview.kernel' => 'Kernel',
+        'overview.container' => 'Container',
+        'overview.virtualization' => 'Virtualization',
+        'overview.cpu_quota' => 'CPU quota',
+        'overview.php_memory_limit' => 'PHP memory limit',
+        'overview.disk_filesystem' => 'Filesystem',
 
-        'hw.cpu_vendor' => ['سازنده پردازنده', 'CPU manufacturer'],
-        'hw.cpu_model' => ['مدل پردازنده', 'CPU model'],
-        'hw.cpu_arch' => ['معماری پردازنده', 'CPU architecture'],
-        'hw.cores_physical' => ['هسته‌های فیزیکی', 'Physical cores'],
-        'hw.cores_logical' => ['پردازنده‌های منطقی', 'Logical processors'],
-        'hw.cpu_frequency' => ['فرکانس پردازنده', 'CPU frequency'],
-        'hw.cpu_threads' => ['تردهای پردازنده', 'CPU threads'],
-        'hw.cpu_flags' => ['قابلیت‌های پردازنده', 'CPU flags'],
-        'hw.load_average' => ['میانگین بار سیستم', 'Load average'],
-        'hw.cpu_quota' => ['سهمیه CPU کانتینر', 'Container CPU quota'],
-        'hw.cpu_available' => ['CPUهای منطقی قابل مشاهده', 'Visible logical CPUs'],
-        'hw.gpu_model' => ['مدل کارت گرافیک', 'GPU model'],
-        'hw.gpu_vendor' => ['سازنده کارت گرافیک', 'GPU vendor'],
-        'hw.gpu_available' => ['وضعیت کارت گرافیک', 'GPU availability'],
-        'hw.board_vendor' => ['سازنده مادربرد', 'Motherboard vendor'],
-        'hw.board_name' => ['مدل مادربرد', 'Motherboard model'],
-        'hw.bios' => ['نسخه BIOS', 'BIOS version'],
-        'hw.hypervisor' => ['هایپروایزر', 'Hypervisor'],
-        'hw.container_type' => ['نوع کانتینر', 'Container type'],
+        'hw.cpu_vendor' => 'CPU manufacturer',
+        'hw.cpu_model' => 'CPU model',
+        'hw.cpu_arch' => 'CPU architecture',
+        'hw.cores_physical' => 'Physical cores',
+        'hw.cores_logical' => 'Logical processors',
+        'hw.cpu_frequency' => 'CPU frequency',
+        'hw.cpu_threads' => 'CPU threads',
+        'hw.cpu_flags' => 'CPU flags',
+        'hw.load_average' => 'Load average',
+        'hw.cpu_quota' => 'Container CPU quota',
+        'hw.cpu_available' => 'Visible logical CPUs',
+        'hw.gpu_model' => 'GPU model',
+        'hw.gpu_vendor' => 'GPU vendor',
+        'hw.gpu_available' => 'GPU availability',
+        'hw.board_vendor' => 'Motherboard vendor',
+        'hw.board_name' => 'Motherboard model',
+        'hw.bios' => 'BIOS version',
+        'hw.hypervisor' => 'Hypervisor',
+        'hw.container_type' => 'Container type',
 
-        'os.family' => ['خانواده سیستم‌عامل', 'OS family'],
-        'os.name' => ['نام سیستم‌عامل', 'OS name'],
-        'os.distro' => ['توزیع لینوکس', 'Linux distribution'],
-        'os.version' => ['نسخه توزیع', 'Distribution version'],
-        'os.architecture' => ['معماری سیستم‌عامل', 'OS architecture'],
-        'os.hostname' => ['نام میزبان', 'Hostname'],
-        'os.wsl' => ['زیرسیستم ویندوز برای لینوکس', 'Windows Subsystem for Linux'],
-        'os.kernel_name' => ['نام هسته', 'Kernel name'],
-        'os.kernel_release' => ['نسخه هسته', 'Kernel release'],
-        'os.kernel_version' => ['ساخت هسته', 'Kernel version'],
-        'os.system_type' => ['نوع سیستم', 'System type'],
-        'os.uptime' => ['مدت روشن بودن', 'Uptime'],
-        'os.boot_time' => ['زمان بوت', 'Boot time'],
-        'os.container_type' => ['نوع کانتینر', 'Container type'],
-        'os.docker' => ['داکر', 'Docker'],
-        'os.podman' => ['پادمان', 'Podman'],
-        'os.lxc' => ['LXC', 'LXC'],
-        'os.kubernetes' => ['کوبرنتیز', 'Kubernetes'],
-        'os.container_evidence' => ['نشانه‌های شناسایی', 'Detection evidence'],
-        'os.virtualization' => ['مجازی‌سازی', 'Virtualization'],
-        'os.virt_evidence' => ['نشانه‌های مجازی‌سازی', 'Virtualization evidence'],
-        'os.dmi_product' => ['محصول DMI', 'DMI product'],
-        'os.dmi_vendor' => ['سازنده DMI', 'DMI vendor'],
+        'os.family' => 'OS family',
+        'os.name' => 'OS name',
+        'os.distro' => 'Linux distribution',
+        'os.version' => 'Distribution version',
+        'os.architecture' => 'OS architecture',
+        'os.hostname' => 'Hostname',
+        'os.wsl' => 'Windows Subsystem for Linux',
+        'os.kernel_name' => 'Kernel name',
+        'os.kernel_release' => 'Kernel release',
+        'os.kernel_version' => 'Kernel version',
+        'os.system_type' => 'System type',
+        'os.uptime' => 'Uptime',
+        'os.boot_time' => 'Boot time',
+        'os.container_type' => 'Container type',
+        'os.docker' => 'Docker',
+        'os.podman' => 'Podman',
+        'os.lxc' => 'LXC',
+        'os.kubernetes' => 'Kubernetes',
+        'os.container_evidence' => 'Detection evidence',
+        'os.virtualization' => 'Virtualization',
+        'os.virt_evidence' => 'Virtualization evidence',
+        'os.dmi_product' => 'DMI product',
+        'os.dmi_vendor' => 'DMI vendor',
 
-        'mem.total' => ['کل حافظه فیزیکی', 'Total physical memory'],
-        'mem.free' => ['حافظه آزاد', 'Free memory'],
-        'mem.available' => ['حافظه در دسترس', 'Available memory'],
-        'mem.used' => ['حافظه مصرف‌شده', 'Used memory'],
-        'mem.buffers' => ['Buffers', 'Buffers'],
-        'mem.cached' => ['Cached', 'Cached'],
-        'mem.usage' => ['درصد مصرف', 'Usage'],
-        'mem.swap_total' => ['کل Swap', 'Swap total'],
-        'mem.swap_used' => ['Swap مصرف‌شده', 'Swap used'],
-        'mem.swap_free' => ['Swap آزاد', 'Swap free'],
-        'mem.swap_usage' => ['درصد Swap', 'Swap usage'],
-        'mem.cgroup_limit' => ['حد حافظه کانتینر', 'Container memory limit'],
-        'mem.cgroup_current' => ['مصرف فعلی کانتینر', 'Container current usage'],
-        'mem.cgroup_usage' => ['درصد مصرف کانتینر', 'Container usage'],
-        'mem.php_usage' => ['حافظه مصرفی PHP', 'PHP memory usage'],
-        'mem.php_peak' => ['اوج حافظه PHP', 'PHP peak memory'],
-        'mem.php_limit' => ['محدودیت حافظه PHP', 'PHP memory limit'],
-        'mem.php_usage_percent' => ['نسبت به محدودیت PHP', 'Of PHP limit'],
+        'mem.total' => 'Total physical memory',
+        'mem.free' => 'Free memory',
+        'mem.available' => 'Available memory',
+        'mem.used' => 'Used memory',
+        'mem.buffers' => 'Buffers',
+        'mem.cached' => 'Cached',
+        'mem.usage' => 'Usage',
+        'mem.swap_total' => 'Swap total',
+        'mem.swap_used' => 'Swap used',
+        'mem.swap_free' => 'Swap free',
+        'mem.swap_usage' => 'Swap usage',
+        'mem.cgroup_limit' => 'Container memory limit',
+        'mem.cgroup_current' => 'Container current usage',
+        'mem.cgroup_usage' => 'Container usage',
+        'mem.php_usage' => 'PHP memory usage',
+        'mem.php_peak' => 'PHP peak memory',
+        'mem.php_limit' => 'PHP memory limit',
+        'mem.php_usage_percent' => 'Of PHP limit',
 
-        'storage.total' => ['کل فضای دیسک', 'Total disk space'],
-        'storage.used' => ['فضای مصرف‌شده', 'Used disk space'],
-        'storage.free' => ['فضای آزاد', 'Free disk space'],
-        'storage.usage' => ['درصد مصرف', 'Usage'],
-        'storage.filesystem' => ['نوع فایل‌سیستم', 'Filesystem type'],
-        'storage.app_dir' => ['پوشه برنامه', 'Application directory'],
-        'storage.script' => ['فایل اسکریپت', 'Script file'],
-        'storage.doc_root' => ['ریشه اسناد', 'Document root'],
-        'storage.sys_temp' => ['پوشه موقت سیستم', 'System temporary directory'],
-        'storage.upload_tmp' => ['پوشه موقت آپلود', 'Upload temporary directory'],
-        'storage.session_path' => ['مسیر ذخیره نشست', 'Session storage path'],
-        'storage.free_short' => ['آزاد', 'free'],
-        'storage.readable' => ['قابل خواندن', 'Readable'],
-        'storage.writable' => ['قابل نوشتن', 'Writable'],
-        'storage.session_storage' => ['ذخیره‌سازی نشست', 'Session storage'],
+        'storage.total' => 'Total disk space',
+        'storage.used' => 'Used disk space',
+        'storage.free' => 'Free disk space',
+        'storage.usage' => 'Usage',
+        'storage.filesystem' => 'Filesystem type',
+        'storage.app_dir' => 'Application directory',
+        'storage.script' => 'Script file',
+        'storage.doc_root' => 'Document root',
+        'storage.sys_temp' => 'System temporary directory',
+        'storage.upload_tmp' => 'Upload temporary directory',
+        'storage.session_path' => 'Session storage path',
+        'storage.free_short' => 'free',
+        'storage.readable' => 'Readable',
+        'storage.writable' => 'Writable',
+        'storage.session_storage' => 'Session storage',
 
-        'net.server_ip' => ['IP سرور', 'Server IP'],
-        'net.hostname' => ['نام میزبان', 'Hostname'],
-        'net.server_name' => ['نام سرور', 'Server name'],
-        'net.server_port' => ['پورت سرور', 'Server port'],
-        'net.protocol' => ['پروتکل HTTP', 'HTTP protocol'],
-        'net.scheme' => ['طرح درخواست', 'Request scheme'],
-        'net.https' => ['HTTPS', 'HTTPS'],
-        'net.ipv4' => ['IPv4', 'IPv4'],
-        'net.ipv6' => ['IPv6', 'IPv6'],
-        'net.client_ip' => ['IP کلاینت', 'Client IP'],
-        'net.interfaces' => ['اینترفیس‌ها', 'Interfaces'],
-        'net.dns_resolvers' => ['DNS Resolverها', 'DNS resolvers'],
-        'net.curl' => ['cURL', 'cURL'],
-        'net.openssl' => ['OpenSSL', 'OpenSSL'],
-        'net.sockets' => ['Sockets', 'Sockets'],
+        'net.server_ip' => 'Server IP',
+        'net.hostname' => 'Hostname',
+        'net.server_name' => 'Server name',
+        'net.server_port' => 'Server port',
+        'net.protocol' => 'HTTP protocol',
+        'net.scheme' => 'Request scheme',
+        'net.https' => 'HTTPS',
+        'net.ipv4' => 'IPv4',
+        'net.ipv6' => 'IPv6',
+        'net.client_ip' => 'Client IP',
+        'net.interfaces' => 'Interfaces',
+        'net.dns_resolvers' => 'DNS resolvers',
+        'net.curl' => 'cURL',
+        'net.openssl' => 'OpenSSL',
+        'net.sockets' => 'Sockets',
 
-        'web.software' => ['نرم‌افزار سرور', 'Server software'],
-        'web.type' => ['نوع وب‌سرور', 'Web server type'],
-        'web.sapi' => ['رابط سرور (SAPI)', 'Server API'],
-        'web.protocol' => ['پروتکل', 'Protocol'],
-        'web.https' => ['HTTPS', 'HTTPS'],
-        'web.gateway' => ['رابط دروازه', 'Gateway interface'],
-        'web.apache_version' => ['نسخه Apache', 'Apache version'],
-        'web.mpm' => ['MPM آپاچی', 'Apache MPM'],
-        'web.h_x_frame' => ['X-Frame-Options', 'X-Frame-Options'],
-        'web.h_content_type' => ['X-Content-Type-Options', 'X-Content-Type-Options'],
-        'web.h_referrer' => ['Referrer-Policy', 'Referrer-Policy'],
-        'web.h_csp' => ['Content-Security-Policy', 'Content-Security-Policy'],
-        'web.h_hsts' => ['Strict-Transport-Security', 'Strict-Transport-Security'],
-        'web.h_permissions' => ['Permissions-Policy', 'Permissions-Policy'],
-        'web.h_powered_by' => ['X-Powered-By', 'X-Powered-By'],
-        'web.h_server' => ['هدر Server', 'Server header'],
-        'web.modules' => ['تعداد ماژول‌ها', 'Module count'],
+        'web.software' => 'Server software',
+        'web.type' => 'Web server type',
+        'web.sapi' => 'Server API',
+        'web.protocol' => 'Protocol',
+        'web.https' => 'HTTPS',
+        'web.gateway' => 'Gateway interface',
+        'web.apache_version' => 'Apache version',
+        'web.mpm' => 'Apache MPM',
+        'web.h_x_frame' => 'X-Frame-Options',
+        'web.h_content_type' => 'X-Content-Type-Options',
+        'web.h_referrer' => 'Referrer-Policy',
+        'web.h_csp' => 'Content-Security-Policy',
+        'web.h_hsts' => 'Strict-Transport-Security',
+        'web.h_permissions' => 'Permissions-Policy',
+        'web.h_powered_by' => 'X-Powered-By',
+        'web.h_server' => 'Server header',
+        'web.modules' => 'Module count',
 
-        'php.version' => ['نسخه PHP', 'PHP version'],
-        'php.version_id' => ['شناسه نسخه PHP', 'PHP version ID'],
-        'php.sapi' => ['SAPI', 'PHP SAPI'],
-        'php.zend_version' => ['نسخه Zend Engine', 'Zend Engine version'],
-        'php.zend_extension' => ['نسخه افزونه Zend', 'Zend extension version'],
-        'php.architecture' => ['معماری PHP', 'PHP architecture'],
-        'php.int_size' => ['اندازه Integer', 'Integer size'],
-        'php.os' => ['سیستم‌عامل PHP', 'PHP OS'],
-        'php.os_family' => ['خانواده سیستم‌عامل PHP', 'PHP OS family'],
-        'php.thread_safe' => ['Thread Safety', 'Thread safety'],
-        'php.debug_build' => ['نسخه Debug', 'Debug build'],
-        'php.ini_file' => ['فایل php.ini', 'Loaded php.ini'],
-        'php.ini_scanned' => ['فایل‌های INI اضافی', 'Additional INI files'],
-        'php.include_path' => ['مسیر Include', 'Include path'],
-        'php.timezone' => ['منطقه زمانی PHP', 'PHP timezone'],
-        'php.current_time' => ['زمان فعلی PHP', 'PHP current time'],
-        'php.binary' => ['مسیر باینری PHP', 'PHP binary'],
-        'php.memory_limit' => ['memory_limit', 'memory_limit'],
-        'php.upload_max' => ['upload_max_filesize', 'upload_max_filesize'],
-        'php.post_max' => ['post_max_size', 'post_max_size'],
-        'php.max_exec' => ['max_execution_time', 'max_execution_time'],
-        'php.max_input_time' => ['max_input_time', 'max_input_time'],
-        'php.max_input_vars' => ['max_input_vars', 'max_input_vars'],
-        'php.max_file_uploads' => ['max_file_uploads', 'max_file_uploads'],
-        'php.output_buffering' => ['output_buffering', 'output_buffering'],
-        'php.socket_timeout' => ['default_socket_timeout', 'default_socket_timeout'],
-        'php.zlib_compression' => ['zlib.output_compression', 'zlib.output_compression'],
-        'php.file_uploads' => ['file_uploads', 'file_uploads'],
-        'php.short_open_tag' => ['short_open_tag', 'short_open_tag'],
-        'php.allow_url_fopen' => ['allow_url_fopen', 'allow_url_fopen'],
-        'php.allow_url_include' => ['allow_url_include', 'allow_url_include'],
-        'php.disabled_functions' => ['توابع غیرفعال', 'Disabled functions'],
-        'php.open_basedir' => ['open_basedir', 'open_basedir'],
-        'php.error_reporting' => ['error_reporting', 'error_reporting'],
-        'php.log_errors' => ['log_errors', 'log_errors'],
-        'php.display_errors' => ['display_errors', 'display_errors'],
-        'php.session_support' => ['پشتیبانی نشست', 'Session support'],
-        'php.opcache_available' => ['OPcache', 'OPcache'],
-        'php.memory_usage' => ['مصرف حافظه فعلی', 'Current memory usage'],
-        'php.memory_peak' => ['اوج مصرف حافظه', 'Peak memory usage'],
-        'php.memory_of_limit' => ['نسبت به محدودیت', 'Of memory limit'],
-        'php.pid' => ['شناسه فرآیند', 'Process ID'],
-        'php.current_user' => ['کاربر جاری', 'Current user'],
-        'php.process_user' => ['کاربر فرآیند', 'Process user'],
-        'php.cpu_time' => ['زمان پردازنده', 'CPU time'],
-        'php.gc_enabled' => ['Garbage Collection', 'Garbage collection'],
-        'php.realpath_size' => ['اندازه کش realpath', 'Realpath cache size'],
-        'php.realpath_ttl' => ['TTL کش realpath', 'Realpath cache TTL'],
-        'php.loaded_extensions' => ['افزونه‌های بارگذاری‌شده', 'Loaded extensions'],
-        'php.zend_extensions' => ['افزونه‌های Zend', 'Zend extensions'],
-        'php.php_binary' => ['مسیر PHP', 'PHP binary'],
-        'php.sys_temp' => ['پوشه موقت سیستم', 'System temp directory'],
-        'php.upload_tmp' => ['پوشه موقت آپلود', 'Upload temp directory'],
+        'php.version' => 'PHP version',
+        'php.version_id' => 'PHP version ID',
+        'php.sapi' => 'PHP SAPI',
+        'php.zend_version' => 'Zend Engine version',
+        'php.zend_extension' => 'Zend extension version',
+        'php.architecture' => 'PHP architecture',
+        'php.int_size' => 'Integer size',
+        'php.os' => 'PHP OS',
+        'php.os_family' => 'PHP OS family',
+        'php.thread_safe' => 'Thread safety',
+        'php.debug_build' => 'Debug build',
+        'php.ini_file' => 'Loaded php.ini',
+        'php.ini_scanned' => 'Additional INI files',
+        'php.include_path' => 'Include path',
+        'php.timezone' => 'PHP timezone',
+        'php.current_time' => 'PHP current time',
+        'php.binary' => 'PHP binary',
+        'php.memory_limit' => 'memory_limit',
+        'php.upload_max' => 'upload_max_filesize',
+        'php.post_max' => 'post_max_size',
+        'php.max_exec' => 'max_execution_time',
+        'php.max_input_time' => 'max_input_time',
+        'php.max_input_vars' => 'max_input_vars',
+        'php.max_file_uploads' => 'max_file_uploads',
+        'php.output_buffering' => 'output_buffering',
+        'php.socket_timeout' => 'default_socket_timeout',
+        'php.zlib_compression' => 'zlib.output_compression',
+        'php.file_uploads' => 'file_uploads',
+        'php.short_open_tag' => 'short_open_tag',
+        'php.allow_url_fopen' => 'allow_url_fopen',
+        'php.allow_url_include' => 'allow_url_include',
+        'php.disabled_functions' => 'Disabled functions',
+        'php.open_basedir' => 'open_basedir',
+        'php.error_reporting' => 'error_reporting',
+        'php.log_errors' => 'log_errors',
+        'php.display_errors' => 'display_errors',
+        'php.session_support' => 'Session support',
+        'php.opcache_available' => 'OPcache',
+        'php.memory_usage' => 'Current memory usage',
+        'php.memory_peak' => 'Peak memory usage',
+        'php.memory_of_limit' => 'Of memory limit',
+        'php.pid' => 'Process ID',
+        'php.current_user' => 'Current user',
+        'php.process_user' => 'Process user',
+        'php.cpu_time' => 'CPU time',
+        'php.gc_enabled' => 'Garbage collection',
+        'php.realpath_size' => 'Realpath cache size',
+        'php.realpath_ttl' => 'Realpath cache TTL',
+        'php.loaded_extensions' => 'Loaded extensions',
+        'php.zend_extensions' => 'Zend extensions',
+        'php.php_binary' => 'PHP binary',
+        'php.sys_temp' => 'System temp directory',
+        'php.upload_tmp' => 'Upload temp directory',
 
-        'ext.total' => ['کل افزونه‌ها', 'Total extensions'],
-        'ext.name' => ['افزونه', 'Extension'],
-        'ext.version' => ['نسخه', 'Version'],
-        'ext.type' => ['نوع', 'Type'],
-        'ext.functions' => ['تعداد توابع', 'Functions'],
-        'ext.type_zend' => ['Zend', 'Zend'],
-        'ext.type_php' => ['PHP', 'PHP'],
-        'ext.none' => ['هیچ افزونه‌ای شناسایی نشد', 'No extensions detected'],
-        'ext.openssl_version' => ['نسخه OpenSSL', 'OpenSSL version'],
-        'ext.icu_version' => ['نسخه ICU', 'ICU version'],
-        'ext.libxml_version' => ['نسخه libxml', 'libxml version'],
-        'ext.libzip_version' => ['نسخه libzip', 'libzip version'],
-        'ext.sodium_version' => ['نسخه Sodium', 'Sodium version'],
-        'ext.pdo_drivers' => ['درایورهای PDO', 'PDO drivers'],
+        'ext.total' => 'Total extensions',
+        'ext.name' => 'Extension',
+        'ext.version' => 'Version',
+        'ext.type' => 'Type',
+        'ext.functions' => 'Functions',
+        'ext.type_zend' => 'Zend',
+        'ext.type_php' => 'PHP',
+        'ext.none' => 'No extensions detected',
+        'ext.openssl_version' => 'OpenSSL version',
+        'ext.icu_version' => 'ICU version',
+        'ext.libxml_version' => 'libxml version',
+        'ext.libzip_version' => 'libzip version',
+        'ext.sodium_version' => 'Sodium version',
+        'ext.pdo_drivers' => 'PDO drivers',
 
-        'ini.directive' => ['دستورالعمل', 'Directive'],
-        'ini.current' => ['مقدار فعلی', 'Current value'],
-        'ini.master' => ['مقدار اصلی', 'Master value'],
-        'ini.recommended' => ['مقدار پیشنهادی', 'Recommended'],
+        'ini.directive' => 'Directive',
+        'ini.current' => 'Current value',
+        'ini.master' => 'Master value',
+        'ini.recommended' => 'Recommended',
 
-        'sw.name' => ['نرم‌افزار', 'Software'],
-        'sw.binary' => ['مسیر اجرایی', 'Binary'],
-        'sw.version' => ['نسخه', 'Version'],
-        'sw.languages' => ['زبان‌های برنامه‌نویسی', 'Programming languages'],
-        'sw.web_servers' => ['وب‌سرورها', 'Web servers'],
-        'sw.databases' => ['پایگاه داده', 'Database software'],
-        'sw.cache' => ['کش', 'Cache software'],
-        'sw.dev_tools' => ['ابزارهای توسعه', 'Development tools'],
-        'sw.utilities' => ['ابزارهای سرور', 'Server utilities'],
-        'sw.media' => ['ابزارهای رسانه', 'Media tools'],
-        'sw.containers' => ['کانتینرها', 'Containers'],
-        'sw.system' => ['مدیریت سیستم', 'System management'],
-        'sw.policy' => ['سیاست اجرا', 'Execution policy'],
-        'sw.probes_enabled' => ['اجرای بررسی نسخه', 'Version probes'],
-        'sw.probe_capability' => ['قابلیت اجرای دستور', 'Command capability'],
-        'sw.php_cli' => ['PHP CLI', 'PHP CLI'],
-        'sw.python3' => ['Python 3', 'Python 3'],
-        'sw.python' => ['Python', 'Python'],
-        'sw.node' => ['Node.js', 'Node.js'],
-        'sw.perl' => ['Perl', 'Perl'],
-        'sw.ruby' => ['Ruby', 'Ruby'],
-        'sw.composer' => ['Composer', 'Composer'],
-        'sw.git' => ['Git', 'Git'],
-        'sw.npm' => ['npm', 'npm'],
-        'sw.npx' => ['npx', 'npx'],
-        'sw.curl' => ['cURL', 'cURL'],
-        'sw.wget' => ['Wget', 'Wget'],
-        'sw.zip' => ['Zip', 'Zip'],
-        'sw.unzip' => ['Unzip', 'Unzip'],
-        'sw.tar' => ['Tar', 'Tar'],
-        'sw.rsync' => ['Rsync', 'Rsync'],
-        'sw.imagemagick' => ['ImageMagick', 'ImageMagick'],
-        'sw.ffmpeg' => ['FFmpeg', 'FFmpeg'],
-        'sw.docker' => ['Docker', 'Docker'],
-        'sw.podman' => ['Podman', 'Podman'],
-        'sw.lxc' => ['LXC', 'LXC'],
-        'sw.systemctl' => ['systemctl', 'systemctl'],
-        'sw.crontab' => ['cron', 'cron'],
-        'sw.apt' => ['APT', 'APT'],
-        'sw.dnf' => ['DNF', 'DNF'],
-        'sw.yum' => ['YUM', 'YUM'],
-        'sw.apk' => ['APK', 'APK'],
-        'sw.pacman' => ['Pacman', 'Pacman'],
-        'sw.mysql' => ['کلاینت MySQL / MariaDB', 'MySQL / MariaDB client'],
-        'sw.psql' => ['PostgreSQL', 'PostgreSQL'],
-        'sw.sqlite3' => ['SQLite', 'SQLite'],
-        'sw.redis' => ['Redis', 'Redis'],
-        'sw.memcached' => ['Memcached', 'Memcached'],
-        'sw.nginx' => ['Nginx', 'Nginx'],
-        'sw.apache' => ['Apache', 'Apache'],
-        'sw.litespeed' => ['LiteSpeed', 'LiteSpeed'],
-        'sw.php_fpm' => ['PHP-FPM', 'PHP-FPM'],
+        'sw.name' => 'Software',
+        'sw.binary' => 'Binary',
+        'sw.version' => 'Version',
+        'sw.languages' => 'Programming languages',
+        'sw.web_servers' => 'Web servers',
+        'sw.databases' => 'Database software',
+        'sw.cache' => 'Cache software',
+        'sw.dev_tools' => 'Development tools',
+        'sw.utilities' => 'Server utilities',
+        'sw.media' => 'Media tools',
+        'sw.containers' => 'Containers',
+        'sw.system' => 'System management',
+        'sw.policy' => 'Execution policy',
+        'sw.probes_enabled' => 'Version probes',
+        'sw.probe_capability' => 'Command capability',
+        'sw.php_cli' => 'PHP CLI',
+        'sw.python3' => 'Python 3',
+        'sw.python' => 'Python',
+        'sw.node' => 'Node.js',
+        'sw.perl' => 'Perl',
+        'sw.ruby' => 'Ruby',
+        'sw.composer' => 'Composer',
+        'sw.git' => 'Git',
+        'sw.npm' => 'npm',
+        'sw.npx' => 'npx',
+        'sw.curl' => 'cURL',
+        'sw.wget' => 'Wget',
+        'sw.zip' => 'Zip',
+        'sw.unzip' => 'Unzip',
+        'sw.tar' => 'Tar',
+        'sw.rsync' => 'Rsync',
+        'sw.imagemagick' => 'ImageMagick',
+        'sw.ffmpeg' => 'FFmpeg',
+        'sw.docker' => 'Docker',
+        'sw.podman' => 'Podman',
+        'sw.lxc' => 'LXC',
+        'sw.systemctl' => 'systemctl',
+        'sw.crontab' => 'cron',
+        'sw.apt' => 'APT',
+        'sw.dnf' => 'DNF',
+        'sw.yum' => 'YUM',
+        'sw.apk' => 'APK',
+        'sw.pacman' => 'Pacman',
+        'sw.mysql' => 'MySQL / MariaDB client',
+        'sw.psql' => 'PostgreSQL',
+        'sw.sqlite3' => 'SQLite',
+        'sw.redis' => 'Redis',
+        'sw.memcached' => 'Memcached',
+        'sw.nginx' => 'Nginx',
+        'sw.apache' => 'Apache',
+        'sw.litespeed' => 'LiteSpeed',
+        'sw.php_fpm' => 'PHP-FPM',
 
-        'db.driver' => ['درایور', 'Driver'],
-        'db.client_version' => ['نسخه کتابخانه کلاینت', 'Client library version'],
-        'db.pdo_drivers' => ['درایورهای موجود PDO', 'Available PDO drivers'],
-        'db.connection_tested' => ['اتصال آزمایش شده؟', 'Connection tested?'],
+        'db.driver' => 'Driver',
+        'db.client_version' => 'Client library version',
+        'db.pdo_drivers' => 'Available PDO drivers',
+        'db.connection_tested' => 'Connection tested?',
 
-        'cache.opcache_enabled' => ['وضعیت OPcache', 'OPcache status'],
-        'cache.opcache_hit_rate' => ['نرخ Hit', 'Hit rate'],
-        'cache.opcache_hits' => ['تعداد Hit', 'Hits'],
-        'cache.opcache_misses' => ['تعداد Miss', 'Misses'],
-        'cache.opcache_scripts' => ['اسکریپت‌های کش‌شده', 'Cached scripts'],
-        'cache.opcache_used_memory' => ['حافظه مصرف‌شده', 'Used memory'],
-        'cache.opcache_free_memory' => ['حافظه آزاد', 'Free memory'],
-        'cache.opcache_wasted' => ['حافظه تلف‌شده', 'Wasted memory'],
-        'cache.opcache_restart_pending' => ['ری‌استارت در انتظار', 'Restart pending'],
-        'cache.opcache_jit' => ['JIT', 'JIT'],
-        'cache.opcache_note' => ['وضعیت OPcache', 'OPcache note'],
-        'cache.opcache_available' => ['دسترس‌پذیری OPcache', 'OPcache availability'],
-        'cache.apcu_enabled' => ['وضعیت APCu', 'APCu status'],
-        'cache.apcu_version' => ['نسخه APCu', 'APCu version'],
-        'cache.realpath_enabled' => ['وضعیت کش', 'Cache status'],
-        'cache.realpath_size' => ['اندازه کش', 'Cache size'],
-        'cache.realpath_entries' => ['تعداد ورودی‌ها', 'Entries'],
+        'cache.opcache_enabled' => 'OPcache status',
+        'cache.opcache_hit_rate' => 'Hit rate',
+        'cache.opcache_hits' => 'Hits',
+        'cache.opcache_misses' => 'Misses',
+        'cache.opcache_scripts' => 'Cached scripts',
+        'cache.opcache_used_memory' => 'Used memory',
+        'cache.opcache_free_memory' => 'Free memory',
+        'cache.opcache_wasted' => 'Wasted memory',
+        'cache.opcache_restart_pending' => 'Restart pending',
+        'cache.opcache_jit' => 'JIT',
+        'cache.opcache_note' => 'OPcache note',
+        'cache.opcache_available' => 'OPcache availability',
+        'cache.apcu_enabled' => 'APCu status',
+        'cache.apcu_version' => 'APCu version',
+        'cache.realpath_enabled' => 'Cache status',
+        'cache.realpath_size' => 'Cache size',
+        'cache.realpath_entries' => 'Entries',
 
-        'sec.display_errors' => ['display_errors', 'display_errors'],
-        'sec.display_startup_errors' => ['display_startup_errors', 'display_startup_errors'],
-        'sec.expose_php' => ['expose_php', 'expose_php'],
-        'sec.allow_url_include' => ['allow_url_include', 'allow_url_include'],
-        'sec.disable_functions' => ['disable_functions', 'disable_functions'],
-        'sec.open_basedir' => ['open_basedir', 'open_basedir'],
-        'sec.session_use_strict_mode' => ['session.use_strict_mode', 'session.use_strict_mode'],
-        'sec.session_use_only_cookies' => ['session.use_only_cookies', 'session.use_only_cookies'],
-        'sec.session_use_trans_sid' => ['session.use_trans_sid', 'session.use_trans_sid'],
-        'sec.session_cookie_secure' => ['session.cookie_secure', 'session.cookie_secure'],
-        'sec.session_cookie_httponly' => ['session.cookie_httponly', 'session.cookie_httponly'],
-        'sec.session_cookie_samesite' => ['session.cookie_samesite', 'session.cookie_samesite'],
-        'sec.https' => ['HTTPS', 'HTTPS'],
-        'sec.powered_by' => ['X-Powered-By', 'X-Powered-By'],
-        'sec.selinux' => ['SELinux', 'SELinux'],
-        'sec.apparmor' => ['AppArmor', 'AppArmor'],
-        'sec.container_isolation' => ['جداسازی کانتینر', 'Container isolation'],
-        'sec.php_user' => ['کاربر اجرای PHP', 'PHP process user'],
-        'sec.shadow_readable' => ['خواندن /etc/shadow', '/etc/shadow readable'],
-        'sec.passwd_readable' => ['خواندن /etc/passwd', '/etc/passwd readable'],
-        'sec.process_label' => ['ویژگی امنیتی فرآیند (/proc/self/attr/current)', 'Process security attribute (/proc/self/attr/current)'],
-        'sec.https_source' => ['منبع تشخیص HTTPS', 'HTTPS detection source'],
-        'sec.https_source_none' => ['درخواست HTTP مستقیم', 'Direct HTTP request'],
-        'sec.https_source_direct' => ['درخواست HTTPS مستقیم', 'Direct HTTPS request'],
-        'sec.https_source_trusted_proxy' => ['پروکسی معکوس مورد اعتماد', 'Trusted reverse proxy'],
-        'sec.https_source_untrusted_forwarded_ignored' => ['هدر Forwarded از منبع نامعتبر نادیده گرفته شد', 'Forwarded header ignored (source is not a trusted proxy)'],
-        'sec.running_as_root' => ['اجرا با کاربر root', 'Running as root'],
-        'sec.selinux_enforcing' => ['فعال (Enforcing)', 'Enforcing'],
-        'sec.selinux_permissive' => ['مجاز (Permissive)', 'Permissive'],
-        'sec.selinux_present' => ['حاضر', 'Present'],
-        'sec.apparmor_enabled' => ['فعال (Enabled)', 'Enabled'],
-        'sec.apparmor_disabled' => ['غیرفعال (Disabled)', 'Disabled'],
+        'sec.display_errors' => 'display_errors',
+        'sec.display_startup_errors' => 'display_startup_errors',
+        'sec.expose_php' => 'expose_php',
+        'sec.allow_url_include' => 'allow_url_include',
+        'sec.disable_functions' => 'disable_functions',
+        'sec.open_basedir' => 'open_basedir',
+        'sec.session_use_strict_mode' => 'session.use_strict_mode',
+        'sec.session_use_only_cookies' => 'session.use_only_cookies',
+        'sec.session_use_trans_sid' => 'session.use_trans_sid',
+        'sec.session_cookie_secure' => 'session.cookie_secure',
+        'sec.session_cookie_httponly' => 'session.cookie_httponly',
+        'sec.session_cookie_samesite' => 'session.cookie_samesite',
+        'sec.https' => 'HTTPS',
+        'sec.powered_by' => 'X-Powered-By',
+        'sec.selinux' => 'SELinux',
+        'sec.apparmor' => 'AppArmor',
+        'sec.container_isolation' => 'Container isolation',
+        'sec.php_user' => 'PHP process user',
+        'sec.shadow_readable' => '/etc/shadow readable',
+        'sec.passwd_readable' => '/etc/passwd readable',
+        'sec.process_label' => 'Process security attribute (/proc/self/attr/current)',
+        'sec.https_source' => 'HTTPS detection source',
+        'sec.https_source_none' => 'Direct HTTP request',
+        'sec.https_source_direct' => 'Direct HTTPS request',
+        'sec.https_source_trusted_proxy' => 'Trusted reverse proxy',
+        'sec.https_source_untrusted_forwarded_ignored' => 'Forwarded header ignored (source is not a trusted proxy)',
+        'sec.running_as_root' => 'Running as root',
+        'sec.selinux_enforcing' => 'Enforcing',
+        'sec.selinux_permissive' => 'Permissive',
+        'sec.selinux_present' => 'Present',
+        'sec.apparmor_enabled' => 'Enabled',
+        'sec.apparmor_disabled' => 'Disabled',
 
-        'perm.item' => ['مورد', 'Item'],
-        'perm.path' => ['مسیر', 'Path'],
-        'perm.readable' => ['خواندن', 'Read'],
-        'perm.writable' => ['نوشتن', 'Write'],
-        'perm.executable' => ['اجرا', 'Execute'],
-        'perm.owner' => ['مالک', 'Owner'],
-        'perm.group' => ['گروه', 'Group'],
-        'perm.mode' => ['مجوزها', 'Mode'],
-        'perm.script' => ['فایل اسکریپت', 'Script file'],
-        'perm.script_dir' => ['پوشه اسکریپت', 'Script directory'],
-        'perm.doc_root' => ['ریشه اسناد', 'Document root'],
-        'perm.sys_temp' => ['پوشه موقت سیستم', 'System temp'],
-        'perm.upload_tmp' => ['پوشه موقت آپلود', 'Upload temp'],
-        'perm.session_path' => ['مسیر نشست', 'Session path'],
-        'perm.ini_file' => ['فایل PHP INI', 'PHP INI file'],
-        'perm.paths_hidden' => ['مسیرها پنهان شده‌اند', 'Paths hidden'],
+        'perm.item' => 'Item',
+        'perm.path' => 'Path',
+        'perm.readable' => 'Read',
+        'perm.writable' => 'Write',
+        'perm.executable' => 'Execute',
+        'perm.owner' => 'Owner',
+        'perm.group' => 'Group',
+        'perm.mode' => 'Mode',
+        'perm.script' => 'Script file',
+        'perm.script_dir' => 'Script directory',
+        'perm.doc_root' => 'Document root',
+        'perm.sys_temp' => 'System temp',
+        'perm.upload_tmp' => 'Upload temp',
+        'perm.session_path' => 'Session path',
+        'perm.ini_file' => 'PHP INI file',
+        'perm.paths_hidden' => 'Paths hidden',
 
-        'time.server_time' => ['زمان سرور', 'Server time'],
-        'time.utc' => ['زمان UTC', 'UTC time'],
-        'time.offset' => ['اختلاف با UTC', 'UTC offset'],
-        'time.dst' => ['ساعت تابستانی', 'Daylight saving'],
-        'time.php_timezone' => ['منطقه زمانی PHP', 'PHP timezone'],
-        'time.os_timezone' => ['منطقه زمانی سیستم‌عامل', 'OS timezone'],
-        'time.synchronized' => ['وضعیت همگام‌سازی', 'Synchronization status'],
-        'time.timesyncd' => ['systemd-timesyncd', 'systemd-timesyncd'],
-        'time.chrony' => ['Chrony', 'Chrony'],
-        'time.ntp' => ['NTP', 'NTP'],
-        'time.clocksource' => ['منبع ساعت', 'Clock source'],
-        'time.sync_provider' => ['ارائه‌دهنده همگام‌سازی', 'Synchronization provider'],
-        'time.sync_reason' => ['مبنای تشخیص', 'Detection basis'],
-        'time.chrony_tracking' => ['خروجی chronyc tracking', 'chronyc tracking output'],
-        'time.chrony_running' => ['در حال اجرا و همگام', 'Running and synchronized'],
-        'time.chrony_not_synced' => ['در حال اجرا؛ همگام نیست', 'Running; not synchronized'],
-        'time.chrony_installed_not_queried' => ['نصب شده؛ وضعیت اجرا بررسی نشد', 'Installed; run state not queried'],
-        'time.timesyncd_configured_no_marker' => ['پیکربندی شده؛ نشانگر همگام‌سازی موجود نیست', 'Configured; synchronization marker absent'],
-        'time.timesyncd_synced' => ['پیکربندی شده و همگام', 'Configured and synchronized'],
-        'time.timesyncd_unsynced' => ['پیکربندی شده؛ همگام نیست', 'Configured; not synchronized'],
-        'time.timesyncd_marker_only' => ['فقط نشانگر موجود است؛ پیکربندی شناسایی نشد', 'Marker present only; configuration not detected'],
-        'time.reason.no_provider_evidence' => ['هیچ شاهد قابل خواندن از Chrony یا systemd-timesyncd وجود ندارد.', 'No readable Chrony or systemd-timesyncd evidence exists.'],
-        'time.reason.chrony_tracking_synced' => ['chronyc tracking وضعیت Leap را Normal گزارش کرد.', 'chronyc tracking reported Leap status Normal.'],
-        'time.reason.chrony_tracking_not_synced' => ['chronyc tracking همگام‌سازی را تأیید نکرد.', 'chronyc tracking did not confirm synchronization.'],
-        'time.reason.timesyncd_marker_synced' => ['نشانگر systemd-timesyncd مقدار 1 دارد.', 'The systemd-timesyncd marker contains 1.'],
-        'time.reason.timesyncd_marker_unsynced' => ['نشانگر systemd-timesyncd مقدار 1 ندارد.', 'The systemd-timesyncd marker does not contain 1.'],
-        'time.reason.chrony_state_not_queried' => ['Chrony نصب شده اما بررسی نسخه/وضعیت خاموش است یا اجرا نشد؛ وضعیت همگام‌سازی نامشخص است.', 'Chrony is installed but probing is disabled or did not run; synchronization is unknown.'],
+        'time.server_time' => 'Server time',
+        'time.utc' => 'UTC time',
+        'time.offset' => 'UTC offset',
+        'time.dst' => 'Daylight saving',
+        'time.php_timezone' => 'PHP timezone',
+        'time.os_timezone' => 'OS timezone',
+        'time.synchronized' => 'Synchronization status',
+        'time.timesyncd' => 'systemd-timesyncd',
+        'time.chrony' => 'Chrony',
+        'time.ntp' => 'NTP',
+        'time.clocksource' => 'Clock source',
+        'time.sync_provider' => 'Synchronization provider',
+        'time.sync_reason' => 'Detection basis',
+        'time.chrony_tracking' => 'chronyc tracking output',
+        'time.chrony_running' => 'Running and synchronized',
+        'time.chrony_not_synced' => 'Running; not synchronized',
+        'time.chrony_installed_not_queried' => 'Installed; run state not queried',
+        'time.timesyncd_configured_no_marker' => 'Configured; synchronization marker absent',
+        'time.timesyncd_synced' => 'Configured and synchronized',
+        'time.timesyncd_unsynced' => 'Configured; not synchronized',
+        'time.timesyncd_marker_only' => 'Marker present only; configuration not detected',
+        'time.reason.no_provider_evidence' => 'No readable Chrony or systemd-timesyncd evidence exists.',
+        'time.reason.chrony_tracking_synced' => 'chronyc tracking reported Leap status Normal.',
+        'time.reason.chrony_tracking_not_synced' => 'chronyc tracking did not confirm synchronization.',
+        'time.reason.timesyncd_marker_synced' => 'The systemd-timesyncd marker contains 1.',
+        'time.reason.timesyncd_marker_unsynced' => 'The systemd-timesyncd marker does not contain 1.',
+        'time.reason.chrony_state_not_queried' => 'Chrony is installed but probing is disabled or did not run; synchronization is unknown.',
 
-        'adv.ini_loaded' => ['فایل INI بارگذاری‌شده', 'Loaded INI file'],
-        'adv.ini_scanned' => ['INIهای اسکن‌شده', 'Scanned INI files'],
-        'adv.config_path' => ['مسیر پیکربندی', 'Config path'],
-        'adv.scan_dir' => ['پوشه اسکن', 'Scan directory'],
-        'adv.include_path' => ['مسیر Include', 'Include path'],
-        'adv.uid' => ['UID', 'UID'],
-        'adv.gid' => ['GID', 'GID'],
-        'adv.internal_functions' => ['توابع داخلی', 'Internal functions'],
-        'adv.declared_classes' => ['کلاس‌های تعریف‌شده', 'Declared classes'],
-        'adv.included_files' => ['فایل‌های شامل‌شده', 'Included files'],
-        'adv.env_total' => ['تعداد کل متغیرهای محیطی', 'Total environment variables'],
-        'adv.server_total' => ['تعداد کل متغیرهای سرور', 'Total server variables'],
-        'adv.constants' => ['ثابت‌های PHP', 'PHP constants'],
-        'adv.constants_paths_masked' => ['مسیرها پنهان شده‌اند', 'Paths masked'],
+        'adv.ini_loaded' => 'Loaded INI file',
+        'adv.ini_scanned' => 'Scanned INI files',
+        'adv.config_path' => 'Config path',
+        'adv.scan_dir' => 'Scan directory',
+        'adv.include_path' => 'Include path',
+        'adv.uid' => 'UID',
+        'adv.gid' => 'GID',
+        'adv.internal_functions' => 'Internal functions',
+        'adv.declared_classes' => 'Declared classes',
+        'adv.included_files' => 'Included files',
+        'adv.env_total' => 'Total environment variables',
+        'adv.server_total' => 'Total server variables',
+        'adv.constants' => 'PHP constants',
+        'adv.constants_paths_masked' => 'Paths masked',
 
         /* ---- environment / dynamic values ------------------------------ */
-        'env.none_detected' => ['هیچ نشانه کانتینری شناسایی نشد', 'No container indicators detected'],
-        'env.none_container' => ['هیچ نشانه کانتینری شناسایی نشد', 'No container indicators detected'],
-        'env.none_virt' => ['هیچ نشانه مجازی‌سازی شناسایی نشد', 'No virtualization indicators detected'],
-        'env.docker' => ['داکر (Docker)', 'Docker'],
-        'env.podman' => ['پادمان (Podman)', 'Podman'],
-        'env.lxc' => ['LXC', 'LXC'],
-        'env.kubernetes' => ['کوبرنتیز (Kubernetes)', 'Kubernetes'],
-        'env.container' => ['کانتینر', 'Container'],
+        'env.none_detected' => 'No container indicators detected',
+        'env.none_container' => 'No container indicators detected',
+        'env.none_virt' => 'No virtualization indicators detected',
+        'env.docker' => 'Docker',
+        'env.podman' => 'Podman',
+        'env.lxc' => 'LXC',
+        'env.kubernetes' => 'Kubernetes',
+        'env.container' => 'Container',
 
-        'details.path' => ['مسیر', 'Path'],
-        'details.percent_used' => ['درصد مصرف', 'Percent used'],
-        'details.readable' => ['قابل خواندن', 'Readable'],
-        'details.writable' => ['قابل نوشتن', 'Writable'],
-        'details.flags' => ['قابلیت‌ها', 'Flags'],
-        'details.evidence' => ['نشانه‌ها', 'Evidence'],
-        'details.modules' => ['ماژول‌ها', 'Modules'],
+        'details.path' => 'Path',
+        'details.percent_used' => 'Percent used',
+        'details.readable' => 'Readable',
+        'details.writable' => 'Writable',
+        'details.flags' => 'Flags',
+        'details.evidence' => 'Evidence',
+        'details.modules' => 'Modules',
 
         /* ---- descriptions ---------------------------------------------- */
-        'desc.cpu_cores_visible' => ['تعداد پردازنده‌های منطقی قابل مشاهده برای این محیط اجرا؛ ممکن است کمتر از هسته‌های فیزیکی میزبان باشد.', 'Logical processors visible to this execution environment; may be fewer than the host physical cores.'],
-        'desc.cpu_cores_guest' => ['تعداد CPUهای منطقی قابل مشاهده برای این مهمان/کانتینر. این عدد توپولوژی کامل میزبان فیزیکی را نشان نمی‌دهد.', 'Logical CPUs visible to this guest/container. This is not the complete physical host topology.'],
-        'desc.host_ram_not_visible' => ['حافظه فیزیکی میزبان از این محیط قابل خواندن نیست. مقدار نمایش داده نمی‌شود تا با محدودیت کانتینر اشتباه گرفته نشود.', 'Host physical memory is not readable from this environment. No value is shown so it is not confused with a container limit.'],
-        'desc.disk_quota_note' => ['ظرفیت فایل‌سیستم لزوماً برابر با سهمیه فضای هاستینگ نیست.', 'Filesystem capacity is not necessarily the hosting account storage quota.'],
-        'desc.server_now' => ['زمان خوانده‌شده در لحظه تولید این گزارش.', 'Time read at the moment this report was generated.'],
-        'desc.virtualization_evidence' => ['تشخیص بر اساس چند نشانه مستقل انجام می‌شود، نه یک نشانه تنها.', 'Detection is based on multiple independent indicators, not a single one.'],
-        'desc.cpu_quota' => ['سهمیه CPU قابل استفاده در کانتینر؛ برابر با CPU فیزیکی میزبان نیست.', 'CPU quota available to the container; not equivalent to host physical CPUs.'],
-        'desc.cores_physical' => ['تعداد هسته‌های فیزیکی قابل مشاهده برای مهمان (Guest-visible). این عدد توپولوژی کامل پردازنده میزبان فیزیکی را اثبات نمی‌کند.', 'Guest-visible physical core count. This does not establish the complete physical CPU topology of the host.'],
-        'desc.cores_logical' => ['تعداد پردازنده‌های منطقی قابل مشاهده برای مهمان، شامل Hyper-Threading.', 'Guest-visible logical processors, including Hyper-Threading.'],
-        'desc.cpu_threads' => ['تعداد تردهای قابل اجرا در این محیط مهمان؛ برابر با تردهای فیزیکی میزبان نیست.', 'Guest-visible executable threads; not the host’s physical thread count.'],
-        'desc.cpu_flags' => ['فهرست کامل در بخش جزئیات قابل مشاهده است.', 'The full list is available in Details.'],
-        'desc.cpu_flags_unavailable' => ['فهرست قابلیت‌های پردازنده در این سیستم‌عامل در دسترس نیست.', 'CPU flags are not exposed on this operating system.'],
-        'desc.load_average' => ['میانگین بار ۱، ۵ و ۱۵ دقیقه؛ فقط برای سیستم‌های یونیکس.', '1, 5 and 15 minute load averages; Unix only.'],
-        'desc.cpu_available' => ['پردازنده‌های منطقی گزارش‌شده توسط محیط اجرا؛ این مقدار سهمیه cgroup نیست.', 'Logical processors reported by the execution environment; this is not a cgroup CPU quota.'],
-        'desc.gpu_unavailable' => ['اطلاعات GPU از طریق PHP قابل خواندن نیست یا کارت گرافیکی وجود ندارد.', 'GPU information is not readable through PHP, or no GPU is present.'],
-        'desc.hypervisor_visibility' => ['نوع هایپروایزر معمولاً فقط با دسترسی سطح سیستم قابل تشخیص است.', 'Hypervisor type usually requires system-level access.'],
-        'desc.boot_time_derived' => ['بر اساس uptime و زمان فعلی محاسبه شده است.', 'Derived from uptime and the current time.'],
-        'desc.swap_unavailable' => ['اطلاعات Swap در این محیط در دسترس نیست.', 'Swap information is unavailable in this environment.'],
-        'desc.php_memory_limit' => ['محدودیت PHP با RAM فیزیکی یا محدودیت کانتینر یکی نیست.', 'The PHP limit is not the same as physical RAM or a container limit.'],
-        'desc.fs_capacity_note' => ['این مقدار ظرفیت فایل‌سیستم است، نه سهمیه هاستینگ.', 'This is filesystem capacity, not a hosting quota.'],
-        'desc.storage_writable' => ['آزمون نوشتن انجام نمی‌شود؛ وضعیت فقط از روی مجوزهای موجود خوانده می‌شود.', 'No write test is performed; status is read from existing permissions only.'],
-        'desc.client_ip' => ['IP کلاینت این درخواست؛ هدرهای ارسالی فقط از پروکسی‌های مورد اعتماد پذیرفته می‌شوند.', 'Client IP of this request; forwarded headers are accepted only from trusted proxies.'],
-        'desc.interfaces_unavailable' => ['فهرست اینترفیس‌های شبکه از این محیط در دسترس نیست.', 'Network interfaces are not readable from this environment.'],
-        'desc.curl_version' => ['نسخه cURL و کتابخانه SSL آن.', 'cURL and its SSL library versions.'],
-        'desc.mpm' => ['تشخیص MPM نیازمند دسترسی به تنظیمات آپاچی است.', 'MPM detection requires access to Apache configuration.'],
-        'desc.header_missing_php_only' => ['این هدر در پاسخ فعلی PHP دیده نشد؛ ممکن است وب‌سرور، پروکسی یا CDN آن را اضافه کند.', 'This header was not seen in the current PHP response; the web server, proxy or CDN may still add it.'],
-        'desc.headers_php_only' => ['فقط هدرهای شناخته‌شده برای پاسخ PHP نمایش داده می‌شود، نه پاسخ نهایی وب‌سرور یا CDN.', 'Only headers known to the PHP response are shown, not the final web server or CDN response.'],
-        'desc.zts' => ['Thread Safety در نسخه‌های ZTS فعال است.', 'Thread safety is enabled in ZTS builds.'],
-        'desc.ini_scanned' => ['فایل‌های INI اضافی که PHP از پوشه scan بارگذاری می‌کند.', 'Additional INI files PHP loads from the scan directory.'],
-        'desc.process_user' => ['کاربر سیستم‌عاملی که فرآیند PHP با آن اجرا می‌شود.', 'Operating system user running the PHP process.'],
-        'desc.opcache_scripts' => ['تعداد اسکریپت‌های کش‌شده؛ فهرست اسکریپت‌ها نمایش داده نمی‌شود.', 'Number of cached scripts; the script list itself is not exposed.'],
-        'desc.opcache_disabled' => ['OPcache غیرفعال است؛ بارگذاری اسکریپت‌ها کندتر خواهد بود.', 'OPcache is disabled; script loading will be slower.'],
-        'desc.opcache_unavailable' => ['افزونه OPcache در این محیط بارگذاری نشده است.', 'The OPcache extension is not loaded in this environment.'],
-        'desc.selinux' => ['وضعیت از فایل‌سیستم SELinux خوانده می‌شود؛ نبود آن به معنی غیرفعال بودن قطعی نیست.', 'Status is read from the SELinux filesystem; absence does not prove it is disabled.'],
-        'desc.php_user' => ['کاربری که کد PHP با آن اجرا می‌شود؛ اجرا با root خطرناک است.', 'The user running PHP code; running as root is dangerous.'],
-        'desc.shadow' => ['قابل خواندن بودن این فایل برای کاربر وب، یک هشدار جدی است.', 'Readability of this file by the web user is a serious warning.'],
-        'desc.running_as_root' => ['فرآیند PHP با دسترسی root اجرا می‌شود. این وضعیت باید اصلاح شود.', 'The PHP process runs with root privileges. This should be fixed.'],
-        'desc.paths_hidden' => ['مسیرهای حساس به‌صورت پیش‌فرض پنهان می‌شوند؛ برای نمایش، گزینه show_sensitive_paths را فعال کنید.', 'Sensitive paths are masked by default; enable show_sensitive_paths to display them.'],
-        'desc.time_sync' => ['وضعیت همگام‌سازی از ارائه‌دهنده قابل خواندن (Chrony یا systemd-timesyncd) گرفته می‌شود؛ نبود نشانگر systemd به معنی ناهمگام بودن نیست.', 'Synchronization comes from a readable provider (Chrony or systemd-timesyncd); an absent systemd marker does not prove unsynchronized time.'],
-        'desc.time_chrony' => ['Chrony نصب‌شده با وضعیت اجرا/همگام‌سازی که در صورت مجاز بودن با chronyc tracking بررسی می‌شود.', 'Installed Chrony with run/sync state, queried through chronyc tracking when permitted.'],
-        'desc.env_allowlist' => ['فقط متغیرهای مجاز نمایش داده می‌شوند؛ مقادیر حساس پوشانده می‌شوند.', 'Only allow-listed variables are shown; sensitive values are redacted.'],
-        'desc.env_count_only' => ['سایر متغیرها نمایش داده نمی‌شوند تا از افشای اطلاعات جلوگیری شود.', 'Other variables are not shown to prevent information disclosure.'],
-        'desc.server_allowlist' => ['فقط زیرمجموعه‌ای از متغیرهای سرور نمایش داده می‌شود.', 'Only a subset of server variables is shown.'],
-        'desc.constants' => ['فهرست کامل در بخش جزئیات قابل مشاهده است.', 'The full list is available in Details.'],
-        'desc.db_no_connection' => ['هیچ اتصالی به پایگاه داده برقرار نمی‌شود؛ فقط قابلیت‌های نصب‌شده گزارش می‌شوند.', 'No database connection is made; only installed capabilities are reported.'],
+        'desc.cpu_cores_visible' => 'Logical processors visible to this execution environment; may be fewer than the host physical cores.',
+        'desc.cpu_cores_guest' => 'Logical CPUs visible to this guest/container. This is not the complete physical host topology.',
+        'desc.host_ram_not_visible' => 'Host physical memory is not readable from this environment. No value is shown so it is not confused with a container limit.',
+        'desc.disk_quota_note' => 'Filesystem capacity is not necessarily the hosting account storage quota.',
+        'desc.server_now' => 'Time read at the moment this report was generated.',
+        'desc.virtualization_evidence' => 'Detection is based on multiple independent indicators, not a single one.',
+        'desc.cpu_quota' => 'CPU quota available to the container; not equivalent to host physical CPUs.',
+        'desc.cores_physical' => 'Guest-visible physical core count. This does not establish the complete physical CPU topology of the host.',
+        'desc.cores_logical' => 'Guest-visible logical processors, including Hyper-Threading.',
+        'desc.cpu_threads' => 'Guest-visible executable threads; not the host’s physical thread count.',
+        'desc.cpu_flags' => 'The full list is available in Details.',
+        'desc.cpu_flags_unavailable' => 'CPU flags are not exposed on this operating system.',
+        'desc.load_average' => '1, 5 and 15 minute load averages; Unix only.',
+        'desc.cpu_available' => 'Logical processors reported by the execution environment; this is not a cgroup CPU quota.',
+        'desc.gpu_unavailable' => 'GPU information is not readable through PHP, or no GPU is present.',
+        'desc.hypervisor_visibility' => 'Hypervisor type usually requires system-level access.',
+        'desc.boot_time_derived' => 'Derived from uptime and the current time.',
+        'desc.swap_unavailable' => 'Swap information is unavailable in this environment.',
+        'desc.php_memory_limit' => 'The PHP limit is not the same as physical RAM or a container limit.',
+        'desc.fs_capacity_note' => 'This is filesystem capacity, not a hosting quota.',
+        'desc.storage_writable' => 'No write test is performed; status is read from existing permissions only.',
+        'desc.client_ip' => 'Client IP of this request; forwarded headers are accepted only from trusted proxies.',
+        'desc.interfaces_unavailable' => 'Network interfaces are not readable from this environment.',
+        'desc.curl_version' => 'cURL and its SSL library versions.',
+        'desc.mpm' => 'MPM detection requires access to Apache configuration.',
+        'desc.header_missing_php_only' => 'This header was not seen in the current PHP response; the web server, proxy or CDN may still add it.',
+        'desc.headers_php_only' => 'Only headers known to the PHP response are shown, not the final web server or CDN response.',
+        'desc.zts' => 'Thread safety is enabled in ZTS builds.',
+        'desc.ini_scanned' => 'Additional INI files PHP loads from the scan directory.',
+        'desc.process_user' => 'Operating system user running the PHP process.',
+        'desc.opcache_scripts' => 'Number of cached scripts; the script list itself is not exposed.',
+        'desc.opcache_disabled' => 'OPcache is disabled; script loading will be slower.',
+        'desc.opcache_unavailable' => 'The OPcache extension is not loaded in this environment.',
+        'desc.selinux' => 'Status is read from the SELinux filesystem; absence does not prove it is disabled.',
+        'desc.php_user' => 'The user running PHP code; running as root is dangerous.',
+        'desc.shadow' => 'Readability of this file by the web user is a serious warning.',
+        'desc.running_as_root' => 'The PHP process runs with root privileges. This should be fixed.',
+        'desc.paths_hidden' => 'Sensitive paths are masked by default; enable show_sensitive_paths to display them.',
+        'desc.time_sync' => 'Synchronization comes from a readable provider (Chrony or systemd-timesyncd); an absent systemd marker does not prove unsynchronized time.',
+        'desc.time_chrony' => 'Installed Chrony with run/sync state, queried through chronyc tracking when permitted.',
+        'desc.env_allowlist' => 'Only allow-listed variables are shown; sensitive values are redacted.',
+        'desc.env_count_only' => 'Other variables are not shown to prevent information disclosure.',
+        'desc.server_allowlist' => 'Only a subset of server variables is shown.',
+        'desc.constants' => 'The full list is available in Details.',
+        'desc.db_no_connection' => 'No database connection is made; only installed capabilities are reported.',
 
         /* ---- recommendations ------------------------------------------- */
-        'rec.php_eol' => ['پشتیبانی امنیتی این شاخه PHP در تاریخ {value} پایان یافته یا پایان می‌یابد. ارتقا توصیه می‌شود.', 'Security support for this PHP branch ended or ends on {value}. Upgrading is recommended.'],
-        'rec.running_as_root' => ['کاربر فرآیند PHP را به یک کاربر بدون دسترسی root تغییر دهید.', 'Run the PHP process as a non-root user.'],
-        'rec.value' => ['مقدار پیشنهادی: {value}', 'Recommended: {value}'],
+        'rec.php_eol' => 'Security support for this PHP branch ended or ends on {value}. Upgrading is recommended.',
+        'rec.running_as_root' => 'Run the PHP process as a non-root user.',
+        'rec.value' => 'Recommended: {value}',
 
         /* ---- ini descriptions ------------------------------------------ */
-        'ini.desc.memory_limit' => ['حداکثر حافظه‌ای که هر اسکریپت PHP می‌تواند مصرف کند.', 'Maximum memory a PHP script may allocate.'],
-        'ini.desc.max_execution_time' => ['حداکثر زمان اجرای یک اسکریپت (ثانیه). صفر یعنی نامحدود.', 'Maximum script execution time in seconds; zero means unlimited.'],
-        'ini.desc.max_input_time' => ['حداکثر زمان تجزیه ورودی درخواست (ثانیه).', 'Maximum time to parse request input, in seconds.'],
-        'ini.desc.max_input_vars' => ['حداکثر تعداد متغیرهای ورودی پذیرفته‌شده.', 'Maximum number of accepted input variables.'],
-        'ini.desc.post_max_size' => ['حداکثر اندازه بدنه درخواست POST.', 'Maximum size of a POST request body.'],
-        'ini.desc.upload_max_filesize' => ['حداکثر اندازه هر فایل آپلودی.', 'Maximum size of a single uploaded file.'],
-        'ini.desc.max_file_uploads' => ['حداکثر تعداد فایل در هر درخواست.', 'Maximum number of files per request.'],
-        'ini.desc.default_socket_timeout' => ['زمان پیش‌فرض انتظار سوکت (ثانیه)؛ مقدار مناسب به بار کاری بستگی دارد و یک آستانه عمومی هشدار نیست.', 'Default socket wait in seconds; the right value is workload-dependent and is not judged against a universal warning threshold.'],
-        'ini.desc.output_buffering' => ['فعال بودن بافر خروجی و اندازه آن.', 'Output buffering state and size.'],
-        'ini.desc.zlib_output_compression' => ['فشرده‌سازی خروجی با zlib.', 'zlib output compression.'],
-        'ini.desc.display_errors' => ['نمایش خطاها به کاربر؛ در محیط عملیاتی باید خاموش باشد.', 'Shows errors to users; should be off in production.'],
-        'ini.desc.display_startup_errors' => ['نمایش خطاهای زمان راه‌اندازی؛ در محیط تولید باید خاموش باشد حتی اگر display_errors خاموش باشد.', 'Shows startup errors; it should be off in production even when display_errors is off.'],
-        'ini.desc.log_errors' => ['ثبت خطاها در لاگ سرور.', 'Logs errors to the server log.'],
-        'ini.desc.error_reporting' => ['سطح خطاهایی که گزارش می‌شوند.', 'Error reporting level.'],
-        'ini.desc.short_open_tag' => ['پشتیبانی از تگ کوتاه <?؛ یک ترجیح سازگاری/سبک کدنویسی است و به‌تنهایی آسیب‌پذیری امنیتی نیست.', 'Support for the short <? open tag; a compatibility and coding-style preference, not a security vulnerability by itself.'],
-        'ini.desc.file_uploads' => ['اجازه آپلود فایل از طریق HTTP.', 'Allows HTTP file uploads.'],
-        'ini.desc.allow_url_fopen' => ['اجازه باز کردن URLها به‌عنوان فایل.', 'Allows URLs to be opened as files.'],
-        'ini.desc.allow_url_include' => ['اجازه include از URL راه دور؛ بسیار خطرناک.', 'Allows including remote URLs; highly dangerous.'],
-        'ini.desc.expose_php' => ['افزودن هدر X-Powered-By به پاسخ‌ها.', 'Adds the X-Powered-By response header.'],
-        'ini.desc.disable_functions' => ['توابع PHP غیرفعال‌شده در سطح سرور.', 'PHP functions disabled at server level.'],
-        'ini.desc.open_basedir' => ['محدود کردن دسترسی فایل PHP به مسیرهای مشخص.', 'Restricts PHP file access to specific paths.'],
-        'ini.desc.session_auto_start' => ['شروع خودکار نشست در هر درخواست.', 'Starts a session automatically on every request.'],
-        'ini.desc.session_use_strict_mode' => ['رد شناسه نشست‌های ساخته‌شده توسط کلاینت.', 'Rejects client-supplied uninitialized session IDs.'],
-        'ini.desc.session_use_trans_sid' => ['انتقال شناسه نشست در URL.', 'Passes the session ID in the URL.'],
-        'ini.desc.session_use_only_cookies' => ['استفاده فقط از کوکی برای شناسه نشست.', 'Uses cookies only for the session ID.'],
-        'ini.desc.session_cookie_secure' => ['ارسال کوکی نشست فقط روی HTTPS. ابتدا HTTPS را فعال کنید؛ روشن کردن آن روی HTTP ساده نشست را می‌شکند.', 'Sends the session cookie only over HTTPS. Enable HTTPS first; turning this on for plain HTTP would break the session.'],
-        'ini.desc.session_cookie_httponly' => ['عدم دسترسی جاوااسکریپت به کوکی نشست.', 'Prevents JavaScript from reading the session cookie.'],
-        'ini.desc.session_cookie_samesite' => ['محدود کردن ارسال کوکی در درخواست‌های بین‌سایتی.', 'Restricts cross-site cookie sending.'],
-        'ini.desc.session_use_cookies' => ['استفاده از کوکی برای نگهداری نشست.', 'Uses cookies to store the session.'],
-        'ini.desc.session_gc_maxlifetime' => ['مدت نگهداری نشست‌های غیرفعال (ثانیه).', 'Lifetime of idle sessions in seconds.'],
-        'ini.desc.session_save_handler' => ['روش ذخیره‌سازی داده نشست.', 'Session data storage handler.'],
-        'ini.desc.date_timezone' => ['منطقه زمانی پیش‌فرض PHP.', 'Default PHP timezone.'],
-        'ini.desc.opcache_enable' => ['فعال بودن کش OPcache.', 'Enables the OPcache.'],
-        'ini.desc.opcache_enable_cli' => ['فعال بودن OPcache در CLI.', 'Enables OPcache for CLI.'],
-        'ini.desc.opcache_memory_consumption' => ['حافظه OPcache بر حسب مگابایت (نه بایت).', 'OPcache memory in megabytes, not bytes.'],
-        'ini.desc.opcache_max_accelerated_files' => ['حداکثر تعداد کلید/اسکریپت در جدول هش OPcache؛ یک تعداد است و به KB/MB تبدیل نمی‌شود.', 'Maximum keys/scripts in the OPcache hash table; a count, never converted to KB/MB.'],
-        'ini.desc.realpath_cache_size' => ['حجم کش مسیرهای واقعی.', 'Realpath cache size.'],
-        'ini.desc.realpath_cache_ttl' => ['مدت اعتبار کش مسیرهای واقعی.', 'Realpath cache lifetime.'],
-        'ini.desc.zend_assertions' => ['سطح فعال بودن assert؛ مقدار -1 آن را غیرفعال می‌کند.', 'Assertion level; -1 disables them.'],
-        'ini.desc.upload_tmp_dir' => ['پوشه موقت فایل‌های آپلودی.', 'Temporary directory for uploaded files.'],
-        'ini.desc.sys_temp_dir' => ['پوشه موقت پیش‌فرض PHP.', 'Default PHP temporary directory.'],
+        'ini.desc.memory_limit' => 'Maximum memory a PHP script may allocate.',
+        'ini.desc.max_execution_time' => 'Maximum script execution time in seconds; zero means unlimited.',
+        'ini.desc.max_input_time' => 'Maximum time to parse request input, in seconds.',
+        'ini.desc.max_input_vars' => 'Maximum number of accepted input variables.',
+        'ini.desc.post_max_size' => 'Maximum size of a POST request body.',
+        'ini.desc.upload_max_filesize' => 'Maximum size of a single uploaded file.',
+        'ini.desc.max_file_uploads' => 'Maximum number of files per request.',
+        'ini.desc.default_socket_timeout' => 'Default socket wait in seconds; the right value is workload-dependent and is not judged against a universal warning threshold.',
+        'ini.desc.output_buffering' => 'Output buffering state and size.',
+        'ini.desc.zlib_output_compression' => 'zlib output compression.',
+        'ini.desc.display_errors' => 'Shows errors to users; should be off in production.',
+        'ini.desc.display_startup_errors' => 'Shows startup errors; it should be off in production even when display_errors is off.',
+        'ini.desc.log_errors' => 'Logs errors to the server log.',
+        'ini.desc.error_reporting' => 'Error reporting level.',
+        'ini.desc.short_open_tag' => 'Support for the short <? open tag; a compatibility and coding-style preference, not a security vulnerability by itself.',
+        'ini.desc.file_uploads' => 'Allows HTTP file uploads.',
+        'ini.desc.allow_url_fopen' => 'Allows URLs to be opened as files.',
+        'ini.desc.allow_url_include' => 'Allows including remote URLs; highly dangerous.',
+        'ini.desc.expose_php' => 'Adds the X-Powered-By response header.',
+        'ini.desc.disable_functions' => 'PHP functions disabled at server level.',
+        'ini.desc.open_basedir' => 'Restricts PHP file access to specific paths.',
+        'ini.desc.session_auto_start' => 'Starts a session automatically on every request.',
+        'ini.desc.session_use_strict_mode' => 'Rejects client-supplied uninitialized session IDs.',
+        'ini.desc.session_use_trans_sid' => 'Passes the session ID in the URL.',
+        'ini.desc.session_use_only_cookies' => 'Uses cookies only for the session ID.',
+        'ini.desc.session_cookie_secure' => 'Sends the session cookie only over HTTPS. Enable HTTPS first; turning this on for plain HTTP would break the session.',
+        'ini.desc.session_cookie_httponly' => 'Prevents JavaScript from reading the session cookie.',
+        'ini.desc.session_cookie_samesite' => 'Restricts cross-site cookie sending.',
+        'ini.desc.session_use_cookies' => 'Uses cookies to store the session.',
+        'ini.desc.session_gc_maxlifetime' => 'Lifetime of idle sessions in seconds.',
+        'ini.desc.session_save_handler' => 'Session data storage handler.',
+        'ini.desc.date_timezone' => 'Default PHP timezone.',
+        'ini.desc.opcache_enable' => 'Enables the OPcache.',
+        'ini.desc.opcache_enable_cli' => 'Enables OPcache for CLI.',
+        'ini.desc.opcache_memory_consumption' => 'OPcache memory in megabytes, not bytes.',
+        'ini.desc.opcache_max_accelerated_files' => 'Maximum keys/scripts in the OPcache hash table; a count, never converted to KB/MB.',
+        'ini.desc.realpath_cache_size' => 'Realpath cache size.',
+        'ini.desc.realpath_cache_ttl' => 'Realpath cache lifetime.',
+        'ini.desc.zend_assertions' => 'Assertion level; -1 disables them.',
+        'ini.desc.upload_tmp_dir' => 'Temporary directory for uploaded files.',
+        'ini.desc.sys_temp_dir' => 'Default PHP temporary directory.',
 
         /* ---- notes / limitations --------------------------------------- */
-        'note.overview_snapshot' => ['همه مقادیر در زمان همین درخواست جمع‌آوری شده‌اند. وضعیت «نامشخص» یعنی اطلاعات قابل خواندن نبوده است، نه اینکه قابلیت غیرفعال باشد.', 'All values were collected during this request. “Unknown” means the value could not be read, not that a capability is disabled.'],
-        'note.cpu_visibility' => ['در کانتینر یا هاست اشتراکی، تعداد CPU قابل مشاهده ممکن است فقط سهمیه اختصاص‌یافته باشد.', 'In containers or shared hosting, the visible CPU count may be only the allocated quota.'],
-        'note.cpu_container' => ['محدودیت‌های cgroup و میانگین بار ممکن است به میزبان فیزیکی اشاره کنند یا نکنند.', 'cgroup limits and load average may or may not reflect the physical host.'],
-        'note.gpu_limits' => ['اطلاعات GPU معمولاً بدون دسترسی سطح سیستم در دسترس نیست.', 'GPU details usually require system-level access.'],
-        'note.dmi_limits' => ['اطلاعات DMI/BIOS معمولاً فقط با دسترسی root خواندنی است.', 'DMI/BIOS data is usually readable only with root access.'],
-        'note.virt_multi_indicator' => ['برای جلوگیری از نتیجه‌گیری نادرست، چند نشانه مستقل بررسی می‌شود.', 'Multiple independent indicators are checked to avoid incorrect conclusions.'],
-        'note.hardware_limits' => ['برخی مشخصات سخت‌افزاری در محیط‌های مجازی و اشتراکی قابل دسترسی نیستند و با وضعیت «نامشخص» گزارش می‌شوند.', 'Some hardware details are unavailable in virtualized and shared environments and are reported as Unknown.'],
-        'note.container_detection' => ['تشخیص کانتینر بر پایه نشانه‌های استاندارد است و ممکن است در محیط‌های سفارشی ناقص باشد.', 'Container detection relies on standard indicators and may be incomplete in custom environments.'],
-        'note.os_visibility' => ['برخی مقادیر سیستم‌عامل بدون دسترسی سطح سیستم قابل خواندن نیستند.', 'Some OS values require system-level access.'],
-        'note.memory_host_source' => ['مقادیر از /proc/meminfo خوانده شده‌اند و به حافظه قابل مشاهده در این محیط اشاره دارند.', 'Values are read from /proc/meminfo and refer to memory visible in this environment.'],
-        'note.memory_host_hidden' => ['حافظه میزبان از این محیط قابل خواندن نیست؛ هیچ مقداری حدس زده نمی‌شود.', 'Host memory is not readable from this environment; no value is guessed.'],
-        'note.cgroup_memory' => ['محدودیت کانتینر با RAM میزبان و محدودیت PHP متفاوت است.', 'The container limit differs from host RAM and the PHP memory limit.'],
-        'note.php_memory_limit' => ['محدودیت حافظه PHP فقط سقف مصرف اسکریپت است.', 'The PHP memory limit is only the script allocation ceiling.'],
-        'note.memory_three_layers' => ['حافظه میزبان، سهمیه کانتینر و محدودیت PHP سه مفهوم جدا هستند و با هم یکی نمی‌شوند.', 'Host memory, container quota and the PHP limit are separate concepts and are not merged.'],
-        'note.storage_quota' => ['ظرفیت فایل‌سیستم با سهمیه فضای حساب هاستینگ یکسان نیست.', 'Filesystem capacity differs from an account storage quota.'],
-        'note.no_temp_write' => ['در این بررسی هیچ فایل آزمایشی ساخته نشد. مجوزها فقط خوانده شده‌اند و آزمون نوشتن انجام نشده است؛ نوشتن در ذخیره‌سازی خصوصی NaaB مراحل اعتبارسنجی جداگانه خود را دارد.', 'No temporary test file was created during this diagnostic check. Permissions were inspected read-only and no write test was performed; NaaB private storage uses its own separate write validation.'],
-        'note.interfaces' => ['اطلاعات اینترفیس‌ها از منابع محلی خوانده می‌شود و شامل IPهای محرمانه یا اسکن شبکه نیست.', 'Interface data comes from local resources and includes no network scanning.'],
-        'note.no_scanning' => ['هیچ اسکن پورت، اسکن شبکه یا درخواست خارجی انجام نمی‌شود.', 'No port scanning, network scanning or external requests are performed.'],
-        'note.header_visibility' => ['headers_list() فقط هدرهای شناخته‌شده برای پاسخ PHP را نشان می‌دهد؛ هدرهای نهایی وب‌سرور، پروکسی یا CDN ممکن است متفاوت باشند.', 'headers_list() shows only headers known to the PHP response; final headers from the web server, proxy or CDN may differ.'],
-        'note.web_detection' => ['نوع وب‌سرور از هدرها و SAPI تشخیص داده می‌شود و ممکن است پشت پروکسی ناقص باشد.', 'The web server type is inferred from headers and SAPI and may be incomplete behind a proxy.'],
-        'note.php_runtime' => ['اطلاعات از توابع استاندارد PHP خوانده می‌شود؛ phpinfo() استفاده نمی‌شود.', 'Information comes from standard PHP functions; phpinfo() is not used.'],
-        'note.ext_dynamic' => ['فهرست افزونه‌ها به‌صورت پویا خوانده می‌شود و به فهرست از پیش تعریف‌شده محدود نیست.', 'Extensions are read dynamically and are not limited to a predefined list.'],
-        'note.ini_source' => ['مقادیر از ini_get_all() خوانده شده‌اند. ستون «مقدار اصلی» مقدار سراسری و ستون «مقدار فعلی» مقدار مؤثر برای این درخواست است.', 'Values are read with ini_get_all(). “Master” is the global value; “Current” is the effective value for this request.'],
-        'note.ini_recommendation_limits' => ['مقادیر پیشنهادی عمومی هستند؛ مقدار درست به بار کاری و معماری استقرار شما بستگی دارد.', 'Recommendations are generic; correct values depend on your workload and deployment.'],
-        'note.command_probes_on' => ['بررسی نسخه فقط با فهرست ثابت و مجاز اجرا می‌شود؛ خروجی محدود و زمان‌دار است.', 'Version probes run only from a fixed allowlist, with bounded output and timeouts.'],
-        'note.command_probes_off' => ['اجرای دستور سیستم غیرفعال است؛ نسخه‌ها فقط وقتی گزارش می‌شوند که از مسیرهای ثابت خوانده شوند.', 'Command probes are disabled; versions are reported only when read from fixed paths.'],
-        'note.command_policy_short' => ['فهرست ثابت، بدون shell، بدون ورودی کاربر، با زمان‌بندی کوتاه.', 'Fixed allowlist, no shell, no user input, short timeout.'],
-        'note.software_limits' => ['وجود فایل اجرایی به معنی فعال بودن سرویس نیست. وضعیت سرویس‌ها بررسی نمی‌شود.', 'A binary being present does not mean the service is running. Service state is not checked.'],
-        'note.db_no_connection' => ['هیچ اتصالی به پایگاه داده برقرار نمی‌شود و اعتبارنامه‌ای جستجو نمی‌شود.', 'No database connection is made and no credentials are searched for.'],
-        'note.db_security' => ['این بخش فقط قابلیت‌های نصب‌شده PHP را نشان می‌دهد، نه وضعیت امنیتی سرور پایگاه داده.', 'This section shows installed PHP capabilities, not the database server security posture.'],
-        'note.cache_measurement' => ['این مقادیر یک نمونه لحظه‌ای هستند؛ OPcache و کش‌ها با بار ترافیک تغییر می‌کنند.', 'These are point-in-time samples; OPcache and caches change with traffic.'],
-        'note.security_readonly' => ['هیچ تنظیم امنیتی تغییر داده نمی‌شود. توصیه‌ها عمومی هستند.', 'No security setting is modified. Recommendations are general.'],
-        'note.os_security' => ['نبود نشانه، به معنی نبود کامل محافظت نیست؛ فقط شواهد قابل خواندن گزارش می‌شوند.', 'Absence of evidence does not prove absence of protection; only readable evidence is reported.'],
-        'note.security_evidence' => ['برای هر مورد فقط شواهد قابل خواندن گزارش می‌شود و ادعای قطعی درباره فایروال یا ماژول‌های دیگر مطرح نمی‌شود.', 'Only readable evidence is reported; no definitive claim is made about firewalls or other modules.'],
-        'note.permissions_readonly' => ['بررسی‌ها فقط خواندنی هستند و هیچ فایل آزمایشی ساخته نمی‌شود.', 'Checks are read-only and no test file is created.'],
-        'note.permissions_limits' => ['مالک و مجوزها ممکن است در هاست اشتراکی یا کانتینر قابل خواندن نباشند.', 'Ownership and mode may not be readable on shared hosting or in containers.'],
-        'note.time_no_external' => ['هیچ اتصالی به سرویس زمان خارجی برقرار نمی‌شود.', 'No external time service is contacted.'],
-        'note.time_accuracy' => ['دقت زمان بدون همگام‌سازی معتبر قابل تأیید نیست.', 'Clock accuracy cannot be confirmed without valid synchronization.'],
-        'note.env_redaction' => ['متغیرهای محیطی به‌صورت کامل نمایش داده نمی‌شوند؛ مقادیر حساس پوشانده می‌شوند.', 'Environment variables are not dumped; sensitive values are redacted.'],
-        'note.rlimits' => ['محدودیت‌های soft/hard فرآیند از posix_getrlimit() خوانده شده‌اند.', 'Soft/hard process limits come from posix_getrlimit().'],
-        'note.advanced_limits' => ['این بخش برای عیب‌یابی پیشرفته است؛ مقادیر حساس پوشانده می‌شوند.', 'This section is for advanced troubleshooting; sensitive values are redacted.'],
-        'note.overview_snapshot_short' => ['تصویر لحظه‌ای', 'Point-in-time snapshot'],
-        'ui.item' => ['مورد', 'Item'],
-        'ini.overridden' => ['بازنویسی محلی', 'Locally overridden'],
-        'setup.step_config' => ['هش ساخته‌شده را در بخش $NAAB_SYSCHECK_CONFIG و کلید password_hash جای‌گذاری کنید (با علامت نقل‌قول تک).', 'Place the generated hash in $NAAB_SYSCHECK_CONFIG under the password_hash key (keep the single quotes).'],
-        'setup.step_optional' => ['در صورت نیاز allowed_ips، trusted_proxies و command_probes را تنظیم کنید.', 'Optionally configure allowed_ips, trusted_proxies and command_probes.'],
-        'setup.step_delete' => ['پس از پایان بررسی، فایل را از سرور حذف کنید.', 'Delete the file from the server when you have finished inspecting.'],
-        'setup.no_diagnostics' => ['تا زمان تنظیم رمز، هیچ اطلاعات تشخیصی، محیطی یا سیستمی نمایش داده نمی‌شود.', 'Until a password is configured, no diagnostic, environment or system information is displayed.'],
-        'note.collector_errors' => ['یک یا چند Collector با خطا مواجه شد. سایر بخش‌ها همچنان نمایش داده می‌شوند.', 'One or more collectors encountered an error. The remaining sections are still shown.'],
-        'desc.https_proxy' => ['وضعیت HTTPS از متغیرهای درخواست و فقط در صورت وجود پروکسی مورد اعتماد از هدرهای ارسالی خوانده می‌شود.', 'HTTPS status is read from request variables and, only behind a trusted proxy, from forwarded headers.'],
-        'desc.cookie_secure_http' => ['این درخواست روی HTTP ساده است، بنابراین Secure برای همین نشست الزامی نیست. وقتی سایت روی HTTPS ارائه می‌شود، session.cookie_secure را روشن کنید.', 'This request is plain HTTP, so Secure is not required for this session. Enable session.cookie_secure when the site is served over HTTPS.'],
-        'desc.powered_by' => ['هدر X-Powered-By نسخه PHP را افشا می‌کند؛ غیرفعال کردن expose_php توصیه می‌شود.', 'The X-Powered-By header discloses the PHP version; disabling expose_php is recommended.'],
-        'php_eol_soon' => ['پایان پشتیبانی امنیتی نزدیک است.', 'Security support ends soon.'],
-        'php_eol_passed' => ['پشتیبانی امنیتی این نسخه پایان یافته است.', 'Security support for this version has ended.'],
-        'php_supported' => ['این شاخه PHP در حال دریافت به‌روزرسانی امنیتی است.', 'This PHP branch is receiving security updates.'],
-        'php_security_only' => ['این شاخه PHP فقط اصلاحات امنیتی دریافت می‌کند و دیگر پشتیبانی کامل ندارد.', 'This PHP branch receives security fixes only and no longer has full support.'],
-        'php_lifecycle_not_in_reference' => ['این نسخه در جدول مرجع داخلی نیست؛ وضعیت پشتیبانی ناشناخته است. جدول را به‌روزرسانی کنید.', 'This version is not in the internal lifecycle reference; support status is unknown. Update the reference table.'],
-        'cgroup_limit_without_usage' => ['محدودیت کانتینر خوانده شد اما مصرف فعلی در دسترس نیست.', 'The container limit was read but current usage is unavailable.'],
-        'ini_usage_note' => ['ستون «مقدار اصلی» مقدار سراسری و ستون «مقدار فعلی» مقدار مؤثر این درخواست است.', '“Master” is the global value; “Current” is the effective value for this request.'],
+        'note.overview_snapshot' => 'All values were collected during this request. “Unknown” means the value could not be read, not that a capability is disabled.',
+        'note.cpu_visibility' => 'In containers or shared hosting, the visible CPU count may be only the allocated quota.',
+        'note.cpu_container' => 'cgroup limits and load average may or may not reflect the physical host.',
+        'note.gpu_limits' => 'GPU details usually require system-level access.',
+        'note.dmi_limits' => 'DMI/BIOS data is usually readable only with root access.',
+        'note.virt_multi_indicator' => 'Multiple independent indicators are checked to avoid incorrect conclusions.',
+        'note.hardware_limits' => 'Some hardware details are unavailable in virtualized and shared environments and are reported as Unknown.',
+        'note.container_detection' => 'Container detection relies on standard indicators and may be incomplete in custom environments.',
+        'note.os_visibility' => 'Some OS values require system-level access.',
+        'note.memory_host_source' => 'Values are read from /proc/meminfo and refer to memory visible in this environment.',
+        'note.memory_host_hidden' => 'Host memory is not readable from this environment; no value is guessed.',
+        'note.cgroup_memory' => 'The container limit differs from host RAM and the PHP memory limit.',
+        'note.php_memory_limit' => 'The PHP memory limit is only the script allocation ceiling.',
+        'note.memory_three_layers' => 'Host memory, container quota and the PHP limit are separate concepts and are not merged.',
+        'note.storage_quota' => 'Filesystem capacity differs from an account storage quota.',
+        'note.no_temp_write' => 'No temporary test file was created during this diagnostic check. Permissions were inspected read-only and no write test was performed; NaaB private storage uses its own separate write validation.',
+        'note.interfaces' => 'Interface data comes from local resources and includes no network scanning.',
+        'note.no_scanning' => 'No port scanning, network scanning or external requests are performed.',
+        'note.header_visibility' => 'headers_list() shows only headers known to the PHP response; final headers from the web server, proxy or CDN may differ.',
+        'note.web_detection' => 'The web server type is inferred from headers and SAPI and may be incomplete behind a proxy.',
+        'note.php_runtime' => 'Information comes from standard PHP functions; phpinfo() is not used.',
+        'note.ext_dynamic' => 'Extensions are read dynamically and are not limited to a predefined list.',
+        'note.ini_source' => 'Values are read with ini_get_all(). “Master” is the global value; “Current” is the effective value for this request.',
+        'note.ini_recommendation_limits' => 'Recommendations are generic; correct values depend on your workload and deployment.',
+        'note.command_probes_on' => 'Version probes run only from a fixed allowlist, with bounded output and timeouts.',
+        'note.command_probes_off' => 'Command probes are disabled; versions are reported only when read from fixed paths.',
+        'note.command_policy_short' => 'Fixed allowlist, no shell, no user input, short timeout.',
+        'note.software_limits' => 'A binary being present does not mean the service is running. Service state is not checked.',
+        'note.db_no_connection' => 'No database connection is made and no credentials are searched for.',
+        'note.db_security' => 'This section shows installed PHP capabilities, not the database server security posture.',
+        'note.cache_measurement' => 'These are point-in-time samples; OPcache and caches change with traffic.',
+        'note.security_readonly' => 'No security setting is modified. Recommendations are general.',
+        'note.os_security' => 'Absence of evidence does not prove absence of protection; only readable evidence is reported.',
+        'note.security_evidence' => 'Only readable evidence is reported; no definitive claim is made about firewalls or other modules.',
+        'note.permissions_readonly' => 'Checks are read-only and no test file is created.',
+        'note.permissions_limits' => 'Ownership and mode may not be readable on shared hosting or in containers.',
+        'note.time_no_external' => 'No external time service is contacted.',
+        'note.time_accuracy' => 'Clock accuracy cannot be confirmed without valid synchronization.',
+        'note.env_redaction' => 'Environment variables are not dumped; sensitive values are redacted.',
+        'note.rlimits' => 'Soft/hard process limits come from posix_getrlimit().',
+        'note.advanced_limits' => 'This section is for advanced troubleshooting; sensitive values are redacted.',
+        'note.overview_snapshot_short' => 'Point-in-time snapshot',
+        'ui.item' => 'Item',
+        'ini.overridden' => 'Locally overridden',
+        'setup.step_config' => 'Place the generated hash in $NAAB_SYSCHECK_CONFIG under the password_hash key (keep the single quotes).',
+        'setup.step_optional' => 'Optionally configure allowed_ips, trusted_proxies and command_probes.',
+        'setup.step_delete' => 'Delete the file from the server when you have finished inspecting.',
+        'setup.no_diagnostics' => 'Until a password is configured, no diagnostic, environment or system information is displayed.',
+        'note.collector_errors' => 'One or more collectors encountered an error. The remaining sections are still shown.',
+        'desc.https_proxy' => 'HTTPS status is read from request variables and, only behind a trusted proxy, from forwarded headers.',
+        'desc.cookie_secure_http' => 'This request is plain HTTP, so Secure is not required for this session. Enable session.cookie_secure when the site is served over HTTPS.',
+        'desc.powered_by' => 'The X-Powered-By header discloses the PHP version; disabling expose_php is recommended.',
+        'php_eol_soon' => 'Security support ends soon.',
+        'php_eol_passed' => 'Security support for this version has ended.',
+        'php_supported' => 'This PHP branch is receiving security updates.',
+        'php_security_only' => 'This PHP branch receives security fixes only and no longer has full support.',
+        'php_lifecycle_not_in_reference' => 'This version is not in the internal lifecycle reference; support status is unknown. Update the reference table.',
+        'cgroup_limit_without_usage' => 'The container limit was read but current usage is unavailable.',
+        'ini_usage_note' => '“Master” is the global value; “Current” is the effective value for this request.',
 
         /* ---- accuracy corrections -------------------------------------- */
-        'ini.type' => ['نوع', 'Type'],
-        'sw.state' => ['وضعیت', 'State'],
-        'group.permissions_risk' => ['مسیرهای قابل نوشتن حساس', 'Writable sensitive paths'],
-        'details.mount_point' => ['نقطه اتصال', 'Mount point'],
-        'date.timezone' => ['date.timezone', 'date.timezone'],
-        'opcache.enable' => ['opcache.enable', 'opcache.enable'],
-        'opcache.enable_cli' => ['opcache.enable_cli', 'opcache.enable_cli'],
-        'opcache.interned_strings_buffer' => ['opcache.interned_strings_buffer', 'opcache.interned_strings_buffer'],
-        'opcache.max_accelerated_files' => ['opcache.max_accelerated_files', 'opcache.max_accelerated_files'],
-        'opcache.max_wasted_percentage' => ['opcache.max_wasted_percentage', 'opcache.max_wasted_percentage'],
-        'opcache.memory_consumption' => ['opcache.memory_consumption', 'opcache.memory_consumption'],
-        'opcache.revalidate_freq' => ['opcache.revalidate_freq', 'opcache.revalidate_freq'],
-        'session.auto_start' => ['session.auto_start', 'session.auto_start'],
-        'session.cookie_httponly' => ['session.cookie_httponly', 'session.cookie_httponly'],
-        'session.cookie_samesite' => ['session.cookie_samesite', 'session.cookie_samesite'],
-        'session.cookie_secure' => ['session.cookie_secure', 'session.cookie_secure'],
-        'session.gc_divisor' => ['session.gc_divisor', 'session.gc_divisor'],
-        'session.gc_maxlifetime' => ['session.gc_maxlifetime', 'session.gc_maxlifetime'],
-        'session.gc_probability' => ['session.gc_probability', 'session.gc_probability'],
-        'session.save_handler' => ['session.save_handler', 'session.save_handler'],
-        'session.save_path' => ['session.save_path', 'session.save_path'],
-        'session.use_only_cookies' => ['session.use_only_cookies', 'session.use_only_cookies'],
-        'session.use_strict_mode' => ['session.use_strict_mode', 'session.use_strict_mode'],
-        'session.use_trans_sid' => ['session.use_trans_sid', 'session.use_trans_sid'],
-        'zend.assertions' => ['zend.assertions', 'zend.assertions'],
-        'zend.exception_ignore_args' => ['zend.exception_ignore_args', 'zend.exception_ignore_args'],
-        'zlib.output_compression' => ['zlib.output_compression', 'zlib.output_compression'],
-        'ini.type.size' => ['اندازه (بایت)', 'Size (bytes)'],
-        'ini.type.size_mb' => ['اندازه (مگابایت)', 'Size (MB)'],
-        'ini.type.duration' => ['مدت (ثانیه)', 'Duration (seconds)'],
-        'ini.type.count' => ['تعداد', 'Count'],
-        'ini.type.integer' => ['عدد صحیح', 'Integer'],
-        'ini.type.boolean' => ['بولی', 'Boolean'],
-        'ini.type.enum' => ['گزینشی', 'Enum'],
-        'ini.type.string' => ['رشته', 'String'],
-        'ini.type.info' => ['اطلاعاتی', 'Informational'],
-        'ini.raw_value' => ['مقدار خام', 'Raw value'],
-        'ini.effective_value' => ['مقدار مؤثر', 'Effective value'],
-        'ini.explicitly_configured' => ['مقدار غیرخالی گزارش‌شده توسط PHP (اثبات وجود ورودی در فایل INI نیست)', 'Non-empty value reported by PHP (not proof of an explicit INI file entry)'],
-        'ini.runtime_override' => ['تفاوت مقدار محلی و اصلی (override در زمان اجرا)', 'Local/master differ (runtime override)'],
-        'ini.type.bitmask' => ['بیت‌ماسک', 'Bitmask'],
-        'ini.upload_tmp_default' => ['به‌صراحت تنظیم نشده — استفاده از پوشه موقت پیش‌فرض PHP', 'Not explicitly configured — using PHP default temporary directory'],
-        'ini.upload_tmp_unavailable' => ['به‌صراحت تنظیم نشده و پوشه پیش‌فرض قابل تشخیص نیست', 'Not explicitly configured and the default directory could not be determined'],
-        'ini.desc.generic' => ['مقدار مؤثر این دستورالعمل PHP برای این درخواست.', 'Effective value of this PHP directive for this request.'],
-        'ini.desc.html_errors' => ['قالب‌بندی خطاها در HTML؛ فقط وقتی نمایش خطا فعال باشد اهمیت امنیتی دارد.', 'HTML formatting of errors; only relevant when error display is enabled.'],
-        'ini.desc.opcache_interned_strings_buffer' => ['حافظه بافر رشته‌های interned بر حسب مگابایت.', 'Interned strings buffer size in megabytes.'],
-        'ini.desc.opcache_revalidate_freq' => ['فاصله بررسی تغییر فایل‌ها بر حسب ثانیه؛ به بار کاری بستگی دارد.', 'File revalidation interval in seconds; workload-dependent.'],
-        'ini.desc.opcache_max_wasted_percentage' => ['درصد مجاز حافظه هدررفته OPcache پیش از راه‌اندازی مجدد؛ به بار کاری بستگی دارد.', 'Wasted OPcache memory percentage allowed before a restart; workload-dependent.'],
-        'ini.group.limits' => ['محدودیت منابع', 'Resource limits'],
-        'ini.group.runtime' => ['پیکربندی اجرا', 'Runtime configuration'],
-        'ini.group.files' => ['فایل‌ها و URLها', 'Files and URLs'],
-        'ini.group.session' => ['پیکربندی نشست', 'Session configuration'],
-        'ini.group.opcache' => ['OPcache و کارایی', 'OPcache and performance'],
-        'ini.group.other' => ['سایر تنظیمات', 'Other configuration'],
+        'ini.type' => 'Type',
+        'sw.state' => 'State',
+        'group.permissions_risk' => 'Writable sensitive paths',
+        'details.mount_point' => 'Mount point',
+        'date.timezone' => 'date.timezone',
+        'opcache.enable' => 'opcache.enable',
+        'opcache.enable_cli' => 'opcache.enable_cli',
+        'opcache.interned_strings_buffer' => 'opcache.interned_strings_buffer',
+        'opcache.max_accelerated_files' => 'opcache.max_accelerated_files',
+        'opcache.max_wasted_percentage' => 'opcache.max_wasted_percentage',
+        'opcache.memory_consumption' => 'opcache.memory_consumption',
+        'opcache.revalidate_freq' => 'opcache.revalidate_freq',
+        'session.auto_start' => 'session.auto_start',
+        'session.cookie_httponly' => 'session.cookie_httponly',
+        'session.cookie_samesite' => 'session.cookie_samesite',
+        'session.cookie_secure' => 'session.cookie_secure',
+        'session.gc_divisor' => 'session.gc_divisor',
+        'session.gc_maxlifetime' => 'session.gc_maxlifetime',
+        'session.gc_probability' => 'session.gc_probability',
+        'session.save_handler' => 'session.save_handler',
+        'session.save_path' => 'session.save_path',
+        'session.use_only_cookies' => 'session.use_only_cookies',
+        'session.use_strict_mode' => 'session.use_strict_mode',
+        'session.use_trans_sid' => 'session.use_trans_sid',
+        'zend.assertions' => 'zend.assertions',
+        'zend.exception_ignore_args' => 'zend.exception_ignore_args',
+        'zlib.output_compression' => 'zlib.output_compression',
+        'ini.type.size' => 'Size (bytes)',
+        'ini.type.size_mb' => 'Size (MB)',
+        'ini.type.duration' => 'Duration (seconds)',
+        'ini.type.count' => 'Count',
+        'ini.type.integer' => 'Integer',
+        'ini.type.boolean' => 'Boolean',
+        'ini.type.enum' => 'Enum',
+        'ini.type.string' => 'String',
+        'ini.type.info' => 'Informational',
+        'ini.raw_value' => 'Raw value',
+        'ini.effective_value' => 'Effective value',
+        'ini.explicitly_configured' => 'Non-empty value reported by PHP (not proof of an explicit INI file entry)',
+        'ini.runtime_override' => 'Local/master differ (runtime override)',
+        'ini.type.bitmask' => 'Bitmask',
+        'ini.upload_tmp_default' => 'Not explicitly configured — using PHP default temporary directory',
+        'ini.upload_tmp_unavailable' => 'Not explicitly configured and the default directory could not be determined',
+        'ini.desc.generic' => 'Effective value of this PHP directive for this request.',
+        'ini.desc.html_errors' => 'HTML formatting of errors; only relevant when error display is enabled.',
+        'ini.desc.opcache_interned_strings_buffer' => 'Interned strings buffer size in megabytes.',
+        'ini.desc.opcache_revalidate_freq' => 'File revalidation interval in seconds; workload-dependent.',
+        'ini.desc.opcache_max_wasted_percentage' => 'Wasted OPcache memory percentage allowed before a restart; workload-dependent.',
+        'ini.group.limits' => 'Resource limits',
+        'ini.group.runtime' => 'Runtime configuration',
+        'ini.group.files' => 'Files and URLs',
+        'ini.group.session' => 'Session configuration',
+        'ini.group.opcache' => 'OPcache and performance',
+        'ini.group.other' => 'Other configuration',
 
-        'ext.loaded_php' => ['ماژول‌های PHP (یکتا)', 'Unique PHP modules'],
-        'ext.loaded_zend' => ['ماژول‌های Zend (یکتا)', 'Unique Zend modules'],
-        'ext.count_note' => ['سیاست شمارش', 'Counting policy'],
-        'ext.version_unavailable' => ['بارگذاری شده — نسخه در دسترس نیست', 'Loaded — Version unavailable'],
-        'ext.raw_php_count' => ['خروجی خام get_loaded_extensions()', 'Raw get_loaded_extensions() count'],
-        'ext.raw_zend_count' => ['خروجی خام get_loaded_extensions(true)', 'Raw get_loaded_extensions(true) count'],
-        'ext.detected_names' => ['نام‌های شناسایی‌شده', 'Detected names'],
-        'ext.desc.dynamic' => ['این افزونه به‌صورت پویا از PHP خوانده شده است.', 'This extension was read dynamically from PHP.'],
-        'ext.desc.loaded_no_version' => ['ماژول بارگذاری شده است اما PHP نسخه‌ای برای آن برنمی‌گرداند؛ «در دسترس نیست» به معنی نبودن ماژول نیست.', 'The module is loaded but PHP exposes no version; “unavailable” does not mean the module is absent.'],
-        'desc.ext_total' => ['تعداد ماژول‌های یکتا پس از ادغام نام‌های هم‌ارز (مثل ionCube)؛ تعداد خام API در جزئیات آمده است.', 'Unique module count after merging justified aliases (such as ionCube); raw API counts are in the details.'],
-        'desc.ext_loaded' => ['تعداد ماژول‌های یکتا که در خروجی get_loaded_extensions() دیده شده‌اند (بدون شمارش دوباره Zend).', 'Unique modules seen in get_loaded_extensions() output (Zend modules not double-counted).'],
-        'desc.ext_zend' => ['تعداد ماژول‌های یکتای Zend؛ این‌ها در کل نیز شمرده شده‌اند.', 'Unique Zend modules; these are also included in the total.'],
-        'desc.ext_count_policy' => ['کل = ماژول‌های یکتا. نام‌های هم‌ارز یک ماژول یک‌بار شمرده می‌شوند؛ total همیشه برابر PHP + Zend است.', 'Total = unique modules. Aliases of one module are counted once; total always equals PHP + Zend.'],
-        'note.ext_library_versions' => ['این مقادیر نسخه کتابخانه‌های پیوندی یا شناسه API هستند، نه نسخه افزونه PHP.', 'These are linked-library versions or API identifiers, not PHP extension versions.'],
-        'desc.ext_none' => ['PHP هیچ افزونه‌ای برنگرداند؛ این وضعیت غیرعادی است.', 'PHP returned no extensions; this is unusual.'],
+        'ext.loaded_php' => 'Unique PHP modules',
+        'ext.loaded_zend' => 'Unique Zend modules',
+        'ext.count_note' => 'Counting policy',
+        'ext.version_unavailable' => 'Loaded — Version unavailable',
+        'ext.raw_php_count' => 'Raw get_loaded_extensions() count',
+        'ext.raw_zend_count' => 'Raw get_loaded_extensions(true) count',
+        'ext.detected_names' => 'Detected names',
+        'ext.desc.dynamic' => 'This extension was read dynamically from PHP.',
+        'ext.desc.loaded_no_version' => 'The module is loaded but PHP exposes no version; “unavailable” does not mean the module is absent.',
+        'desc.ext_total' => 'Unique module count after merging justified aliases (such as ionCube); raw API counts are in the details.',
+        'desc.ext_loaded' => 'Unique modules seen in get_loaded_extensions() output (Zend modules not double-counted).',
+        'desc.ext_zend' => 'Unique Zend modules; these are also included in the total.',
+        'desc.ext_count_policy' => 'Total = unique modules. Aliases of one module are counted once; total always equals PHP + Zend.',
+        'note.ext_library_versions' => 'These are linked-library versions or API identifiers, not PHP extension versions.',
+        'desc.ext_none' => 'PHP returned no extensions; this is unusual.',
 
-        'sw.state_not_detected' => ['شناسایی نشد', 'Not detected'],
-        'sw.state_version' => ['شناسایی شد؛ نسخه خوانده شد', 'Detected; version read'],
-        'sw.state_metadata' => ['از اطلاعات درخواست شناسایی شد', 'Detected via request metadata'],
-        'sw.state_version_metadata' => ['شناسایی شد؛ نسخه از منبع ثابت', 'Detected; version from fixed source'],
-        'sw.state_probe_disabled' => ['فایل اجرایی موجود است؛ بررسی نسخه خاموش است', 'Binary present; version probes are disabled'],
-        'sw.state_execution_unavailable' => ['فایل اجرایی موجود است؛ اجرای دستور ممکن نیست', 'Binary present; command execution is unavailable'],
-        'sw.state_detected_no_version' => ['شناسایی شد؛ نسخه در دسترس نیست', 'Detected; version unavailable'],
-        'sw.state_upstream_eol' => ['نسخه شناسایی شد؛ پشتیبانی بالادستی پایان یافته', 'Detected; upstream support has ended'],
-        'sw.state_security_only' => ['شناسایی شد؛ فقط اصلاحات امنیتی', 'Detected; security fixes only'],
-        'sw.exit_code' => ['کد خروج', 'Exit code'],
-        'sw.raw_banner' => ['خروجی خام نسخه', 'Raw version banner'],
-        'sw.product' => ['محصول شناسایی‌شده', 'Identified product'],
-        'sw.utility_version' => ['نسخه ابزار/پروتکل کلاینت', 'Client utility/protocol version'],
-        'sw.database_server_version' => ['نسخه سرور پایگاه داده', 'Database server version'],
-        'sw.request_metadata' => ['اطلاعات درخواست (SERVER_SOFTWARE)', 'Request metadata (SERVER_SOFTWARE)'],
-        'sw.probe_reason' => ['دلیل وضعیت بررسی', 'Probe outcome'],
-        'sw.skipped_notice' => ['بررسی‌های نرم‌افزاری اجرا نشدند', 'Software probes were not executed'],
-        'sw.reason.not_found' => ['فایل اجرایی در مسیرهای مجاز یافت نشد.', 'No executable found in the allowlisted paths.'],
-        'sw.reason.probes_disabled' => ['بررسی نسخه عمداً خاموش است.', 'Version probing is intentionally disabled.'],
-        'sw.reason.proc_open_unavailable' => ['تابع proc_open در این PHP وجود ندارد.', 'proc_open is not available in this PHP build.'],
-        'sw.reason.proc_open_disabled' => ['تابع proc_open با disable_functions غیرفعال شده است.', 'proc_open is disabled by disable_functions.'],
-        'sw.reason.request_metadata' => ['نسخه از SERVER_SOFTWARE خوانده شد، نه با اجرای دستور.', 'Version came from SERVER_SOFTWARE, not from executing a command.'],
-        'sw.reason.timeout' => ['دستور در محدوده زمان مجاز پاسخ نداد.', 'The command did not finish within the timeout.'],
-        'sw.reason.exit_code' => ['دستور با کد خروج غیرصفر پایان یافت؛ نسخه خوانده نشد.', 'The command exited with a non-zero status; no version was read.'],
-        'sw.reason.version_not_identified' => ['دستور اجرا شد اما خروجی آن نسخه محصول را مشخص نمی‌کند (فقط نسخه ابزار/پروتکل).', 'The command ran but its output identifies only a utility/protocol version, not the product version.'],
-        'sw.reason.version_not_parsed' => ['دستور اجرا شد اما هیچ نسخه‌ای در خروجی یافت نشد.', 'The command ran but no version could be found in its output.'],
-        'sw.reason.exec_failed' => ['اجرای دستور ممکن نبود.', 'The command could not be executed.'],
-        'sw.reason.spawn_failed' => ['اجرای فرآیند ممکن نشد.', 'Process could not be started.'],
-        'sw.reason.exit_nonzero' => ['دستور با خطا پایان یافت.', 'The command exited with an error.'],
-        'sw.reason.ok' => ['دستور با موفقیت اجرا شد.', 'The command completed successfully.'],
-        'desc.sw_probe_state' => ['وضعیت هر مورد بر اساس وجود فایل اجرایی، فعال بودن بررسی و نتیجه واقعی اجرا تعیین می‌شود.', 'Each state reflects binary presence, whether probing is enabled, and the actual execution result.'],
-        'desc.sw_lifecycle_eol' => ['نسخه شناسایی شده است اما شاخه آن دیگر پشتیبانی امنیتی بالادستی دریافت نمی‌کند. این وضعیت با موفقیت تشخیص نسخه یکی نیست.', 'The version was detected, but its branch no longer receives upstream security support. Detection success is not a support guarantee.'],
-        'desc.sw_lifecycle_security' => ['این شاخه فقط وصله‌های امنیتی دریافت می‌کند و پشتیبانی کامل/قابلیت‌های جدید ندارد.', 'This branch receives security fixes only; it no longer gets full support or new features.'],
-        'rec.upstream_eol' => ['به یک شاخه با پشتیبانی بالادستی ارتقا دهید؛ پشتیبانی توزیع/فروشنده ممکن است متفاوت باشد و به‌طور مستقل بررسی شود.', 'Upgrade to an upstream-supported branch; vendor backports may differ and must be verified independently.'],
-        'desc.sw_probes_enabled' => ['اگر خاموش باشد هیچ دستوری اجرا نمی‌شود و نسخه‌ها «بررسی نشده» می‌مانند.', 'When off, no command runs and versions remain unverified.'],
-        'desc.sw_capability' => ['وجود proc_open به‌تنهایی به معنی اجرای موفق دستور نیست.', 'proc_open being present does not prove that a command ran successfully.'],
-        'desc.sw_disabled_explain' => ['بررسی نسخه نرم‌افزارها عمداً خاموش است؛ فایل‌های اجرایی شناسایی‌شده ممکن است بدون نسخه نمایش داده شوند.', 'Software version probes are intentionally disabled; detected binaries may be shown without a version.'],
-        'desc.sw_unavailable_explain' => ['بررسی فعال است اما PHP اجازه اجرای دستور را نمی‌دهد؛ وضعیت در بخش جزئیات هر مورد آمده است.', 'Probing is enabled but PHP cannot execute commands; the reason is shown in each item’s details.'],
-        'note.software_probes_on' => ['بررسی نسخه با فهرست ثابت اجرا شد؛ «شناسایی شد» فقط وقتی نسخه واقعاً خوانده شده باشد سبز است.', 'Version probes ran from a fixed allowlist; “Detected” is green only when a version was actually read.'],
-        'note.software_probes_off' => ['بررسی نسخه خاموش است؛ نسخه‌های خوانده‌نشده به‌عنوان سالم شمرده نمی‌شوند.', 'Version probes are off; unread versions are not counted as healthy.'],
+        'sw.state_not_detected' => 'Not detected',
+        'sw.state_version' => 'Detected; version read',
+        'sw.state_metadata' => 'Detected via request metadata',
+        'sw.state_version_metadata' => 'Detected; version from fixed source',
+        'sw.state_probe_disabled' => 'Binary present; version probes are disabled',
+        'sw.state_execution_unavailable' => 'Binary present; command execution is unavailable',
+        'sw.state_detected_no_version' => 'Detected; version unavailable',
+        'sw.state_upstream_eol' => 'Detected; upstream support has ended',
+        'sw.state_security_only' => 'Detected; security fixes only',
+        'sw.exit_code' => 'Exit code',
+        'sw.raw_banner' => 'Raw version banner',
+        'sw.product' => 'Identified product',
+        'sw.utility_version' => 'Client utility/protocol version',
+        'sw.database_server_version' => 'Database server version',
+        'sw.request_metadata' => 'Request metadata (SERVER_SOFTWARE)',
+        'sw.probe_reason' => 'Probe outcome',
+        'sw.skipped_notice' => 'Software probes were not executed',
+        'sw.reason.not_found' => 'No executable found in the allowlisted paths.',
+        'sw.reason.probes_disabled' => 'Version probing is intentionally disabled.',
+        'sw.reason.proc_open_unavailable' => 'proc_open is not available in this PHP build.',
+        'sw.reason.proc_open_disabled' => 'proc_open is disabled by disable_functions.',
+        'sw.reason.request_metadata' => 'Version came from SERVER_SOFTWARE, not from executing a command.',
+        'sw.reason.timeout' => 'The command did not finish within the timeout.',
+        'sw.reason.exit_code' => 'The command exited with a non-zero status; no version was read.',
+        'sw.reason.version_not_identified' => 'The command ran but its output identifies only a utility/protocol version, not the product version.',
+        'sw.reason.version_not_parsed' => 'The command ran but no version could be found in its output.',
+        'sw.reason.exec_failed' => 'The command could not be executed.',
+        'sw.reason.spawn_failed' => 'Process could not be started.',
+        'sw.reason.exit_nonzero' => 'The command exited with an error.',
+        'sw.reason.ok' => 'The command completed successfully.',
+        'desc.sw_probe_state' => 'Each state reflects binary presence, whether probing is enabled, and the actual execution result.',
+        'desc.sw_lifecycle_eol' => 'The version was detected, but its branch no longer receives upstream security support. Detection success is not a support guarantee.',
+        'desc.sw_lifecycle_security' => 'This branch receives security fixes only; it no longer gets full support or new features.',
+        'rec.upstream_eol' => 'Upgrade to an upstream-supported branch; vendor backports may differ and must be verified independently.',
+        'desc.sw_probes_enabled' => 'When off, no command runs and versions remain unverified.',
+        'desc.sw_capability' => 'proc_open being present does not prove that a command ran successfully.',
+        'desc.sw_disabled_explain' => 'Software version probes are intentionally disabled; detected binaries may be shown without a version.',
+        'desc.sw_unavailable_explain' => 'Probing is enabled but PHP cannot execute commands; the reason is shown in each item’s details.',
+        'note.software_probes_on' => 'Version probes ran from a fixed allowlist; “Detected” is green only when a version was actually read.',
+        'note.software_probes_off' => 'Version probes are off; unread versions are not counted as healthy.',
 
-        'db.extension_loaded' => ['افزونه بارگذاری‌شده', 'Extension loaded'],
-        'db.pdo_driver' => ['درایور PDO', 'PDO driver'],
-        'db.service_status' => ['وضعیت سرویس', 'Service status'],
-        'db.service_unknown' => ['اتصال بررسی نشده', 'Connection not tested'],
-        'db.server_version_not_tested' => ['بررسی نشده — هیچ اتصالی انجام نشد', 'Not tested — no connection was made'],
-        'desc.db_driver_scope' => ['نصب بودن درایور PHP به معنی در حال اجرا بودن سرور پایگاه داده نیست.', 'A PHP driver being installed does not mean a database server is running.'],
-        'desc.db_service_unknown' => ['NaaB SysCheck هیچ اتصال یا پرس‌وجویی به پایگاه داده انجام نمی‌دهد.', 'NaaB SysCheck makes no database connection or query.'],
+        'db.extension_loaded' => 'Extension loaded',
+        'db.pdo_driver' => 'PDO driver',
+        'db.service_status' => 'Service status',
+        'db.service_unknown' => 'Connection not tested',
+        'db.server_version_not_tested' => 'Not tested — no connection was made',
+        'desc.db_driver_scope' => 'A PHP driver being installed does not mean a database server is running.',
+        'desc.db_service_unknown' => 'NaaB SysCheck makes no database connection or query.',
 
-        'perm.type' => ['نوع', 'Type'],
-        'perm.type_dir' => ['پوشه', 'Directory'],
-        'perm.type_file' => ['فایل', 'File'],
-        'perm.effective_access' => ['دسترسی فرآیند PHP', 'PHP process access'],
-        'perm.access_read_write' => ['خواندن و نوشتن', 'Read and write'],
-        'perm.access_read' => ['فقط خواندن', 'Read only'],
-        'perm.access_write' => ['فقط نوشتن', 'Write only'],
-        'perm.access_none' => ['بدون دسترسی', 'No access'],
-        'perm.access_unknown' => ['نامشخص', 'Unknown'],
-        'perm.process_user' => ['کاربر مؤثر فرآیند', 'Effective process user'],
-        'perm.upload_configured' => ['upload_tmp_dir صریح', 'upload_tmp_dir explicit'],
-        'desc.perm_writable_risk' => ['کاربر اجرای PHP می‌تواند این مسیر را تغییر دهد. اگر کد برنامه یا ریشه وب قابل نوشتن باشد، اثر یک آسیب‌پذیری افزایش می‌یابد.', 'The PHP user can modify this path. A writable application script or web root increases the impact of a compromise.'],
-        'desc.perm_scope' => ['مالکیت و مجوزها فقط خوانده شده‌اند؛ هیچ آزمون نوشتن انجام نشده است.', 'Ownership and mode were inspected read-only; no write test was performed.'],
-        'desc.perm_unavailable' => ['این مسیر در محیط فعلی وجود ندارد یا قابل خواندن نیست.', 'This path does not exist or is not readable in the current environment.'],
-        'desc.perm_process_user' => ['شناسه مؤثر فرآیند از POSIX خوانده می‌شود؛ get_current_user() مالک فایل اسکریپت است و جایگزین آن نیست.', 'The effective process identity is read from POSIX; get_current_user() is the script file owner, not a substitute.'],
-        'rec.perm_writable_risk' => ['مالکیت کد برنامه و ریشه وب را از کاربر اجرای PHP جدا کنید (مثلاً مالکیت root و فقط خواندن برای کاربر وب). هیچ مجوزی به‌صورت خودکار تغییر نکرد.', 'Separate ownership of application code and the web root from the PHP execution user (for example root-owned, read-only for the web user). No permission was changed automatically.'],
-        'note.perm_writable_risk' => ['این یافته یک هشدار است، نه یک تغییر خودکار. مجوزها باید توسط مدیر سرور بررسی شوند.', 'This is a warning, not an automatic change. A server administrator should review the permissions.'],
+        'perm.type' => 'Type',
+        'perm.type_dir' => 'Directory',
+        'perm.type_file' => 'File',
+        'perm.effective_access' => 'PHP process access',
+        'perm.access_read_write' => 'Read and write',
+        'perm.access_read' => 'Read only',
+        'perm.access_write' => 'Write only',
+        'perm.access_none' => 'No access',
+        'perm.access_unknown' => 'Unknown',
+        'perm.process_user' => 'Effective process user',
+        'perm.upload_configured' => 'upload_tmp_dir explicit',
+        'desc.perm_writable_risk' => 'The PHP user can modify this path. A writable application script or web root increases the impact of a compromise.',
+        'desc.perm_scope' => 'Ownership and mode were inspected read-only; no write test was performed.',
+        'desc.perm_unavailable' => 'This path does not exist or is not readable in the current environment.',
+        'desc.perm_process_user' => 'The effective process identity is read from POSIX; get_current_user() is the script file owner, not a substitute.',
+        'rec.perm_writable_risk' => 'Separate ownership of application code and the web root from the PHP execution user (for example root-owned, read-only for the web user). No permission was changed automatically.',
+        'note.perm_writable_risk' => 'This is a warning, not an automatic change. A server administrator should review the permissions.',
 
-        'storage.mount_point' => ['نقطه اتصال (Mount)', 'Mount point'],
-        'storage.shared_with' => ['همان فایل‌سیستم با', 'Same filesystem as'],
-        'desc.mount_point' => ['مسیرهایی که نقطه اتصال یکسانی دارند یک فضای ذخیره‌سازی را به اشتراک می‌گذارند.', 'Paths with the same mount point share one storage allocation.'],
-        'desc.same_filesystem' => ['این مسیر روی همان فایل‌سیستم (Mount) مسیر اصلی قرار دارد؛ ظرفیت تکراری به معنی دیسک جداگانه نیست.', 'This path is on the same filesystem/mount as the primary path; identical capacity does not mean a separate disk.'],
-        'note.storage_shared_fs' => ['ظرفیت یکسان برخی مسیرها طبیعی است: آن‌ها روی یک فایل‌سیستم مشترک قرار دارند و هر کدام سهمیه جداگانه ندارند.', 'Identical capacity for several paths is expected: they share one filesystem and are not separate quotas.'],
+        'storage.mount_point' => 'Mount point',
+        'storage.shared_with' => 'Same filesystem as',
+        'desc.mount_point' => 'Paths with the same mount point share one storage allocation.',
+        'desc.same_filesystem' => 'This path is on the same filesystem/mount as the primary path; identical capacity does not mean a separate disk.',
+        'note.storage_shared_fs' => 'Identical capacity for several paths is expected: they share one filesystem and are not separate quotas.',
 
-        'net.request_host' => ['میزبان درخواست (Host)', 'Request host'],
-        'net.loopback' => ['Loopback', 'Loopback'],
-        'desc.request_host' => ['مقدار هدر HTTP Host برای همین درخواست؛ با نام میزبان سیستم‌عامل یکی نیست.', 'The HTTP Host header of this request; not the operating-system hostname.'],
-        'desc.server_name' => ['مقدار SERVER_NAME وب‌سرور؛ ممکن است یک آدرس IP یا نام پیکربندی‌شده باشد.', 'The web server’s SERVER_NAME value; it may be an IP address or a configured name.'],
-        'desc.interface_name_only' => ['نام اینترفیس شناسایی شد اما آدرس آن از PHP قابل خواندن نیست.', 'The interface name was identified but its address is not readable from PHP.'],
-        'desc.https_none' => ['این درخواست مستقیماً با HTTP دریافت شده است.', 'This request arrived over plain HTTP.'],
-        'desc.https_active' => ['این درخواست با HTTPS ارائه شده است.', 'This request was served over HTTPS.'],
-        'desc.https_request_http' => ['این درخواست با HTTP ساده دریافت شد؛ این فقط وضعیت همین درخواست است و ثابت نمی‌کند کل استقرار همیشه HTTP است. برای Secure cookie ابتدا HTTPS را فعال کنید.', 'This request arrived over plain HTTP. That describes this request only and does not prove the deployment is HTTP-only. Enable HTTPS before requiring Secure cookies.'],
-        'desc.https_direct' => ['این درخواست مستقیماً با HTTPS دریافت شده است.', 'This request arrived directly over HTTPS.'],
-        'desc.https_trusted_proxy' => ['HTTPS بر اساس هدر پروکسی معکوسِ مورد اعتماد تشخیص داده شد.', 'HTTPS was detected from a trusted reverse proxy header.'],
-        'desc.https_untrusted_forwarded_ignored' => ['هدر Forwarded از یک منبع غیرمورد اعتماد نادیده گرفته شد؛ درخواست HTTP در نظر گرفته می‌شود.', 'A Forwarded header from an untrusted source was ignored; the request is treated as HTTP.'],
+        'net.request_host' => 'Request host',
+        'net.loopback' => 'Loopback',
+        'desc.request_host' => 'The HTTP Host header of this request; not the operating-system hostname.',
+        'desc.server_name' => 'The web server’s SERVER_NAME value; it may be an IP address or a configured name.',
+        'desc.interface_name_only' => 'The interface name was identified but its address is not readable from PHP.',
+        'desc.https_none' => 'This request arrived over plain HTTP.',
+        'desc.https_active' => 'This request was served over HTTPS.',
+        'desc.https_request_http' => 'This request arrived over plain HTTP. That describes this request only and does not prove the deployment is HTTP-only. Enable HTTPS before requiring Secure cookies.',
+        'desc.https_direct' => 'This request arrived directly over HTTPS.',
+        'desc.https_trusted_proxy' => 'HTTPS was detected from a trusted reverse proxy header.',
+        'desc.https_untrusted_forwarded_ignored' => 'A Forwarded header from an untrusted source was ignored; the request is treated as HTTP.',
 
-        'hw.host_cores' => ['هسته‌های فیزیکی میزبان', 'Host physical cores'],
-        'hw.virtualization' => ['مجازی‌سازی', 'Virtualization'],
-        'desc.cpu_model_unavailable' => ['مدل CPU از منابع قابل خواندن (مثلاً /proc/cpuinfo) به‌دست نیامد؛ مقداری ساخته نمی‌شود.', 'The CPU model was not available from readable sources such as /proc/cpuinfo; no value is invented.'],
-        'desc.cpu_frequency_source' => ['بیشترین فرکانس نمونه‌برداری‌شده از /proc/cpuinfo در لحظه گزارش؛ فرکانس اسمی تضمین‌شده نیست.', 'Highest frequency sampled from /proc/cpuinfo at report time; not a guaranteed nominal frequency.'],
-        'desc.host_cores_unavailable' => ['توپولوژی کامل پردازنده میزبان فیزیکی از داخل ماشین مجازی یا کانتینر قابل اثبات نیست.', 'The complete physical host CPU topology cannot be established from inside a VM or container.'],
-        'desc.int_size' => ['PHP_INT_SIZE اندازه Integer را بر حسب بایت می‌دهد؛ تعداد بیت برابر است با PHP_INT_SIZE × 8.', 'PHP_INT_SIZE is the integer size in bytes; the bit count is PHP_INT_SIZE × 8.'],
-        'desc.ext_loaded_count' => ['تعداد افزونه‌های برگشتی get_loaded_extensions().', 'Count returned by get_loaded_extensions().'],
-        'desc.php_current_binary' => ['فایل اجرایی فرآیند PHP فعلی؛ در FPM این فایل php-fpm است، نه PHP CLI.', 'Executable of the current PHP process; under FPM this is php-fpm, not the PHP CLI.'],
-        'desc.php_cli_binary' => ['فایل PHP CLI از مسیر ثابت شناسایی شد؛ اجرا نشد.', 'The PHP CLI binary was found at a fixed path; it was not executed.'],
-        'desc.php_cli_binary_unavailable' => ['فایل PHP CLI در مسیرهای ثابت یافت نشد؛ مقداری ساخته نمی‌شود.', 'No PHP CLI binary was found in the fixed paths; no value is invented.'],
-        'php.binary_fpm' => ['فایل اجرایی PHP-FPM', 'PHP-FPM executable'],
-        'php.binary_apache' => ['ماژول PHP آپاچی', 'PHP Apache module'],
-        'php.binary_cli' => ['فایل PHP CLI', 'PHP CLI binary'],
-        'php.binary_cgi' => ['فایل اجرایی PHP CGI', 'PHP CGI executable'],
-        'php.binary_current' => ['فایل اجرایی PHP فعلی', 'Current PHP executable'],
-        'desc.cpu_time_cumulative' => ['زمان پردازنده تجمعی فرآیند worker (کاربر + سیستم) از getrusage()؛ زمان همین درخواست HTTP نیست.', 'Cumulative worker process CPU time (user + system) from getrusage(); not the duration of this HTTP request.'],
-        'desc.process_label_source' => ['این مقدار از /proc/self/attr/current خوانده شده است؛ فقط وقتی با یک مکانیزم امنیتی مانند SELinux منطبق باشد، برچسب آن است.', 'Read from /proc/self/attr/current; it is a specific security mechanism label only when it comes from that mechanism.'],
-        'desc.process_label_unclassified' => ['مقدار خام ویژگی امنیتی فرآیند؛ به‌عنوان برچسب SELinux یا AppArmor تفسیر نمی‌شود.', 'Raw process security attribute; it is not interpreted as an SELinux or AppArmor label.'],
-        'desc.process_label_unavailable' => ['ویژگی امنیتی فرآیند قابل خواندن نبود.', 'The process security attribute could not be read.'],
-        'desc.process_label_scope' => ['وضعیت SELinux و AppArmor جداگانه و فقط از رابط‌های هسته قابل خواندن گزارش می‌شود.', 'SELinux and AppArmor are reported separately and only from readable kernel interfaces.'],
-        'sec.process_label_class' => ['طبقه‌بندی', 'Classification'],
-        'sec.process_label_raw' => ['مقدار خام و طبقه‌بندی‌نشده', 'Raw, unclassified value'],
-        'sec.process_label_scope' => ['دامنه', 'Scope'],
-        'desc.hsts_not_observable' => ['نبود HSTS در headers_list() ثابت نمی‌کند که پاسخ نهایی وب‌سرور یا CDN نیز آن را ندارد.', 'An absent HSTS entry in headers_list() does not prove the final web server or CDN response lacks it.'],
-        'desc.passwd_readable' => ['خواندن /etc/passwd در لینوکس عادی است و به‌تنهایی یک آسیب‌پذیری نیست؛ بررسی /etc/shadow جداگانه انجام می‌شود.', 'Reading /etc/passwd is normal on Linux and is not a vulnerability by itself; /etc/shadow is checked separately.'],
-        'lifecycle.stage' => ['مرحله پشتیبانی بالادستی', 'Upstream lifecycle stage'],
-        'lifecycle.eol_date' => ['پایان پشتیبانی بالادستی', 'Upstream end of life'],
-        'lifecycle.source' => ['منبع اطلاعات چرخه عمر', 'Lifecycle source'],
-        'lifecycle.as_of' => ['تاریخ بازبینی اطلاعات', 'Metadata verified on'],
-        'lifecycle.scope' => ['دامنه', 'Scope'],
-        'lifecycle.upstream_only' => ['فقط پشتیبانی بالادستی؛ پشتیبانی توزیع/vendor جداگانه است.', 'Upstream support only; distribution or vendor support is separate.'],
-        'lifecycle.stage_active' => ['پشتیبانی فعال', 'Active support'],
-        'lifecycle.stage_security' => ['فقط اصلاحات امنیتی', 'Security fixes only'],
-        'lifecycle.stage_eol' => ['پایان پشتیبانی', 'End of life'],
-        'lifecycle.stage_unknown' => ['نامشخص', 'Unknown'],
-        'lifecycle.stale' => ['اطلاعات چرخه عمر قدیمی است؛ وضعیت پشتیبانی نامشخص گزارش می‌شود.', 'Lifecycle metadata is stale; support status is reported as unknown.'],
-        'group.ext_empty' => ['افزونه‌ها', 'Extensions'],
-        'ui.collector_failed' => ['جمع‌آوری ناموفق بود', 'Collection failed'],
-        'desc.collector_failed' => ['این بخش به‌دلیل خطای زمان اجرا یا محدودیت محیط قابل جمع‌آوری نبود؛ سایر بخش‌ها همچنان نمایش داده می‌شوند.', 'This section could not be collected due to a runtime error or environment restriction; remaining sections are still shown.'],
+        'hw.host_cores' => 'Host physical cores',
+        'hw.virtualization' => 'Virtualization',
+        'desc.cpu_model_unavailable' => 'The CPU model was not available from readable sources such as /proc/cpuinfo; no value is invented.',
+        'desc.cpu_frequency_source' => 'Highest frequency sampled from /proc/cpuinfo at report time; not a guaranteed nominal frequency.',
+        'desc.host_cores_unavailable' => 'The complete physical host CPU topology cannot be established from inside a VM or container.',
+        'desc.int_size' => 'PHP_INT_SIZE is the integer size in bytes; the bit count is PHP_INT_SIZE × 8.',
+        'desc.ext_loaded_count' => 'Count returned by get_loaded_extensions().',
+        'desc.php_current_binary' => 'Executable of the current PHP process; under FPM this is php-fpm, not the PHP CLI.',
+        'desc.php_cli_binary' => 'The PHP CLI binary was found at a fixed path; it was not executed.',
+        'desc.php_cli_binary_unavailable' => 'No PHP CLI binary was found in the fixed paths; no value is invented.',
+        'php.binary_fpm' => 'PHP-FPM executable',
+        'php.binary_apache' => 'PHP Apache module',
+        'php.binary_cli' => 'PHP CLI binary',
+        'php.binary_cgi' => 'PHP CGI executable',
+        'php.binary_current' => 'Current PHP executable',
+        'desc.cpu_time_cumulative' => 'Cumulative worker process CPU time (user + system) from getrusage(); not the duration of this HTTP request.',
+        'desc.process_label_source' => 'Read from /proc/self/attr/current; it is a specific security mechanism label only when it comes from that mechanism.',
+        'desc.process_label_unclassified' => 'Raw process security attribute; it is not interpreted as an SELinux or AppArmor label.',
+        'desc.process_label_unavailable' => 'The process security attribute could not be read.',
+        'desc.process_label_scope' => 'SELinux and AppArmor are reported separately and only from readable kernel interfaces.',
+        'sec.process_label_class' => 'Classification',
+        'sec.process_label_raw' => 'Raw, unclassified value',
+        'sec.process_label_scope' => 'Scope',
+        'desc.hsts_not_observable' => 'An absent HSTS entry in headers_list() does not prove the final web server or CDN response lacks it.',
+        'desc.passwd_readable' => 'Reading /etc/passwd is normal on Linux and is not a vulnerability by itself; /etc/shadow is checked separately.',
+        'lifecycle.stage' => 'Upstream lifecycle stage',
+        'lifecycle.eol_date' => 'Upstream end of life',
+        'lifecycle.source' => 'Lifecycle source',
+        'lifecycle.as_of' => 'Metadata verified on',
+        'lifecycle.scope' => 'Scope',
+        'lifecycle.upstream_only' => 'Upstream support only; distribution or vendor support is separate.',
+        'lifecycle.stage_active' => 'Active support',
+        'lifecycle.stage_security' => 'Security fixes only',
+        'lifecycle.stage_eol' => 'End of life',
+        'lifecycle.stage_unknown' => 'Unknown',
+        'lifecycle.stale' => 'Lifecycle metadata is stale; support status is reported as unknown.',
+        'group.ext_empty' => 'Extensions',
+        'ui.collector_failed' => 'Collection failed',
+        'desc.collector_failed' => 'This section could not be collected due to a runtime error or environment restriction; remaining sections are still shown.',
     ];
     return $dict;
 }
@@ -5027,6 +5021,10 @@ function naab_collect_cache()
         'source' => [],
     ];
 
+    $opcacheIniEnabled = PHP_SAPI === 'cli'
+        ? naab_ini_bool(@ini_get('opcache.enable_cli'))
+        : naab_ini_bool(@ini_get('opcache.enable'));
+
     if (function_exists('opcache_get_status')) {
         $status = @opcache_get_status(false);
         if (is_array($status)) {
@@ -5034,6 +5032,7 @@ function naab_collect_cache()
             $cache['source'][] = 'opcache_get_status(false)';
             $cache['opcache'] = [
                 'enabled'        => !empty($status['opcache_enabled']),
+                'restricted'     => false,
                 'hit_rate'       => isset($status['opcache_statistics']['opcache_hit_rate']) ? round((float) $status['opcache_statistics']['opcache_hit_rate'], 1) : null,
                 'hits'           => isset($status['opcache_statistics']['hits']) ? (int) $status['opcache_statistics']['hits'] : null,
                 'misses'         => isset($status['opcache_statistics']['misses']) ? (int) $status['opcache_statistics']['misses'] : null,
@@ -5047,8 +5046,11 @@ function naab_collect_cache()
                 'jit'            => isset($status['jit']['enabled']) ? (bool) $status['jit']['enabled'] : null,
             ];
         } else {
-            $cache['opcache'] = ['enabled' => false, 'restricted' => true];
+            $restricted = $opcacheIniEnabled === true;
+            $cache['opcache'] = ['enabled' => $restricted, 'restricted' => $restricted];
         }
+    } elseif ($opcacheIniEnabled === true) {
+        $cache['opcache'] = ['enabled' => true, 'restricted' => true];
     }
 
     $cache['apcu'] = [
@@ -5456,7 +5458,7 @@ function naab_build_report()
         'schema_version' => 2,
         'generated_at' => time(),
         'generated_iso' => naab_fmt_iso(time()),
-        'language'     => $GLOBALS['NAAB_LANG'],
+        'language'     => 'en',
         'environment'  => [
             'hostname' => isset($ctx['os']['hostname']) ? $ctx['os']['hostname'] : null,
             'container' => isset($ctx['os']['container']['type']) ? $ctx['os']['container']['type'] : null,
@@ -5588,33 +5590,8 @@ function naab_progress($percent)
 
 function naab_filesystem_type($path)
 {
-    $mounts = naab_read_file('/proc/mounts', 131072);
-    if ($mounts === null || !is_string($path)) {
-        return null;
-    }
-    $real = @realpath($path);
-    if ($real === false) {
-        $real = $path;
-    }
-    $best = null;
-    $bestLen = -1;
-    foreach (preg_split('/\r?\n/', $mounts) as $line) {
-        $parts = preg_split('/\s+/', trim($line));
-        if (count($parts) < 3) {
-            continue;
-        }
-        $mountPoint = str_replace('\\040', ' ', $parts[1]);
-        if ($mountPoint === '') {
-            continue;
-        }
-        if ($real === $mountPoint || strpos($real . '/', rtrim($mountPoint, '/') . '/') === 0) {
-            if (strlen($mountPoint) > $bestLen) {
-                $bestLen = strlen($mountPoint);
-                $best = naab_safe_version($parts[2]);
-            }
-        }
-    }
-    return $best;
+    $info = naab_mount_info($path);
+    return isset($info['fs']) ? $info['fs'] : null;
 }
 
 /* ---------------------------------------------------------------------------
@@ -6020,6 +5997,7 @@ function naab_build_network(array $ctx)
     ]);
 
     $ifaceItems = [];
+    $seenIfaceIds = [];
     foreach ($n['interfaces'] as $iface) {
         $bits = [];
         $addresses = isset($iface['addresses']) ? $iface['addresses'] : [];
@@ -6042,8 +6020,20 @@ function naab_build_network(array $ctx)
         if (!$addresses) {
             $desc = 'desc.interface_name_only';
         }
+        $rawId = isset($iface['id']) ? (string) $iface['id'] : (string) $iface['name'];
+        $safeId = trim((string) preg_replace('/[^A-Za-z0-9_.:@-]+/', '_', $rawId), '_');
+        if ($safeId === '') {
+            $safeId = substr(hash('sha256', $rawId), 0, 12);
+        }
+        $fullId = 'net.iface.' . $safeId;
+        if (isset($seenIfaceIds[$fullId])) {
+            $seenIfaceIds[$fullId]++;
+            $fullId .= '.' . $seenIfaceIds[$fullId];
+        } else {
+            $seenIfaceIds[$fullId] = 1;
+        }
         $ifaceItems[] = naab_item($iface['name'], $bits ? implode(' · ', $bits) : null, NStatus::INFO, [
-            'id' => 'net.iface.' . $iface['name'],
+            'id' => $fullId,
             'desc' => $desc,
             'source' => isset($n['interface_source']) ? $n['interface_source'] : null,
             'availability' => $addresses ? 'available' : 'name_only',
@@ -6478,6 +6468,9 @@ function naab_ini_format_value($name, $value, $unit = null)
         $bytes = naab_parse_bytes($raw);
         if ($bytes === null) {
             return $raw;
+        }
+        if ($bytes < 0) {
+            return naab_t('ui.unlimited') . ' (' . $raw . ')';
         }
         if ($bytes >= 1024 || preg_match('/[KMGTP]B?$/i', $raw)) {
             return $raw . ' (' . naab_fmt_bytes($bytes) . ')';
@@ -7241,7 +7234,7 @@ function naab_build_cache(array $ctx)
     $groups = [];
     $o = $c['opcache'];
 
-    if ($o !== null && isset($o['enabled']) && $o['enabled']) {
+    if ($o !== null && !empty($o['enabled']) && empty($o['restricted'])) {
         $groups[] = naab_group('group.opcache', [
             naab_item('cache.opcache_enabled', naab_t('ui.on'), NStatus::GOOD, ['source' => 'opcache_get_status(false)']),
             naab_item('cache.opcache_hit_rate', $o['hit_rate'] !== null ? $o['hit_rate'] . '%' : null, NStatus::INFO),
@@ -7254,10 +7247,14 @@ function naab_build_cache(array $ctx)
             naab_item('cache.opcache_restart_pending', $o['restart_pending'] ? naab_t('ui.yes') : naab_t('ui.no'), $o['restart_pending'] ? NStatus::WARNING : NStatus::GOOD),
             naab_item('cache.opcache_jit', $o['jit'] === null ? null : naab_fmt_bool($o['jit']), NStatus::INFO),
         ]);
+    } elseif ($o !== null && !empty($o['restricted'])) {
+        $groups[] = naab_group('group.opcache', [
+            naab_item('cache.opcache_enabled', naab_t('ui.on'), NStatus::INFO, ['source' => 'ini_get()']),
+            naab_item('cache.opcache_note', naab_t('ui.restricted'), NStatus::INFO, ['availability' => 'restricted']),
+        ]);
     } elseif ($o !== null) {
         $groups[] = naab_group('group.opcache', [
             naab_item('cache.opcache_enabled', naab_t('ui.off'), NStatus::WARNING, ['desc' => 'desc.opcache_disabled']),
-            naab_item('cache.opcache_note', naab_t('ui.restricted'), NStatus::INFO),
         ]);
     } else {
         $groups[] = naab_group('group.opcache', [
@@ -7665,7 +7662,6 @@ function naab_css()
 }
 html{-webkit-text-size-adjust:100%;scroll-behavior:smooth}
 body{margin:0;background:var(--bg);color:var(--text);font-family:var(--font);font-size:14.5px;line-height:1.55}
-[dir="rtl"] body{font-family:Tahoma,"Segoe UI",Roboto,Arial,sans-serif}
 h1,h2,h3,h4{margin:0;line-height:1.3;font-weight:650}
 a{color:var(--accent)}
 button{font:inherit;color:inherit}
@@ -7679,8 +7675,8 @@ button{font:inherit;color:inherit}
 .topbar{position:sticky;top:0;z-index:50;background:rgba(16,20,28,.92);backdrop-filter:blur(12px);border-bottom:1px solid var(--line)}
 .topbar-in{max-width:1560px;margin:0 auto;display:flex;align-items:center;gap:12px;padding:9px 20px;min-height:64px;flex-wrap:wrap}
 .brand{display:flex;align-items:center;gap:10px;min-width:0}
-.brand-mark{width:38px;height:38px;border-radius:11px;background:linear-gradient(145deg,#2c4370,#182338);display:grid;place-items:center;color:#dfe8ff;box-shadow:inset 0 1px 0 rgba(255,255,255,.08);border:1px solid #3a4d6e;flex:none}
-.brand-mark svg{width:21px;height:21px}
+.brand-mark{width:38px;height:38px;border-radius:11px;background:linear-gradient(145deg,#1d2a42,#121927);display:grid;place-items:center;box-shadow:inset 0 1px 0 rgba(255,255,255,.08),0 4px 12px -6px rgba(0,0,0,.6);border:1px solid rgba(100,143,240,.32);flex:none}
+.brand-mark .naab-logo{width:24px;height:18px;display:block}
 .brand-name{font-weight:700;font-size:15px;letter-spacing:.2px;white-space:nowrap}
 .brand-sub{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:340px}
 .top-actions{margin-inline-start:auto;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
@@ -7692,9 +7688,6 @@ button{font:inherit;color:inherit}
 .btn-primary:hover{background:#4a72cf;border-color:#4a72cf}
 .btn-quiet{border-color:transparent;background:transparent;color:var(--muted)}
 .btn-quiet:hover{background:var(--elev);color:var(--text)}
-.lang{display:inline-flex;border:1px solid var(--line);border-radius:9px;overflow:hidden;background:var(--card)}
-.lang a{padding:5px 9px;font-size:12px;font-weight:600;text-decoration:none;color:var(--muted)}
-.lang a[aria-current="true"]{background:var(--accent-soft);color:#bcd0ff}
 /* ---------- shell ---------- */
 .shell{max-width:1560px;margin:0 auto;display:grid;grid-template-columns:264px minmax(0,1fr);gap:18px;padding:18px 20px 42px;align-items:start}
 .shell>*{min-width:0}
@@ -7737,11 +7730,20 @@ button{font:inherit;color:inherit}
 .result-count{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
 /* ---------- sections ---------- */
 .section{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);margin-top:16px;box-shadow:var(--shadow);overflow:hidden;scroll-margin-top:126px}
-.section-head{display:flex;align-items:center;gap:11px;padding:14px 18px;border-bottom:1px solid var(--line);background:#1d2634}
+.section-head{border-bottom:1px solid var(--line);background:#1d2634;transition:border-color .15s}
+.sec-heading{margin:0;font-size:inherit;font-weight:inherit;line-height:inherit}
+.section-toggle{width:100%;display:flex;align-items:center;gap:11px;padding:14px 18px;border:0;background:transparent;text-align:start;cursor:pointer;color:inherit;transition:background .15s}
+.section-toggle:hover{background:rgba(100,143,240,.06)}
 .sec-icon{width:34px;height:34px;border-radius:10px;background:var(--accent-soft);color:#a9c1ff;display:grid;place-items:center;flex:none;border:1px solid var(--accent-line)}
 .sec-icon .icon{width:18px;height:18px}
-.section-head h2{font-size:15.5px;font-weight:700;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.sec-title{font-size:15.5px;font-weight:700;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .head-meta{margin-inline-start:auto;display:flex;gap:5px;align-items:center;flex-wrap:wrap}
+.sec-chevron{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:7px;color:var(--muted);flex:none;transition:transform .18s ease,color .15s}
+.sec-chevron .icon{width:16px;height:16px;vertical-align:0}
+.section-toggle[aria-expanded="true"] .sec-chevron{transform:rotate(180deg);color:var(--text)}
+.has-js .section.is-collapsed .section-head{border-bottom-color:transparent}
+.has-js .section.is-collapsed .section-body{display:none}
+.print-head .section-head-static{display:flex;align-items:center;gap:11px;padding:12px 16px}
 .count-pill{font-size:11px;font-weight:700;border-radius:999px;padding:2px 8px;border:1px solid var(--line);color:var(--muted);background:var(--bg-2);white-space:nowrap}
 .count-pill.critical{color:#ffb3b8;background:var(--crit-bg);border-color:var(--crit-line)}
 .count-pill.warning{color:#f3cd8a;background:var(--warn-bg);border-color:var(--warn-line)}
@@ -7828,10 +7830,6 @@ table.grid details.det{margin-top:4px;max-width:380px}
 /* ---------- auth ---------- */
 .auth-body{min-height:100vh;display:grid;place-items:center;padding:22px;background:radial-gradient(900px 500px at 18% -10%,#1c2a45 0%,#10141c 58%,#0c1017 100%)}
 .auth-wrap{width:100%;max-width:470px}
-.auth-lang{display:flex;justify-content:flex-end;margin-bottom:10px}
-.auth-lang .lang{background:rgba(255,255,255,.04);border-color:#3a4556}
-.auth-lang .lang a{color:var(--muted)}
-.auth-lang .lang a[aria-current="true"]{background:var(--accent-soft);color:#d3e0ff}
 .auth-card{background:var(--card);border-radius:16px;padding:26px;box-shadow:0 40px 80px -40px rgba(0,0,0,.85);border:1px solid var(--line)}
 .auth-brand{display:flex;align-items:center;gap:11px;margin-bottom:18px}
 .auth-brand .brand-mark{width:42px;height:42px}
@@ -7900,7 +7898,10 @@ table.grid details.det{margin-top:4px;max-width:380px}
 .storage-list dd{margin:0;word-break:break-word;unicode-bidi:plaintext}
 .settings-card .btn{margin-bottom:14px}
 /* ---------- footer ---------- */
-.page-foot{max-width:1560px;margin:0 auto;padding:4px 20px 26px;color:var(--dim);font-size:11.5px;display:flex;gap:10px;justify-content:space-between;flex-wrap:wrap}
+.page-foot{max-width:1560px;margin:0 auto;padding:8px 20px 26px;color:var(--dim);font-size:11.5px;display:flex;gap:12px;justify-content:space-between;align-items:center;flex-wrap:wrap}
+.page-foot a,.auth-foot a{color:var(--muted);text-decoration:none;border-bottom:1px dotted rgba(161,172,189,.35);transition:color .15s,border-color .15s}
+.page-foot a:hover,.auth-foot a:hover{color:var(--accent);border-bottom-color:var(--accent)}
+.foot-links{display:inline-flex;align-items:center;gap:10px;flex-wrap:wrap}
 /* ---------- responsive ---------- */
 @media (max-width:1120px){
   .shell{grid-template-columns:minmax(0,1fr);padding:14px 14px 30px;gap:10px}
@@ -7925,7 +7926,7 @@ table.grid details.det{margin-top:4px;max-width:380px}
   .btn{padding:6px 8px;font-size:12px}
   .btn .lbl{display:none}
   table.kv th{width:38%}
-  .section-head{padding:12px 14px}
+  .section-toggle{padding:12px 14px}
   .group{padding:11px 14px 4px}
   .notes{padding:9px 14px}
   .settings-grid{grid-template-columns:1fr}
@@ -7957,7 +7958,8 @@ table.grid details.det{margin-top:4px;max-width:380px}
 @media print{
   :root{color-scheme:light;--bg:#fff;--bg-2:#fff;--card:#fff;--elev:#fff;--line:#c9d4e3;--line-soft:#e2e8f0;--text:#111;--muted:#444;--dim:#555;--shadow:none}
   html,body{background:#fff!important;color:#111!important;font-size:11px}
-  .topbar,.sidebar,.toolbar,.no-print,.page-foot,.skip,.auth-lang{display:none!important}
+  .topbar,.sidebar,.toolbar,.no-print,.page-foot,.skip,.sec-chevron{display:none!important}
+  .section-body{display:block!important}
   .shell{display:block;max-width:none;padding:0}
   .section,.hero{break-inside:avoid;box-shadow:none;border:1px solid #c9d4e3;margin-top:8px;background:#fff!important;color:#111!important}
   .hero:before{display:none}
@@ -7999,9 +8001,8 @@ function naab_label($key)
     if ($dict === null) {
         $dict = naab_dictionary();
     }
-    if (isset($dict[$key])) {
-        $lang = isset($GLOBALS['NAAB_LANG']) ? $GLOBALS['NAAB_LANG'] : 'en';
-        return isset($dict[$key][$lang === 'fa' ? 0 : 1]) ? $dict[$key][$lang === 'fa' ? 0 : 1] : $dict[$key][1];
+    if (isset($dict[$key]) && is_string($dict[$key])) {
+        return $dict[$key];
     }
     return (string) $key;
 }
@@ -8057,6 +8058,44 @@ function naab_icon($name, $class = 'icon')
     ];
     $body = isset($icons[$name]) ? $icons[$name] : $icons['info'];
     return '<svg class="' . naab_e($class) . '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">' . $body . '</svg>';
+}
+
+function naab_brand_path()
+{
+    return 'M718.00,831.00C810.85,827.02 872.65,811.82 918.19,781.77C927.91,775.36 933.45,770.69 944.51,759.58C961.06,742.95 969.66,731.28 978.45,713.50C990.79,688.56 995.98,666.11 995.99,637.68C996.00,610.56 991.01,587.94 980.07,565.50C961.38,527.19 927.23,498.67 881.21,482.94C874.45,480.63 869.06,478.33 869.22,477.83C869.39,477.33 874.14,474.93 879.77,472.50C932.52,449.78 965.19,410.58 973.13,360.50C974.88,349.46 974.62,327.59 972.59,315.50C966.24,277.56 943.17,242.90 910.00,221.45C872.07,196.93 834.19,185.25 775.00,179.83C759.69,178.43 643.81,177.85 642.49,179.17C641.92,179.75 627.76,232.08 605.46,316.00C598.26,343.10 595.80,352.34 583.44,398.62C577.70,420.14 573.00,438.03 573.00,438.37C573.00,438.72 540.61,439.00 501.03,439.00L429.05,439.00L427.38,435.75C426.46,433.96 420.22,422.82 413.51,411.00C406.80,399.18 380.91,353.50 355.97,309.50C331.03,265.50 305.63,220.72 299.53,210.00L288.42,190.50L227.46,190.24C159.67,189.95 155.62,190.24 143.21,196.29C139.46,198.12 133.70,202.27 129.57,206.13C118.04,216.90 113.75,226.71 109.01,253.10C107.29,262.67 98.06,314.60 88.50,368.50C46.24,606.61 40.55,638.66 33.94,675.67L26.94,714.84L28.45,722.08C31.03,734.48 37.29,745.95 46.64,755.42C57.32,766.24 68.89,773.06 91.69,781.97C120.62,793.27 137.05,806.84 141.40,823.03C142.21,826.04 142.90,827.91 142.93,827.19C142.97,826.47 150.00,786.42 158.55,738.19C178.26,627.08 177.86,629.32 185.05,586.50C188.38,566.70 191.33,549.71 191.62,548.75C192.10,547.10 196.52,547.00 266.02,547.00L339.90,547.00L343.33,553.25C349.77,565.01 383.75,626.47 408.71,671.50C422.42,696.25 444.85,736.75 458.55,761.50C478.54,797.61 484.46,807.51 488.52,811.60C498.17,821.34 511.28,827.98 527.50,831.35C531.70,832.22 696.57,831.92 718.00,831.00ZM665.50,722.51C646.19,720.95 623.00,715.29 623.00,712.12C623.00,711.67 623.41,709.99 623.90,708.40C624.40,706.80 625.57,702.12 626.49,698.00C628.12,690.76 630.50,680.67 636.95,653.75C644.19,623.51 646.33,614.61 649.99,599.50C652.12,590.70 654.81,579.45 655.96,574.50C657.12,569.55 659.40,560.23 661.03,553.78C662.66,547.33 664.00,541.82 664.00,541.53C664.00,541.24 678.29,541.00 695.75,541.01C748.01,541.03 771.59,544.80 796.60,557.13C815.54,566.47 828.24,578.83 836.05,595.50C841.53,607.18 843.45,616.92 843.36,632.50C843.06,684.95 807.79,716.48 742.14,722.98C728.62,724.31 684.56,724.05 665.50,722.51ZM520.88,629.87C520.06,628.57 515.22,617.72 510.14,605.76C505.06,593.81 497.32,576.14 492.95,566.51C488.58,556.88 485.00,548.55 485.00,548.00C485.00,547.36 495.32,547.00 514.00,547.00C540.85,547.00 543.00,547.13 543.00,548.73C543.00,549.69 539.80,562.40 535.88,576.98C531.97,591.57 527.33,609.97 525.57,617.87C522.54,631.55 522.32,632.13 520.88,629.87ZM208.86,438.52C208.60,438.26 210.07,426.22 212.13,411.77C214.19,397.32 217.49,373.80 219.46,359.50C221.43,345.20 223.49,330.57 224.04,327.00C224.59,323.43 225.41,317.80 225.86,314.50L226.69,308.50L232.39,320.35C235.52,326.87 243.41,344.65 249.92,359.85C262.12,388.34 271.06,408.46 279.91,427.35C282.71,433.32 285.00,438.39 285.00,438.60C285.00,439.17 209.43,439.09 208.86,438.52ZM687.00,436.24C687.00,435.66 690.63,421.76 695.06,405.34C699.49,388.93 708.08,357.05 714.15,334.50C720.22,311.95 725.76,291.48 726.46,289.00L727.73,284.50L740.12,284.64C754.61,284.80 768.99,287.45 782.15,292.40C794.51,297.04 801.39,301.39 810.15,310.11C818.53,318.46 823.43,327.09 826.56,339.00C828.92,347.96 828.92,367.24 826.57,375.98C818.28,406.78 791.76,426.39 748.00,434.10C734.62,436.46 687.00,438.13 687.00,436.24Z';
+}
+
+function naab_logo_svg($idSuffix = 'brand')
+{
+    $gradId = 'naab-grad-' . preg_replace('/[^a-z0-9_-]/i', '', (string) $idSuffix);
+    return '<svg class="naab-logo" viewBox="18 170 988 672" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">'
+        . '<defs><linearGradient id="' . $gradId . '" x1="0%" y1="0%" x2="100%" y2="100%">'
+        . '<stop offset="0%" stop-color="#92b4ff"/>'
+        . '<stop offset="55%" stop-color="#648ff0"/>'
+        . '<stop offset="100%" stop-color="#46b8c5"/>'
+        . '</linearGradient></defs>'
+        . '<path fill="url(#' . $gradId . ')" fill-rule="evenodd" d="' . naab_brand_path() . '"/>'
+        . '</svg>';
+}
+
+function naab_favicon_data_uri()
+{
+    static $uri = null;
+    if ($uri === null) {
+        $svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">'
+            . '<defs><linearGradient id="g" x1="0%" y1="0%" x2="100%" y2="100%">'
+            . '<stop offset="0%" stop-color="#92b4ff"/>'
+            . '<stop offset="55%" stop-color="#648ff0"/>'
+            . '<stop offset="100%" stop-color="#46b8c5"/>'
+            . '</linearGradient></defs>'
+            . '<rect width="1024" height="1024" rx="220" fill="#10141c"/>'
+            . '<rect x="24" y="24" width="976" height="976" rx="196" fill="#151b26" stroke="#303b4a" stroke-width="24"/>'
+            . '<g transform="translate(512 512) scale(0.76) translate(-512 -506)">'
+            . '<path fill="url(#g)" fill-rule="evenodd" d="' . naab_brand_path() . '"/>'
+            . '</g></svg>';
+        $uri = 'data:image/svg+xml,' . rawurlencode($svg);
+    }
+    return $uri;
 }
 
 function naab_csrf_field($csrf)
@@ -8177,6 +8216,11 @@ function naab_render_group(array $group, $print = false)
             if (!empty($item['rec'])) {
                 $searchParts[] = naab_recommendation_text($item['rec']);
             }
+            if (!empty($item['details']) && is_array($item['details'])) {
+                foreach ($item['details'] as $detail) {
+                    $searchParts[] = naab_label($detail['label']) . ' ' . $detail['value'];
+                }
+            }
             $searchBase = implode(' ', $searchParts);
             $html .= '<tr class="row" data-status="' . naab_e($item['status']) . '" data-search="' . naab_e(naab_lower($searchBase)) . '">';
             $isIni = (isset($group['type']) && $group['type'] === 'ini');
@@ -8255,18 +8299,36 @@ function naab_nav_dot(array $counts)
 function naab_render_section(array $section, $print = false)
 {
     $counts = naab_section_counts($section);
-    $html = '<section class="section" id="sec-' . naab_e($section['id']) . '" aria-labelledby="h-' . naab_e($section['id']) . '">';
-    $html .= '<div class="section-head"><span class="sec-icon">' . naab_icon($section['icon']) . '</span>';
-    $html .= '<h2 id="h-' . naab_e($section['id']) . '">' . naab_e(naab_label($section['label'])) . '</h2>';
-    $html .= '<div class="head-meta">';
+    $secId = naab_e($section['id']);
+    $isDefaultOpen = $print || $section['id'] === 'overview';
+    $cls = 'section' . ($isDefaultOpen ? '' : ' is-collapsed');
+    $html = '<section class="' . $cls . '" id="sec-' . $secId . '" aria-labelledby="h-' . $secId . '">';
+
+    $metaHtml = '<span class="head-meta">';
     if ($counts['critical'] > 0) {
-        $html .= '<span class="count-pill critical">' . $counts['critical'] . ' ' . naab_e(naab_label('ui.critical')) . '</span>';
+        $metaHtml .= '<span class="count-pill critical">' . $counts['critical'] . ' ' . naab_e(naab_label('ui.critical')) . '</span>';
     }
     if ($counts['warning'] > 0) {
-        $html .= '<span class="count-pill warning">' . $counts['warning'] . ' ' . naab_e(naab_label('ui.warning')) . '</span>';
+        $metaHtml .= '<span class="count-pill warning">' . $counts['warning'] . ' ' . naab_e(naab_label('ui.warning')) . '</span>';
     }
-    $html .= '<span class="count-pill">' . $counts['total'] . '</span>';
-    $html .= '</div></div>';
+    $metaHtml .= '<span class="count-pill">' . $counts['total'] . '</span>';
+    $metaHtml .= '</span>';
+
+    if ($print) {
+        $html .= '<div class="section-head section-head-static"><span class="sec-icon">' . naab_icon($section['icon']) . '</span>';
+        $html .= '<h2 id="h-' . $secId . '" class="sec-title">' . naab_e(naab_label($section['label'])) . '</h2>';
+        $html .= $metaHtml . '</div>';
+    } else {
+        $html .= '<div class="section-head"><h2 id="h-' . $secId . '" class="sec-heading">';
+        $html .= '<button type="button" class="section-toggle" aria-expanded="' . ($isDefaultOpen ? 'true' : 'false') . '" aria-controls="sec-body-' . $secId . '">';
+        $html .= '<span class="sec-icon">' . naab_icon($section['icon']) . '</span>';
+        $html .= '<span class="sec-title">' . naab_e(naab_label($section['label'])) . '</span>';
+        $html .= $metaHtml;
+        $html .= '<span class="sec-chevron" aria-hidden="true">' . naab_icon('chevron') . '</span>';
+        $html .= '</button></h2></div>';
+    }
+
+    $html .= '<div class="section-body" id="sec-body-' . $secId . '">';
 
     if (!empty($section['metrics'])) {
         $html .= '<div class="metric-grid">';
@@ -8295,32 +8357,41 @@ function naab_render_section(array $section, $print = false)
         $html .= '</div></div>';
     }
 
-    $html .= '</section>';
+    $html .= '</div></section>';
     return $html;
 }
 
-function naab_render_document_head($title, $nonce, $lang, $extraClass = '')
+function naab_render_document_head($title, $nonce, $extraClass = '', $withJsFlag = true)
 {
-    $dir = $lang === 'fa' ? 'rtl' : 'ltr';
-    $html = '<!doctype html><html lang="' . naab_e($lang) . '" dir="' . $dir . '"><head>';
+    $html = '<!doctype html><html lang="en" dir="ltr"><head>';
     $html .= '<meta charset="utf-8">';
     $html .= '<meta name="viewport" content="width=device-width, initial-scale=1">';
     $html .= '<meta name="robots" content="noindex,nofollow,noarchive">';
     $html .= '<meta name="color-scheme" content="dark">';
+    $html .= '<meta name="theme-color" content="#10141c">';
+    $html .= '<meta name="application-name" content="NaaB SysCheck">';
+    $html .= '<meta name="author" content="NaaB Tech">';
+    $html .= '<link rel="icon" type="image/svg+xml" href="' . naab_e(naab_favicon_data_uri()) . '">';
     $html .= '<title>' . naab_e($title) . '</title>';
     $html .= '<style nonce="' . naab_e($nonce) . '">' . naab_css() . '</style>';
+    if ($withJsFlag) {
+        $html .= '<script nonce="' . naab_e($nonce) . '">document.documentElement.classList.add(\'has-js\');</script>';
+    }
     $html .= '</head><body class="' . naab_e($extraClass) . '">';
     return $html;
 }
 
-function naab_render_actions($csrf, $lang, $print = false)
+function naab_render_footer_brand()
+{
+    return naab_e(naab_label('ui.footer'))
+        . ' · <a href="https://naabtech.ir" target="_blank" rel="noopener noreferrer">NaaB Tech</a>'
+        . ' · <a href="https://github.com/NaaBTech/naab-syscheck" target="_blank" rel="noopener noreferrer">GitHub</a>';
+}
+
+function naab_render_actions($csrf)
 {
     $self = naab_self_url();
     $html = '<div class="top-actions">';
-    $html .= '<div class="lang" role="group" aria-label="' . naab_e(naab_label('ui.language')) . '">';
-    $html .= '<a href="' . naab_e($self . '?lang=fa') . '" aria-current="' . ($lang === 'fa' ? 'true' : 'false') . '">FA</a>';
-    $html .= '<a href="' . naab_e($self . '?lang=en') . '" aria-current="' . ($lang === 'en' ? 'true' : 'false') . '">EN</a>';
-    $html .= '</div>';
 
     $html .= '<a class="btn" href="' . naab_e($self . '?view=settings') . '" title="' . naab_e(naab_label('ui.settings')) . '" aria-label="' . naab_e(naab_label('ui.settings')) . '">' . naab_icon('sliders') . '<span class="lbl">' . naab_e(naab_label('ui.settings')) . '</span></a>';
 
@@ -8342,17 +8413,16 @@ function naab_render_actions($csrf, $lang, $print = false)
 
 function naab_render_dashboard(array $report, $csrf, $nonce, $print = false)
 {
-    $lang = $GLOBALS['NAAB_LANG'];
     $summary = $report['summary'];
     $env = $report['environment'];
 
-    $html = naab_render_document_head('NaaB SysCheck — ' . naab_label($print ? 'ui.report' : 'ui.dashboard'), $nonce, $lang, $print ? 'print-view' : '');
+    $html = naab_render_document_head('NaaB SysCheck — ' . naab_label($print ? 'ui.report' : 'ui.dashboard'), $nonce, $print ? 'print-view' : '', !$print);
 
     if (!$print) {
         $html .= '<a class="skip" href="#main">' . naab_e(naab_label('ui.skip')) . '</a>';
         $html .= '<header class="topbar"><div class="topbar-in">';
-        $html .= '<div class="brand"><span class="brand-mark">' . naab_icon('shield') . '</span><div><div class="brand-name">' . naab_e(naab_label('app.name')) . '</div><div class="brand-sub">' . naab_e(naab_label('app.tagline')) . '</div></div></div>';
-        $html .= naab_render_actions($csrf, $lang);
+        $html .= '<div class="brand"><span class="brand-mark">' . naab_logo_svg('topbar') . '</span><div><div class="brand-name">' . naab_e(naab_label('app.name')) . '</div><div class="brand-sub">' . naab_e(naab_label('app.tagline')) . '</div></div></div>';
+        $html .= naab_render_actions($csrf);
         $html .= '</div></header>';
     } else {
         $html .= '<main class="shell print-shell">';
@@ -8413,6 +8483,7 @@ function naab_render_dashboard(array $report, $csrf, $nonce, $print = false)
         $html .= '<div class="toolbar">';
         $html .= '<label class="search">' . naab_icon('search') . '<span class="sr-only">' . naab_e(naab_label('ui.search')) . '</span><input id="diagnostic-search" type="search" autocomplete="off" placeholder="' . naab_e(naab_label('ui.search_placeholder')) . '"></label>';
         $html .= '<label class="toggle"><input type="checkbox" id="issues-only">' . naab_e(naab_label('ui.issues_only')) . '</label>';
+        $html .= '<button type="button" class="btn" id="toggle-sections" data-label-expand="' . naab_e(naab_label('ui.expand_sections')) . '" data-label-collapse="' . naab_e(naab_label('ui.collapse_sections')) . '">' . naab_icon('layers') . '<span>' . naab_e(naab_label('ui.expand_sections')) . '</span></button>';
         $html .= '<button type="button" class="btn" id="expand-all" data-label-expand="' . naab_e(naab_label('ui.expand_all')) . '" data-label-collapse="' . naab_e(naab_label('ui.collapse_all')) . '">' . naab_icon('chevron') . '<span>' . naab_e(naab_label('ui.expand_all')) . '</span></button>';
         $html .= '<span class="result-count" id="result-count" aria-live="polite"></span>';
         $html .= '</div>';
@@ -8431,7 +8502,7 @@ function naab_render_dashboard(array $report, $csrf, $nonce, $print = false)
 
     if (!$print) {
         $html .= '</div>';
-        $html .= '<footer class="page-foot"><span>' . naab_e(naab_label('ui.footer')) . '</span><span>' . naab_e(naab_label('ui.snapshot')) . ' · v' . naab_e($report['app_version']) . '</span></footer>';
+        $html .= '<footer class="page-foot"><span>' . naab_render_footer_brand() . '</span><span>' . naab_e(naab_label('ui.snapshot')) . ' · v' . naab_e($report['app_version']) . '</span></footer>';
     } else {
         $html .= '</main>';
     }
@@ -8447,20 +8518,15 @@ function naab_render_dashboard(array $report, $csrf, $nonce, $print = false)
  * Authentication / setup / error pages
  * -------------------------------------------------------------------------*/
 
-function naab_render_auth_layout($title, $nonce, $contentHtml, $lang)
+function naab_render_auth_layout($title, $nonce, $contentHtml)
 {
-    $self = naab_self_url();
-    $html = naab_render_document_head($title, $nonce, $lang, 'auth-body');
+    $html = naab_render_document_head($title, $nonce, 'auth-body', false);
     $html .= '<div class="auth-wrap">';
-    $html .= '<div class="auth-lang"><div class="lang" role="group" aria-label="' . naab_e(naab_label('ui.language')) . '">';
-    $html .= '<a href="' . naab_e($self . '?lang=fa') . '" aria-current="' . ($lang === 'fa' ? 'true' : 'false') . '">FA</a>';
-    $html .= '<a href="' . naab_e($self . '?lang=en') . '" aria-current="' . ($lang === 'en' ? 'true' : 'false') . '">EN</a>';
-    $html .= '</div></div>';
     $html .= '<div class="auth-card">';
-    $html .= '<div class="auth-brand"><span class="brand-mark">' . naab_icon('shield') . '</span><div><h1>' . naab_e(naab_label('app.name')) . '</h1><p>' . naab_e(naab_label('app.tagline')) . '</p></div></div>';
+    $html .= '<div class="auth-brand"><span class="brand-mark">' . naab_logo_svg('auth') . '</span><div><h1>' . naab_e(naab_label('app.name')) . '</h1><p>' . naab_e(naab_label('app.tagline')) . '</p></div></div>';
     $html .= $contentHtml;
     $html .= '</div>';
-    $html .= '<p class="auth-foot">' . naab_e(naab_label('ui.footer')) . '</p>';
+    $html .= '<p class="auth-foot">' . naab_render_footer_brand() . '</p>';
     $html .= '</div>';
     $html .= '<script nonce="' . naab_e($nonce) . '">' . naab_auth_js() . '</script>';
     $html .= '</body></html>';
@@ -8469,7 +8535,6 @@ function naab_render_auth_layout($title, $nonce, $contentHtml, $lang)
 
 function naab_render_login($csrf, $nonce, $errorKey = null, $lockedSeconds = 0)
 {
-    $lang = $GLOBALS['NAAB_LANG'];
     $content = '';
     if ($lockedSeconds > 0) {
         $content .= '<div class="alert error">' . naab_icon('lock') . '<span>' . naab_e(naab_label('ui.login_locked')) . ' ' . (int) $lockedSeconds . ' ' . naab_e(naab_label('ui.login_locked_wait')) . '</span></div>';
@@ -8490,12 +8555,11 @@ function naab_render_login($csrf, $nonce, $errorKey = null, $lockedSeconds = 0)
     $content .= '<li>' . naab_e(naab_label('login.recovery_step_2')) . '</li>';
     $content .= '<li>' . naab_e(naab_label('login.recovery_step_3')) . '</li>';
     $content .= '</ol><p>' . naab_e(naab_label('login.recovery_note')) . '</p></details>';
-    return naab_render_auth_layout(naab_label('ui.login'), $nonce, $content, $lang);
+    return naab_render_auth_layout(naab_label('ui.login'), $nonce, $content);
 }
 
 function naab_render_setup($csrf, $nonce, $errorKey = null)
 {
-    $lang = $GLOBALS['NAAB_LANG'];
     $content = '';
     if ($errorKey !== null) {
         $content .= '<div class="alert error">' . naab_icon('alert') . '<span>' . naab_e(naab_label($errorKey)) . '</span></div>';
@@ -8523,21 +8587,16 @@ function naab_render_setup($csrf, $nonce, $errorKey = null)
     $content .= '<li>' . naab_e(naab_label('login.recovery_step_2')) . '</li>';
     $content .= '<li>' . naab_e(naab_label('login.recovery_step_3')) . '</li>';
     $content .= '</ol><p>' . naab_e(naab_label('login.recovery_note')) . '</p></details>';
-    return naab_render_auth_layout(naab_label('setup.welcome'), $nonce, $content, $lang);
+    return naab_render_auth_layout(naab_label('setup.welcome'), $nonce, $content);
 }
 
 function naab_render_settings($csrf, $nonce, array $settings, array $messages = [])
 {
-    $lang = $GLOBALS['NAAB_LANG'];
     $self = naab_self_url();
-    $html = naab_render_document_head(naab_label('settings.title') . ' — ' . naab_label('app.name'), $nonce, $lang);
+    $html = naab_render_document_head(naab_label('settings.title') . ' — ' . naab_label('app.name'), $nonce, '', false);
     $html .= '<header class="topbar"><div class="topbar-in">';
-    $html .= '<div class="brand"><span class="brand-mark">' . naab_icon('shield') . '</span><div><div class="brand-name">' . naab_e(naab_label('app.name')) . '</div><div class="brand-sub">' . naab_e(naab_label('app.tagline')) . '</div></div></div>';
+    $html .= '<div class="brand"><span class="brand-mark">' . naab_logo_svg('settings') . '</span><div><div class="brand-name">' . naab_e(naab_label('app.name')) . '</div><div class="brand-sub">' . naab_e(naab_label('app.tagline')) . '</div></div></div>';
     $html .= '<div class="top-actions">';
-    $html .= '<div class="lang" role="group" aria-label="' . naab_e(naab_label('ui.language')) . '">';
-    $html .= '<a href="' . naab_e($self . '?view=settings&lang=fa') . '" aria-current="' . ($lang === 'fa' ? 'true' : 'false') . '">FA</a>';
-    $html .= '<a href="' . naab_e($self . '?view=settings&lang=en') . '" aria-current="' . ($lang === 'en' ? 'true' : 'false') . '">EN</a>';
-    $html .= '</div>';
     $html .= '<a class="btn" href="' . naab_e($self) . '">' . naab_icon('grid') . '<span class="lbl">' . naab_e(naab_label('ui.dashboard')) . '</span></a>';
     $html .= '<form class="inline" method="post" action="' . naab_e($self . '?action=logout') . '" data-confirm="' . naab_e(naab_label('ui.logout_confirm')) . '">' . naab_hidden_fields($csrf, 'logout');
     $html .= '<button class="btn btn-quiet" type="submit">' . naab_icon('logout') . '<span class="lbl">' . naab_e(naab_label('ui.logout')) . '</span></button></form>';
@@ -8561,15 +8620,10 @@ function naab_render_settings($csrf, $nonce, array $settings, array $messages = 
 
     $html .= '<section class="settings-card"><h2>' . naab_icon('globe') . naab_e(naab_label('settings.general')) . '</h2>';
     $html .= '<p class="card-desc">' . naab_e(naab_label('settings.general_desc')) . '</p>';
-    $html .= '<div class="settings-grid">';
-    $html .= '<div class="field"><label for="set-lang">' . naab_e(naab_label('settings.language')) . '</label><select id="set-lang" name="language">';
-    $html .= '<option value="en"' . ($settings['language'] === 'en' ? ' selected' : '') . '>' . naab_e(naab_label('ui.language_en')) . '</option>';
-    $html .= '<option value="fa"' . ($settings['language'] === 'fa' ? ' selected' : '') . '>' . naab_e(naab_label('ui.language_fa')) . '</option>';
-    $html .= '</select><p class="field-hint">' . naab_e(naab_label('settings.language_help')) . '</p></div>';
     $html .= '<div class="field"><label for="set-timeout">' . naab_e(naab_label('settings.session_timeout')) . '</label>';
     $html .= '<input id="set-timeout" name="session_idle_timeout" type="number" min="300" max="86400" step="60" value="' . naab_e((string) $settings['session_idle_timeout']) . '">';
     $html .= '<p class="field-hint">' . naab_e(naab_label('settings.session_timeout_help')) . '</p></div>';
-    $html .= '</div></section>';
+    $html .= '</section>';
 
     $html .= '<section class="settings-card"><h2>' . naab_icon('server') . naab_e(naab_label('settings.diagnostics')) . '</h2>';
     $html .= '<p class="card-desc">' . naab_e(naab_label('settings.diagnostics_desc')) . '</p>';
@@ -8607,10 +8661,16 @@ function naab_render_settings($csrf, $nonce, array $settings, array $messages = 
     $html .= '<form method="post" action="' . naab_e($self . '?action=change_password') . '" autocomplete="off">';
     $html .= naab_hidden_fields($csrf, 'change_password');
     $html .= '<div class="settings-grid">';
-    $html .= '<div class="field"><label for="cur-pw">' . naab_e(naab_label('settings.current_password')) . '</label><input id="cur-pw" name="current_password" type="password" required maxlength="1024" autocomplete="current-password"></div>';
-    $html .= '<div class="field"><label for="new-pw">' . naab_e(naab_label('settings.new_password')) . '</label><input id="new-pw" name="new_password" type="password" required minlength="12" maxlength="1024" autocomplete="new-password">';
+    $html .= '<div class="field"><label for="cur-pw">' . naab_e(naab_label('settings.current_password')) . '</label>';
+    $html .= '<div class="pw-wrap"><input id="cur-pw" name="current_password" type="password" required maxlength="1024" autocomplete="current-password" spellcheck="false">';
+    $html .= '<button type="button" class="pw-toggle" data-toggle-password="cur-pw" data-label-show="' . naab_e(naab_label('ui.show_password')) . '" data-label-hide="' . naab_e(naab_label('ui.hide_password')) . '">' . naab_e(naab_label('ui.show_password')) . '</button></div></div>';
+    $html .= '<div class="field"><label for="new-pw">' . naab_e(naab_label('settings.new_password')) . '</label>';
+    $html .= '<div class="pw-wrap"><input id="new-pw" name="new_password" type="password" required minlength="12" maxlength="1024" autocomplete="new-password" spellcheck="false">';
+    $html .= '<button type="button" class="pw-toggle" data-toggle-password="new-pw" data-label-show="' . naab_e(naab_label('ui.show_password')) . '" data-label-hide="' . naab_e(naab_label('ui.hide_password')) . '">' . naab_e(naab_label('ui.show_password')) . '</button></div>';
     $html .= '<div class="strength" data-strength-for="new-pw" data-label-weak="' . naab_e(naab_label('setup.strength_weak')) . '" data-label-fair="' . naab_e(naab_label('setup.strength_fair')) . '" data-label-good="' . naab_e(naab_label('setup.strength_good')) . '" data-label-strong="' . naab_e(naab_label('setup.strength_strong')) . '"><span class="strength-track"><i></i></span><span class="strength-text"></span></div></div>';
-    $html .= '<div class="field"><label for="new-pw2">' . naab_e(naab_label('setup.confirm_password')) . '</label><input id="new-pw2" name="new_password_confirm" type="password" required minlength="12" maxlength="1024" autocomplete="new-password"></div>';
+    $html .= '<div class="field"><label for="new-pw2">' . naab_e(naab_label('setup.confirm_password')) . '</label>';
+    $html .= '<div class="pw-wrap"><input id="new-pw2" name="new_password_confirm" type="password" required minlength="12" maxlength="1024" autocomplete="new-password" spellcheck="false">';
+    $html .= '<button type="button" class="pw-toggle" data-toggle-password="new-pw2" data-label-show="' . naab_e(naab_label('ui.show_password')) . '" data-label-hide="' . naab_e(naab_label('ui.hide_password')) . '">' . naab_e(naab_label('ui.show_password')) . '</button></div></div>';
     $html .= '</div>';
     $html .= '<div class="settings-actions"><button class="btn" type="submit">' . naab_icon('key') . naab_e(naab_label('settings.change_password')) . '</button></div>';
     $html .= '</form></section>';
@@ -8639,7 +8699,6 @@ function naab_render_settings($csrf, $nonce, array $settings, array $messages = 
 
 function naab_render_storage_error($nonce)
 {
-    $lang = $GLOBALS['NAAB_LANG'];
     $content = '<h2>' . naab_e(naab_label('storage.title')) . '</h2>';
     $content .= '<div class="alert error">' . naab_icon('alert') . '<span>' . naab_e(naab_label('storage.body')) . '</span></div>';
     $content .= '<p class="auth-sub">' . naab_e(naab_label('storage.explain')) . '</p>';
@@ -8650,15 +8709,14 @@ function naab_render_storage_error($nonce)
     $content .= '<li>' . naab_e(naab_label('storage.fix_temp')) . '</li>';
     $content .= '</ul></div>';
     $content .= '<p class="auth-foot">' . naab_e(naab_label('storage.detail')) . '</p>';
-    return naab_render_auth_layout(naab_label('storage.title'), $nonce, $content, $lang);
+    return naab_render_auth_layout(naab_label('storage.title'), $nonce, $content);
 }
 
 function naab_render_error_page($titleKey, $messageKey, $nonce, $statusCode = 400)
 {
-    $lang = $GLOBALS['NAAB_LANG'];
     $content = '<div class="alert error">' . naab_icon('alert') . '<span>' . naab_e(naab_label($messageKey)) . '</span></div>';
-    $content .= '<p class="auth-foot">' . naab_e(naab_label('ui.footer')) . '</p>';
-    return naab_render_auth_layout(naab_label($titleKey), $nonce, $content, $lang);
+    $content .= '<p class="auth-foot">' . naab_render_footer_brand() . '</p>';
+    return naab_render_auth_layout(naab_label($titleKey), $nonce, $content);
 }
 
 function naab_self_url()
@@ -8836,7 +8894,7 @@ function naab_js()
             if (section.hidden) {
                 return;
             }
-            var heading = section.querySelector('h2');
+            var heading = section.querySelector('.sec-title') || section.querySelector('h2');
             lines.push('', '## ' + (heading ? heading.textContent.trim() : ''));
             all('.group', section).forEach(function (group) {
                 if (group.hidden) {
@@ -8882,18 +8940,93 @@ function naab_js()
         });
     }
 
-    /* ---------------- search / filter ---------------- */
+    /* ---------------- collapsible sections & search / filter ---------------- */
     var search = doc.getElementById('diagnostic-search');
     var issues = doc.getElementById('issues-only');
     var counter = doc.getElementById('result-count');
     var noResults = doc.getElementById('no-results');
+    var sectionsBtn = doc.getElementById('toggle-sections');
     var rows = all('tr.row');
     var groups = all('[data-group]');
     var sections = all('section.section');
+    var preFilterOpen = null;
+
+    function isSectionOpen(section) {
+        return !section.classList.contains('is-collapsed');
+    }
+
+    function setSectionOpen(section, open) {
+        section.classList.toggle('is-collapsed', !open);
+        var btn = section.querySelector('.section-toggle');
+        if (btn) {
+            btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+        }
+    }
+
+    function syncSectionsButton() {
+        if (!sectionsBtn || !sections.length) {
+            return;
+        }
+        var allOpen = sections.every(isSectionOpen);
+        var label = sectionsBtn.querySelector('span');
+        if (label) {
+            label.textContent = allOpen
+                ? (sectionsBtn.getAttribute('data-label-collapse') || 'Collapse all sections')
+                : (sectionsBtn.getAttribute('data-label-expand') || 'Expand all sections');
+        }
+    }
+
+    sections.forEach(function (section) {
+        var toggle = section.querySelector('.section-toggle');
+        if (toggle) {
+            toggle.addEventListener('click', function () {
+                setSectionOpen(section, !isSectionOpen(section));
+                syncSectionsButton();
+            });
+        }
+    });
+
+    if (sectionsBtn) {
+        sectionsBtn.addEventListener('click', function () {
+            var targetOpen = !sections.every(isSectionOpen);
+            sections.forEach(function (section) {
+                setSectionOpen(section, targetOpen);
+            });
+            syncSectionsButton();
+        });
+        syncSectionsButton();
+    }
+
+    if (window.location.hash && window.location.hash.indexOf('#sec-') === 0) {
+        var initialTarget = doc.getElementById(window.location.hash.slice(1));
+        if (initialTarget) {
+            setSectionOpen(initialTarget, true);
+            syncSectionsButton();
+        }
+    }
+
+    all('.nav a[href^="#sec-"]').forEach(function (link) {
+        link.addEventListener('click', function () {
+            var id = link.getAttribute('href').slice(1);
+            var target = doc.getElementById(id);
+            if (target) {
+                setSectionOpen(target, true);
+                syncSectionsButton();
+            }
+            all('.nav a.active').forEach(function (active) {
+                active.classList.remove('active');
+            });
+            link.classList.add('active');
+        });
+    });
 
     function applyFilter() {
         var query = lower(search ? search.value.trim() : '');
         var onlyIssues = !!(issues && issues.checked);
+        var filterActive = !!(query || onlyIssues);
+        if (filterActive && preFilterOpen === null) {
+            preFilterOpen = sections.map(isSectionOpen);
+        }
         var visible = 0;
         rows.forEach(function (row) {
             var haystack = lower(row.getAttribute('data-search'));
@@ -8914,18 +9047,25 @@ function naab_js()
                 anyVisible = true;
             }
         });
-        sections.forEach(function (section) {
+        sections.forEach(function (section, index) {
             var hasRow = section.querySelector('tr.row:not([hidden])');
             section.hidden = !hasRow;
-            if (hasRow) {
+            if (filterActive && hasRow) {
                 anyVisible = true;
+                setSectionOpen(section, true);
+            } else if (!filterActive && preFilterOpen !== null && index < preFilterOpen.length) {
+                setSectionOpen(section, preFilterOpen[index]);
             }
         });
+        if (!filterActive) {
+            preFilterOpen = null;
+        }
+        syncSectionsButton();
         if (counter) {
-            counter.textContent = (query || onlyIssues) ? String(visible) : '';
+            counter.textContent = filterActive ? String(visible) : '';
         }
         if (noResults) {
-            noResults.hidden = anyVisible || (!query && !onlyIssues);
+            noResults.hidden = anyVisible || !filterActive;
         }
     }
     var filterTimer = null;
@@ -8996,6 +9136,7 @@ function naab_js()
 
     /* ---------------- print helper ---------------- */
     window.addEventListener('beforeprint', function () {
+        sections.forEach(function (section) { setSectionOpen(section, true); });
         all('details.det').forEach(function (detail) { detail.open = true; });
     });
 
@@ -9081,13 +9222,16 @@ function naab_cli_entry()
             exit(0);
         }
         if ($arg === '--report') {
-            $GLOBALS['NAAB_LANG'] = isset($GLOBALS['NAAB_LANG']) ? $GLOBALS['NAAB_LANG'] : 'en';
             if (NaabStore::init()) {
                 $GLOBALS['NAAB_CONFIG'] = naab_config_with_settings((array) $GLOBALS['NAAB_SYSCHECK_CONFIG'], NaabStore::settings());
-                $GLOBALS['NAAB_LANG'] = $GLOBALS['NAAB_CONFIG']['language'];
             }
             $report = naab_build_report();
-            echo json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE), PHP_EOL;
+            $json = json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+            if ($json === false) {
+                fwrite(STDERR, 'Error: failed to encode JSON report' . PHP_EOL);
+                exit(1);
+            }
+            echo $json, PHP_EOL;
             exit(0);
         }
     }
@@ -9125,18 +9269,6 @@ function naab_dispatch(array $config, $nonce)
         http_response_code(500);
         echo naab_render_error_page('ui.access_denied', 'ui.session_error', $nonce, 500);
         return;
-    }
-
-    // Language: explicit choice > session > long-lived cookie > stored default.
-    $requested = naab_get('lang');
-    if ($requested !== null && in_array($requested, ['fa', 'en'], true)) {
-        naab_set_language($requested);
-    } elseif (isset($_SESSION['naab_lang']) && in_array($_SESSION['naab_lang'], ['fa', 'en'], true)) {
-        $GLOBALS['NAAB_LANG'] = $_SESSION['naab_lang'];
-    } elseif (isset($_COOKIE['NAAB_LANG']) && in_array($_COOKIE['NAAB_LANG'], ['fa', 'en'], true)) {
-        naab_set_language($_COOKIE['NAAB_LANG']);
-    } else {
-        $GLOBALS['NAAB_LANG'] = $config['language'];
     }
 
     $allowedIps = (array) $config['allowed_ips'];
@@ -9261,7 +9393,6 @@ function naab_dispatch(array $config, $nonce)
 function naab_settings_view(array $config)
 {
     return [
-        'language'             => $config['language'],
         'session_idle_timeout' => (int) $config['session_idle_timeout'],
         'command_probes'       => (bool) $config['command_probes'],
         'show_sensitive_paths' => (bool) $config['show_sensitive_paths'],
@@ -9323,7 +9454,7 @@ function naab_handle_setup($nonce)
     $_SESSION['naab_last'] = time();
     $_SESSION['naab_fails'] = 0;
     naab_csrf_rotate();
-    naab_redirect(naab_self_url() . '?lang=' . $GLOBALS['NAAB_LANG']);
+    naab_redirect(naab_self_url());
 }
 
 function naab_handle_login(array $config, $nonce)
@@ -9455,13 +9586,11 @@ function naab_bootstrap(array $rawConfig)
 {
     if (defined('NAAB_SYSCHECK_NO_BOOT') && NAAB_SYSCHECK_NO_BOOT) {
         $GLOBALS['NAAB_CONFIG'] = naab_config_load($rawConfig);
-        $GLOBALS['NAAB_LANG'] = $GLOBALS['NAAB_CONFIG']['language'];
         return;
     }
 
     $config = naab_config_load($rawConfig);
     $GLOBALS['NAAB_CONFIG'] = $config;
-    $GLOBALS['NAAB_LANG'] = $config['language'];
 
     if (PHP_SAPI === 'cli') {
         naab_cli_entry();

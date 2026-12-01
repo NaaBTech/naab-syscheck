@@ -54,7 +54,7 @@ function naab_build_report()
         'schema_version' => 2,
         'generated_at' => time(),
         'generated_iso' => naab_fmt_iso(time()),
-        'language'     => $GLOBALS['NAAB_LANG'],
+        'language'     => 'en',
         'environment'  => [
             'hostname' => isset($ctx['os']['hostname']) ? $ctx['os']['hostname'] : null,
             'container' => isset($ctx['os']['container']['type']) ? $ctx['os']['container']['type'] : null,
@@ -186,33 +186,8 @@ function naab_progress($percent)
 
 function naab_filesystem_type($path)
 {
-    $mounts = naab_read_file('/proc/mounts', 131072);
-    if ($mounts === null || !is_string($path)) {
-        return null;
-    }
-    $real = @realpath($path);
-    if ($real === false) {
-        $real = $path;
-    }
-    $best = null;
-    $bestLen = -1;
-    foreach (preg_split('/\r?\n/', $mounts) as $line) {
-        $parts = preg_split('/\s+/', trim($line));
-        if (count($parts) < 3) {
-            continue;
-        }
-        $mountPoint = str_replace('\\040', ' ', $parts[1]);
-        if ($mountPoint === '') {
-            continue;
-        }
-        if ($real === $mountPoint || strpos($real . '/', rtrim($mountPoint, '/') . '/') === 0) {
-            if (strlen($mountPoint) > $bestLen) {
-                $bestLen = strlen($mountPoint);
-                $best = naab_safe_version($parts[2]);
-            }
-        }
-    }
-    return $best;
+    $info = naab_mount_info($path);
+    return isset($info['fs']) ? $info['fs'] : null;
 }
 
 /* ---------------------------------------------------------------------------
@@ -618,6 +593,7 @@ function naab_build_network(array $ctx)
     ]);
 
     $ifaceItems = [];
+    $seenIfaceIds = [];
     foreach ($n['interfaces'] as $iface) {
         $bits = [];
         $addresses = isset($iface['addresses']) ? $iface['addresses'] : [];
@@ -640,8 +616,20 @@ function naab_build_network(array $ctx)
         if (!$addresses) {
             $desc = 'desc.interface_name_only';
         }
+        $rawId = isset($iface['id']) ? (string) $iface['id'] : (string) $iface['name'];
+        $safeId = trim((string) preg_replace('/[^A-Za-z0-9_.:@-]+/', '_', $rawId), '_');
+        if ($safeId === '') {
+            $safeId = substr(hash('sha256', $rawId), 0, 12);
+        }
+        $fullId = 'net.iface.' . $safeId;
+        if (isset($seenIfaceIds[$fullId])) {
+            $seenIfaceIds[$fullId]++;
+            $fullId .= '.' . $seenIfaceIds[$fullId];
+        } else {
+            $seenIfaceIds[$fullId] = 1;
+        }
         $ifaceItems[] = naab_item($iface['name'], $bits ? implode(' · ', $bits) : null, NStatus::INFO, [
-            'id' => 'net.iface.' . $iface['name'],
+            'id' => $fullId,
             'desc' => $desc,
             'source' => isset($n['interface_source']) ? $n['interface_source'] : null,
             'availability' => $addresses ? 'available' : 'name_only',

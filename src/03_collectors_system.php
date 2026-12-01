@@ -230,11 +230,11 @@ function naab_collect_os()
     $dmiVendor  = naab_read_file('/sys/class/dmi/id/sys_vendor', 512);
     if ($dmiProduct !== null) {
         $os['virt_evidence'][] = 'dmi_product_name';
-        $os['dmi_product'] = naab_safe_version(trim($dmiProduct));
+        $os['dmi_product'] = naab_safe_text($dmiProduct, 160);
     }
     if ($dmiVendor !== null) {
         $os['virt_evidence'][] = 'dmi_sys_vendor';
-        $os['dmi_vendor'] = naab_safe_version(trim($dmiVendor));
+        $os['dmi_vendor'] = naab_safe_text($dmiVendor, 160);
     }
     if ($os['virt_evidence']) {
         $os['virtualization'] = 'virtualized_or_vm_indicators';
@@ -425,13 +425,13 @@ function naab_collect_hardware()
     $boardName   = naab_read_file('/sys/class/dmi/id/board_name', 256);
     $bios        = naab_read_file('/sys/class/dmi/id/bios_version', 256);
     if ($boardVendor !== null) {
-        $h['board_vendor'] = naab_safe_version(trim($boardVendor));
+        $h['board_vendor'] = naab_safe_text($boardVendor, 160);
     }
     if ($boardName !== null) {
-        $h['board_name'] = naab_safe_version(trim($boardName));
+        $h['board_name'] = naab_safe_text($boardName, 160);
     }
     if ($bios !== null) {
-        $h['bios_version'] = naab_safe_version(trim($bios));
+        $h['bios_version'] = naab_safe_text($bios, 160);
     }
 
     return $h;
@@ -625,7 +625,7 @@ function naab_collect_network()
         'server_addr'   => naab_safe_text(naab_server('SERVER_ADDR'), 60),
         'server_name'   => naab_safe_text(naab_server('SERVER_NAME')),
         'request_host'  => naab_safe_text(naab_server('HTTP_HOST')),
-        'server_port'   => naab_server('SERVER_PORT'),
+        'server_port'   => naab_safe_text(naab_server('SERVER_PORT'), 16),
         'protocol'      => naab_safe_text(naab_server('SERVER_PROTOCOL'), 30),
         'scheme'        => null,
         'https'         => !empty($httpsContext['https']),
@@ -682,30 +682,50 @@ function naab_collect_network()
             $n['interface_source'] = 'net_get_interfaces()';
             $n['source'][] = 'net_get_interfaces()';
             foreach ($raw as $name => $entry) {
-                if (!preg_match('/^[A-Za-z0-9_.:@-]{1,32}$/', (string) $name)) {
+                $rawName = naab_safe_text((string) $name, 80);
+                if ($rawName === null) {
                     continue;
                 }
+                $descName = isset($entry['description']) && is_string($entry['description']) ? naab_safe_text($entry['description'], 80) : null;
+                $isGuid = (bool) preg_match('/^\{[0-9A-Fa-f-]{20,}\}$/', $rawName);
+                $displayName = ($isGuid && $descName !== null) ? $descName : $rawName;
                 $addresses = [];
+                $hasLoopAddr = false;
                 if (isset($entry['unicast']) && is_array($entry['unicast'])) {
                     foreach ($entry['unicast'] as $unicast) {
                         if (!isset($unicast['address']) || filter_var($unicast['address'], FILTER_VALIDATE_IP) === false) {
                             continue;
                         }
                         $address = $unicast['address'];
+                        if ($address === '127.0.0.1' || $address === '::1') {
+                            $hasLoopAddr = true;
+                        }
                         if (isset($unicast['prefix']) && is_numeric($unicast['prefix'])) {
                             $address .= '/' . (int) $unicast['prefix'];
                         }
                         $addresses[] = $address;
                     }
                 }
-                $interfaceMap[(string) $name] = [
-                    'name'      => (string) $name,
+                $mac = isset($entry['mac']) && is_string($entry['mac']) && trim($entry['mac']) !== '00:00:00:00:00:00'
+                    ? naab_safe_text(trim($entry['mac']), 30) : null;
+                $mtu = isset($entry['mtu']) && is_numeric($entry['mtu']) && (int) $entry['mtu'] > 0
+                    ? (int) $entry['mtu'] : null;
+                $isLoopback = $rawName === 'lo'
+                    || stripos($rawName, 'loopback') !== false
+                    || ($descName !== null && stripos($descName, 'loopback') !== false)
+                    || $hasLoopAddr;
+                $interfaceMap[$rawName] = [
+                    'id'        => $rawName,
+                    'name'      => $displayName,
                     'state'     => isset($entry['up']) ? (!empty($entry['up']) ? 'up' : 'down') : null,
                     'addresses' => $addresses,
-                    'mac'       => null,
-                    'mtu'       => null,
-                    'loopback'  => (string) $name === 'lo' || stripos((string) $name, 'loopback') !== false,
+                    'mac'       => $mac,
+                    'mtu'       => $mtu,
+                    'loopback'  => $isLoopback,
                 ];
+                if (count($interfaceMap) >= 20) {
+                    break;
+                }
             }
         }
     }
@@ -724,6 +744,7 @@ function naab_collect_network()
             $mtu = naab_read_file('/sys/class/net/' . $iface . '/mtu', 32);
             if (!isset($interfaceMap[$iface])) {
                 $interfaceMap[$iface] = [
+                    'id'        => $iface,
                     'name'      => $iface,
                     'state'     => $state !== null ? naab_safe_text(trim($state), 20) : null,
                     'addresses' => [],
@@ -735,10 +756,10 @@ function naab_collect_network()
             if ($interfaceMap[$iface]['state'] === null && $state !== null) {
                 $interfaceMap[$iface]['state'] = naab_safe_text(trim($state), 20);
             }
-            if ($mac !== null && trim($mac) !== '00:00:00:00:00:00') {
+            if ($interfaceMap[$iface]['mac'] === null && $mac !== null && trim($mac) !== '00:00:00:00:00:00') {
                 $interfaceMap[$iface]['mac'] = naab_safe_text(trim($mac), 30);
             }
-            if ($mtu !== null && ctype_digit(trim($mtu))) {
+            if ($interfaceMap[$iface]['mtu'] === null && $mtu !== null && ctype_digit(trim($mtu))) {
                 $interfaceMap[$iface]['mtu'] = (int) trim($mtu);
             }
         }
@@ -747,16 +768,26 @@ function naab_collect_network()
     $n['interfaces'] = array_values($interfaceMap);
 
     // Derive a visible IPv4/IPv6 address from the interface list only when the
-    // web server did not provide SERVER_ADDR. Never invent addresses.
+    // web server did not provide SERVER_ADDR. Prefer active, non-loopback links.
     if ($n['ipv4'] === null || $n['ipv6'] === null) {
-        foreach ($n['interfaces'] as $iface) {
-            foreach ($iface['addresses'] as $address) {
-                $ip = explode('/', $address, 2)[0];
-                if ($n['ipv4'] === null && filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
-                    $n['ipv4'] = $ip;
+        $passes = [
+            function ($iface) { return empty($iface['loopback']) && $iface['state'] === 'up'; },
+            function ($iface) { return empty($iface['loopback']); },
+            function ($iface) { return true; },
+        ];
+        foreach ($passes as $match) {
+            foreach ($n['interfaces'] as $iface) {
+                if (!$match($iface)) {
+                    continue;
                 }
-                if ($n['ipv6'] === null && filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) {
-                    $n['ipv6'] = $ip;
+                foreach ($iface['addresses'] as $address) {
+                    $ip = explode('/', $address, 2)[0];
+                    if ($n['ipv4'] === null && filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+                        $n['ipv4'] = $ip;
+                    }
+                    if ($n['ipv6'] === null && filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) {
+                        $n['ipv6'] = $ip;
+                    }
                 }
             }
         }
