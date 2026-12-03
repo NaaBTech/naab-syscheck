@@ -143,7 +143,7 @@ state file in a private directory that it creates automatically.
 
 Preferred location:
 
-```
+```text
 /home/<account>/.naab-syscheck/<install-key>/
 ├── state.json        (0600 where POSIX modes apply)
 ├── .lock
@@ -233,7 +233,7 @@ There is deliberately **no reset endpoint and no authentication bypass**. To
 recover, use your hosting control panel's file manager (or shell) and remove the
 private data directory:
 
-```
+```text
 /home/<account>/.naab-syscheck/
 ```
 
@@ -267,7 +267,7 @@ interface.
 
 The IP list understands single addresses and CIDR, for example:
 
-```
+```text
 203.0.113.7
 198.51.100.0/24
 2001:db8::/32
@@ -400,6 +400,7 @@ from schema 1 must read `items` and `cells` instead. The new `reference`,
 `counted`, `raw`, `unit` and `version_kind` fields are additive. The schema
 identifier and numeric `schema_version` change together, so a consumer can
 reject or adapt to the new shape rather than silently misreading it.
+
 - The same redaction and path-masking rules as the dashboard apply. The report
   includes a `privacy` block stating whether sensitive paths were included and
   that CSP nonces are redacted. Passwords, hashes, session tokens, cookies,
@@ -572,3 +573,12 @@ NaaB SysCheck is an **environment inspection and troubleshooting tool**. It is
 not a monitoring system and does not replace Zabbix, Prometheus, Netdata or
 uptime checks. It performs no background processing, scheduling, port scanning
 or external requests.
+
+## Governance
+
+This repository inherits organization-wide community health defaults from [NaaBTech/.github](https://github.com/NaaBTech/.github):
+
+- [Code of Conduct](https://github.com/NaaBTech/.github/blob/main/CODE_OF_CONDUCT.md)
+- [Contributing Guidelines](https://github.com/NaaBTech/.github/blob/main/CONTRIBUTING.md)
+- [Security Policy](https://github.com/NaaBTech/.github/blob/main/SECURITY.md)
+- [Support](https://github.com/NaaBTech/.github/blob/main/SUPPORT.md)

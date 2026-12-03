@@ -1,0 +1,27 @@
+name: Security
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 4 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  secrets:
+    uses: NaaBTech/.github/.github/workflows/reusable-gitleaks.yml@494aa561e298321b6b5a0ea2e0bd062f2918007a  # main
+
+  vulnerabilities:
+    uses: NaaBTech/.github/.github/workflows/reusable-trivy.yml@494aa561e298321b6b5a0ea2e0bd062f2918007a  # main
+
+  workflow_lint:
+    uses: NaaBTech/.github/.github/workflows/reusable-actionlint.yml@494aa561e298321b6b5a0ea2e0bd062f2918007a  # main

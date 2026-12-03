@@ -64,7 +64,7 @@ and runs that invariant.
 
 ## 3. Request lifecycle
 
-```
+```text
 naab_bootstrap($config)
   ├─ normalize configuration
   ├─ CLI? → --report / --storage helpers, exit
@@ -178,7 +178,7 @@ by someone else is rejected with `owner_mismatch`.
 Then an installation directory is created as
 `<base>/.naab-syscheck/<key>/`, where
 
-```
+```text
 key = substr(sha256(normalized __FILE__), 0, 16)
 ```
 
@@ -370,7 +370,7 @@ sessions fail their next authentication check.
 - `Pragma: no-cache`, `Expires: 0`
 - a nonce-based CSP:
 
-```
+```text
 default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none';
 img-src 'self' data:; font-src 'none'; connect-src 'none'; object-src 'none';
 style-src 'nonce-…'; script-src 'nonce-…'

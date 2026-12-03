@@ -1,0 +1,13 @@
+# Normalize text files in the repository to LF, in the git object database and
+# in every checkout.
+* text=auto eol=lf
+
+# Binary files must never be line-ending translated.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.zip binary
+*.mo binary
