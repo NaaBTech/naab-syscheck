@@ -10,3 +10,8 @@ paths = [
   '''(^|/)\.env(\.[^/]*)?\.local$''',
   '''(^|/)\.env\.local$''',
 ]
+regexTarget = "secret"
+regexes = [
+  # Ephemeral test passphrase used strictly inside tools/http-test.sh.
+  '''^Ip-Test-Passphrase-2026$''',
+]

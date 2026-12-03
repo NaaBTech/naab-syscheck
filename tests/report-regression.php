@@ -609,7 +609,13 @@ foreach (find_section($report, 'software')['groups'] as $group) {
     }
 }
 t_true('known software absence is informational', $notDetected === null || $notDetected['status'] === 'info');
-$notInstalled = find_item($report, 'db.pdo_pgsql');
+$notInstalled = null;
+foreach (find_section($report, 'database')['groups'][0]['items'] as $item) {
+    if (isset($item['availability']) && $item['availability'] === 'not_installed') {
+        $notInstalled = $item;
+        break;
+    }
+}
 t_true('known driver absence is not Unknown health', $notInstalled === null || $notInstalled['status'] === 'info');
 
 /* Security context and time provider */
