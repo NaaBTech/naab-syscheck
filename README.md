@@ -1,5 +1,12 @@
 # NaaB SysCheck
 
+[![CI](https://github.com/NaaBTech/naab-syscheck/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/NaaBTech/naab-syscheck/actions/workflows/ci.yml)
+[![Security](https://github.com/NaaBTech/naab-syscheck/actions/workflows/security.yml/badge.svg?branch=main)](https://github.com/NaaBTech/naab-syscheck/actions/workflows/security.yml)
+[![Documentation lint](https://github.com/NaaBTech/naab-syscheck/actions/workflows/docs-lint.yml/badge.svg?branch=main)](https://github.com/NaaBTech/naab-syscheck/actions/workflows/docs-lint.yml)
+[![Version](https://img.shields.io/badge/version-1.2.0-informational.svg)](naab-syscheck.php)
+[![PHP](https://img.shields.io/badge/PHP-7.4%2B-777bb4.svg)](naab-syscheck.php)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 **Professional server and hosting diagnostics in a single PHP file.**
 
 NaaB SysCheck is a standalone infrastructure dashboard for system administrators,
