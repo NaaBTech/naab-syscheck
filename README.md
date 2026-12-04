@@ -5,7 +5,7 @@
 [![Documentation lint](https://github.com/NaaBTech/naab-syscheck/actions/workflows/docs-lint.yml/badge.svg?branch=main)](https://github.com/NaaBTech/naab-syscheck/actions/workflows/docs-lint.yml)
 [![Version](https://img.shields.io/badge/version-1.2.0-informational.svg)](naab-syscheck.php)
 [![PHP](https://img.shields.io/badge/PHP-7.4%2B-777bb4.svg)](naab-syscheck.php)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL_3.0-blue.svg)](LICENSE)
 
 **Professional server and hosting diagnostics in a single PHP file.**
 
@@ -16,9 +16,9 @@ the machine your PHP code is actually running on.
 
 - Version: **1.2.0**
 - Production file: **`naab-syscheck.php`** (the only file you upload)
-- Release size: **460,202 bytes**
-- SHA-256: **`143ff649eebe125b10b445f93156c0b711045a61b1de9ecf9671b27920e30b41`**
-- License: [MIT](LICENSE)
+- Release size: **460,236 bytes**
+- SHA-256: **`d0443c9dad2381be3115fb828d5ea96fa6a19542c3d26cc40cff4194d7f97f42`**
+- License: [AGPL-3.0](LICENSE)
 - Interface: **English, dark theme** (embedded NaaB monogram mark & SVG data-URI favicon)
 
 It is not a `phpinfo()` page with a new coat of paint. Every value is collected

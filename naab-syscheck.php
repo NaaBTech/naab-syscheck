@@ -55,7 +55,7 @@
  *  - Sensitive values (credentials, tokens, keys) are redacted centrally.
  *  - This tool is for point-in-time inspection, NOT continuous monitoring.
  *
- *  LICENSE: MIT. Provided as-is, without warranty.
+ *  LICENSE: AGPL-3.0-or-later (GNU Affero General Public License v3.0). See LICENSE.
  * ============================================================================
  */
 
