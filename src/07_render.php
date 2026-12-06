@@ -2,7 +2,7 @@
  *  RENDERER — HTML, CSS and presentation helpers
  * ==========================================================================*/
 
-function naab_label($key)
+function naab_label($key, $fallback = null)
 {
     if ($key === null || $key === '') {
         return '';
@@ -14,7 +14,7 @@ function naab_label($key)
     if (isset($dict[$key]) && is_string($dict[$key])) {
         return $dict[$key];
     }
-    return (string) $key;
+    return $fallback !== null ? (string) $fallback : (string) $key;
 }
 
 function naab_recommendation_text($rec)
@@ -181,7 +181,7 @@ function naab_render_item_row(array $item, $print = false)
     } else {
         $html .= '<span class="val">' . naab_e($item['value']) . '</span>';
         if (!$print) {
-            $html .= '<button type="button" class="copy js-copy" data-copy="' . naab_e($item['value']) . '" aria-label="' . naab_e(naab_label('ui.copy')) . ': ' . naab_e(naab_label($item['label'])) . '" title="' . naab_e(naab_label('ui.copy')) . '">' . naab_icon('copy') . '</button>';
+            $html .= '<button type="button" class="copy js-copy" data-copy="' . naab_e($item['value']) . '" data-fail="' . naab_e(naab_label('ui.copy_failed')) . '" aria-label="' . naab_e(naab_label('ui.copy')) . ': ' . naab_e(naab_label($item['label'])) . '" title="' . naab_e(naab_label('ui.copy')) . '">' . naab_icon('copy') . '</button>';
         }
     }
     $html .= '</div>';
@@ -435,7 +435,7 @@ function naab_render_dashboard(array $report, $csrf, $nonce, $print = false)
         $html .= naab_render_actions($csrf);
         $html .= '</div></header>';
     } else {
-        $html .= '<main class="shell print-shell">';
+        $html .= '<div class="shell print-shell">';
         $html .= '<div class="print-head"><h1>' . naab_e(naab_label('app.name')) . '</h1><p>' . naab_e(naab_label('app.tagline')) . '</p></div>';
     }
 
@@ -514,7 +514,7 @@ function naab_render_dashboard(array $report, $csrf, $nonce, $print = false)
         $html .= '</div>';
         $html .= '<footer class="page-foot"><span>' . naab_render_footer_brand() . '</span><span>' . naab_e(naab_label('ui.snapshot')) . ' · v' . naab_e($report['app_version']) . '</span></footer>';
     } else {
-        $html .= '</main>';
+        $html .= '</div>';
     }
 
     if (!$print) {
@@ -725,7 +725,6 @@ function naab_render_storage_error($nonce)
 function naab_render_error_page($titleKey, $messageKey, $nonce, $statusCode = 400)
 {
     $content = '<div class="alert error">' . naab_icon('alert') . '<span>' . naab_e(naab_label($messageKey)) . '</span></div>';
-    $content .= '<p class="auth-foot">' . naab_render_footer_brand() . '</p>';
     return naab_render_auth_layout(naab_label($titleKey), $nonce, $content);
 }
 

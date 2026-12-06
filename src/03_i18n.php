@@ -132,9 +132,9 @@ function naab_dictionary()
 
         /* ---- settings -------------------------------------------------- */
         'settings.title' => 'Settings',
-        'settings.subtitle' => 'Manage this installation. Most users only need the password and language.',
+        'settings.subtitle' => 'Manage this installation. Most users do not need to change anything here.',
         'settings.general' => 'General',
-        'settings.general_desc' => 'Default language and session lifetime.',
+        'settings.general_desc' => 'Session lifetime and idle timeout.',
         'settings.session_timeout' => 'Idle session timeout (seconds)',
         'settings.session_timeout_help' => 'Between 300 and 86400 seconds. You will need to sign in again after this period.',
         'settings.diagnostics' => 'Diagnostic collection',

@@ -16,8 +16,8 @@ the machine your PHP code is actually running on.
 
 - Version: **1.2.0**
 - Production file: **`naab-syscheck.php`** (the only file you upload)
-- Release size: **460,236 bytes**
-- SHA-256: **`d0443c9dad2381be3115fb828d5ea96fa6a19542c3d26cc40cff4194d7f97f42`**
+- Release size: **463,919 bytes**
+- SHA-256: **`8f1cf77e9e31963ec0c81df354262ab406ccbc3b707f3164192a757e8dbd0fc1`**
 - License: [AGPL-3.0](LICENSE)
 - Interface: **English, dark theme** (embedded NaaB monogram mark & SVG data-URI favicon)
 

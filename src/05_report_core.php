@@ -136,21 +136,25 @@ function naab_php_lifecycle()
     ];
 }
 
-function naab_php_version_assessment($version)
+function naab_php_version_assessment($version, $onDate = null)
 {
-    $assessment = naab_lifecycle_assess('php', $version);
+    $assessment = naab_lifecycle_assess('php', $version, $onDate);
     if ($assessment['branch'] === null || $assessment['stage'] === 'unknown') {
-        return ['status' => NStatus::UNKNOWN, 'note' => null];
+        return [
+            'status' => NStatus::UNKNOWN,
+            'note'   => isset($assessment['note']) && $assessment['note'] === 'lifecycle_stale' ? 'lifecycle.stale' : null,
+        ];
     }
     if ($assessment['stage'] === 'eol') {
         return ['status' => NStatus::CRITICAL, 'note' => 'php_eol_passed', 'eol' => $assessment['eol'], 'stage' => 'eol'];
     }
+    $nowTs = $onDate !== null ? strtotime((string) $onDate) : time();
+    $months = (strtotime($assessment['eol']) - $nowTs) / 2629800;
+    if ($months < 6) {
+        return ['status' => NStatus::WARNING, 'note' => 'php_eol_soon', 'eol' => $assessment['eol'], 'stage' => $assessment['stage']];
+    }
     if ($assessment['stage'] === 'security') {
         return ['status' => NStatus::INFO, 'note' => 'php_security_only', 'eol' => $assessment['eol'], 'stage' => 'security'];
-    }
-    $months = (strtotime($assessment['eol']) - time()) / 2629800;
-    if ($months < 6) {
-        return ['status' => NStatus::WARNING, 'note' => 'php_eol_soon', 'eol' => $assessment['eol'], 'stage' => 'active'];
     }
     return ['status' => NStatus::GOOD, 'note' => 'php_supported', 'eol' => $assessment['eol'], 'stage' => 'active'];
 }
@@ -309,7 +313,7 @@ function naab_build_hardware(array $ctx)
         naab_item('hw.cpu_arch', $hw['cpu_arch'], NStatus::INFO),
         naab_item('hw.cores_physical', $hw['physical_cores'] !== null ? (string) $hw['physical_cores'] : null, NStatus::INFO, ['desc' => 'desc.cores_physical']),
         naab_item('hw.cores_logical', $hw['logical_cores'] !== null ? (string) $hw['logical_cores'] : null, NStatus::INFO, ['desc' => 'desc.cores_logical']),
-        naab_item('hw.cpu_frequency', $hw['cpu_mhz_max'] !== null ? $hw['cpu_mhz_max'] . ' MHz' : null, NStatus::INFO, ['desc' => 'desc.cpu_frequency_source', 'source' => '/proc/cpuinfo']),
+        naab_item('hw.cpu_frequency', $hw['cpu_mhz_max'] !== null ? $hw['cpu_mhz_max'] . ' MHz' : null, NStatus::INFO, ['desc' => 'desc.cpu_frequency_source', 'source' => $hw['cpu_mhz_max'] !== null ? '/proc/cpuinfo' : null]),
         naab_item('hw.cpu_threads', $hw['logical_cores'] !== null ? (string) $hw['logical_cores'] : null, NStatus::INFO, ['desc' => 'desc.cpu_threads']),
         naab_item('hw.host_cores', null, NStatus::UNKNOWN, ['desc' => 'desc.host_cores_unavailable', 'availability' => 'not_available']),
     ];
@@ -335,7 +339,7 @@ function naab_build_hardware(array $ctx)
     $gpuItems = [
         naab_item('hw.gpu_model', $hw['gpu'], NStatus::INFO, ['desc' => $hw['gpu'] === null ? 'desc.gpu_unavailable' : null]),
         naab_item('hw.gpu_vendor', $hw['gpu_vendor'], NStatus::INFO),
-        naab_item('hw.gpu_available', $hw['gpu'] !== null ? naab_t('ui.available') : naab_t('ui.unknown'), $hw['gpu'] !== null ? NStatus::INFO : NStatus::UNKNOWN),
+        naab_item('hw.gpu_available', $hw['gpu'] !== null ? naab_t('ui.available') : naab_t('ui.unknown'), $hw['gpu'] !== null ? NStatus::INFO : NStatus::UNKNOWN, ['availability' => $hw['gpu'] !== null ? 'available' : 'unknown']),
     ];
     $groups[] = naab_group('group.gpu', $gpuItems, 'note.gpu_limits');
 
@@ -443,7 +447,9 @@ function naab_build_memory(array $ctx)
     $groups[] = naab_group('group.memory_host', $host, $hostVisible ? 'note.memory_host_source' : 'note.memory_host_hidden');
 
     if ($m['swap_total'] !== null) {
-        $swapPercent = ($m['swap_total'] > 0 && $m['swap_used'] !== null) ? round(($m['swap_used'] / $m['swap_total']) * 100, 1) : null;
+        $swapPercent = $m['swap_total'] > 0
+            ? ($m['swap_used'] !== null ? round(($m['swap_used'] / $m['swap_total']) * 100, 1) : null)
+            : 0.0;
         $groups[] = naab_group('group.memory_swap', [
             naab_item('mem.swap_total', naab_fmt_bytes($m['swap_total']), NStatus::INFO),
             naab_item('mem.swap_used', naab_fmt_bytes($m['swap_used']), NStatus::INFO),

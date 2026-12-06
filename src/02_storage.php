@@ -644,7 +644,8 @@ final class NaabStore
         //    NOT used: it reports the owner of the script file, not the user
         //    PHP-FPM runs as.
         foreach (['HOME', 'USERPROFILE'] as $name) {
-            $push(getenv($name), 'persistent', 'home directory (' . $name . ')');
+            $envVal = function_exists('getenv') ? @getenv($name) : false;
+            $push($envVal, 'persistent', 'home directory (' . $name . ')');
             if (isset($_SERVER[$name]) && is_string($_SERVER[$name])) {
                 $push($_SERVER[$name], 'persistent', 'home directory (' . $name . ')');
             }
@@ -665,7 +666,7 @@ final class NaabStore
         $tmp = function_exists('sys_get_temp_dir') ? @sys_get_temp_dir() : null;
         $push($tmp, 'temporary', 'system temporary directory (sys_get_temp_dir)');
         foreach (['TMPDIR', 'TMP', 'TEMP'] as $name) {
-            $value = getenv($name);
+            $value = function_exists('getenv') ? @getenv($name) : false;
             if (is_string($value) && $value !== '') {
                 $push($value, 'temporary', 'temporary directory (' . $name . ')');
             }

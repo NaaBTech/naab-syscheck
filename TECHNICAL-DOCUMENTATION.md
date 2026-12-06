@@ -636,7 +636,7 @@ No PHP 8-only function is required. `mbstring`, `posix`, `curl`, `openssl`,
 fallback. `json` is required by the report/export design and is bundled in every
 supported PHP build in practice.
 
-## 15. Verification suite
+## 16. Verification suite
 
 Reproducible local checks included in the repository:
 
@@ -658,7 +658,7 @@ so trusted reverse-proxy HTTPS is detected for the session cookie.
 
 ---
 
-## 16. Known structural limits
+## 17. Known structural limits
 
 - Storage depends on a writable, verifiably private home/parent directory. A
   hosting account that exposes none cannot run the authenticated tool; it fails

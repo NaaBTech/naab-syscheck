@@ -712,6 +712,49 @@ if (function_exists('net_get_interfaces') && @net_get_interfaces()) {
     t_true('net_get_interfaces entries are retained', count($netData['interfaces']) > 0);
 }
 
+/* Third-pass audit regressions */
+t_same('IPv6 canonical equivalence matches', true, naab_ip_in_cidr('2001:db8::1', '2001:DB8:0:0::1'));
+t_same('IPv6 loopback compressed vs expanded matches', true, naab_ip_in_cidr('::1', '0:0:0:0:0:0:0:1'));
+t_same('IPv6 distinct addresses do not match', false, naab_ip_in_cidr('2001:db8::1', '2001:db8::2'));
+
+$php82Dec = naab_php_version_assessment('8.2.29', '2026-12-06');
+t_same('PHP 8.2 within 6 months of EOL is warning', 'warning', $php82Dec['status']);
+t_same('PHP 8.2 within 6 months of EOL uses php_eol_soon', 'php_eol_soon', $php82Dec['note']);
+$phpStale = naab_php_version_assessment('8.3.36', '2029-01-01');
+t_same('stale PHP lifecycle is unknown', 'unknown', $phpStale['status']);
+t_same('stale PHP lifecycle sets lifecycle.stale note', 'lifecycle.stale', $phpStale['note']);
+
+$samesiteOverride = naab_ini_assess(
+    ['php' => ['display_errors' => '0'], 'php_config' => ['directives' => ['session.cookie_samesite' => ['global' => '', 'local' => 'Lax']]]],
+    'session.cookie_samesite'
+);
+t_same('empty global to Lax local is marked overridden', true, $samesiteOverride['overridden']);
+$boolSame = naab_ini_assess(
+    ['php' => ['display_errors' => '0'], 'php_config' => ['directives' => ['display_errors' => ['global' => '', 'local' => '0']]]],
+    'display_errors'
+);
+t_same('empty global vs 0 local boolean is not falsely overridden', false, $boolSame['overridden']);
+$samesiteEmptyLocal = naab_ini_assess(
+    ['php' => ['display_errors' => '0'], 'php_config' => ['directives' => ['session.cookie_samesite' => ['global' => 'Strict', 'local' => '']]]],
+    'session.cookie_samesite'
+);
+t_same('empty local samesite preserves non-empty master display', 'Strict', $samesiteEmptyLocal['master_display']);
+
+$zeroSwapSec = naab_build_memory(['memory' => [
+    'total' => 1048576, 'free' => 524288, 'available' => 524288, 'buffers' => 0, 'cached' => 0,
+    'used' => 524288, 'usage_percent' => 50.0, 'swap_total' => 0, 'swap_free' => 0, 'swap_used' => 0,
+    'host_visible' => true, 'cgroup_limit' => null, 'cgroup_current' => null, 'cgroup_source' => null,
+    'php_usage' => 1024, 'php_peak' => 2048, 'php_limit' => 134217728, 'php_limit_raw' => '128M',
+]]);
+$zeroSwapUsage = find_item(['sections' => [$zeroSwapSec]], 'mem.swap_usage');
+t_same('zero swap reports 0% info instead of Unknown', '0%', $zeroSwapUsage['value']);
+t_same('zero swap status is info', 'info', $zeroSwapUsage['status']);
+
+t_same('naab_label supports fallback for unknown keys', 'CustomRuntime', naab_label('env.custom_missing_key', 'CustomRuntime'));
+t_same('print view does not nest <main> tags', 1, substr_count($htmlPrint, '<main'));
+$errHtml = naab_render_error_page('ui.access_denied', 'ui.csrf_error', 'nonce123', 403);
+t_same('error page renders footer brand once', 1, substr_count($errHtml, 'class="auth-foot"'));
+
 echo "\nRESULT: $pass passed, $fail failed\n";
 if ($fail > 0) {
     echo "Failures:\n";

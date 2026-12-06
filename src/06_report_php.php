@@ -11,7 +11,7 @@ function naab_ini_get($ctx, $name, $which = 'local')
         }
         return $entry['local'];
     }
-    $v = @ini_get($name);
+    $v = naab_safe_ini_get($name);
     return $v === false ? null : $v;
 }
 
@@ -544,8 +544,8 @@ function naab_build_php_runtime(array $ctx)
         ]),
         naab_item('php.log_errors', naab_fmt_bool(naab_ini_bool($p['log_errors'])), NStatus::INFO),
         naab_item('php.display_errors', naab_fmt_bool(naab_ini_bool($p['display_errors'])), NStatus::INFO),
-        naab_item('php.session_support', $p['session_enabled'] ? naab_t('ui.available') : naab_t('ui.not_available'), $p['session_enabled'] ? NStatus::GOOD : NStatus::WARNING),
-        naab_item('php.opcache_available', $p['opcache_available'] ? naab_t('ui.available') : naab_t('ui.not_available'), $p['opcache_available'] ? NStatus::GOOD : NStatus::INFO),
+        naab_item('php.session_support', $p['session_enabled'] ? naab_t('ui.available') : naab_t('ui.not_available'), $p['session_enabled'] ? NStatus::GOOD : NStatus::WARNING, ['availability' => $p['session_enabled'] ? 'available' : 'not_available']),
+        naab_item('php.opcache_available', $p['opcache_available'] ? naab_t('ui.available') : naab_t('ui.not_available'), $p['opcache_available'] ? NStatus::GOOD : NStatus::INFO, ['availability' => $p['opcache_available'] ? 'available' : 'not_available']),
     ]);
 
     $memPercent = null;
@@ -713,7 +713,7 @@ function naab_ini_assess(array $ctx, $name)
     $spec = isset($specs[$name]) ? $specs[$name] : ['type' => 'info', 'recommended' => '—', 'desc' => 'ini.desc.generic'];
     $local = naab_ini_get($ctx, $name, 'local');
     $master = naab_ini_get($ctx, $name, 'master');
-    $exists = isset($ctx['php_config']['directives'][$name]) || @ini_get($name) !== false;
+    $exists = isset($ctx['php_config']['directives'][$name]) || naab_safe_ini_get($name) !== false;
     $recommended = isset($spec['recommended']) ? $spec['recommended'] : '—';
     $rec = ($recommended !== '—' && $recommended !== '') ? 'rec.value|' . $recommended : null;
     $type = isset($spec['type']) ? $spec['type'] : 'info';
@@ -760,22 +760,22 @@ function naab_ini_assess(array $ctx, $name)
         } else {
             $currentDisplay = naab_t('ini.upload_tmp_unavailable');
         }
-        $masterDisplay = $currentDisplay;
+        $masterDisplay = $masterRaw === '' ? $currentDisplay : naab_ini_format_value($name, $master, $unit);
         $rec = null;
     } elseif ($name === 'open_basedir' && $localRaw === '') {
         $availability = 'not_configured';
         $currentDisplay = naab_t('ui.not_configured');
-        $masterDisplay = naab_t('ui.not_configured');
+        $masterDisplay = $masterRaw === '' ? naab_t('ui.not_configured') : naab_ini_format_value($name, $master, $unit);
         $rec = null;
     } elseif ($name === 'session.save_path' && $localRaw === '') {
         $availability = 'not_configured';
         $currentDisplay = naab_t('ui.not_configured');
-        $masterDisplay = naab_t('ui.not_configured');
+        $masterDisplay = $masterRaw === '' ? naab_t('ui.not_configured') : naab_ini_format_value($name, $master, $unit);
         $rec = null;
     } elseif ($name === 'session.cookie_samesite' && $localRaw === '') {
         $availability = 'not_configured';
         $currentDisplay = naab_t('ini.samesite_default');
-        $masterDisplay = $currentDisplay;
+        $masterDisplay = $masterRaw === '' ? $currentDisplay : naab_ini_format_value($name, $master, $unit);
         $rec = null;
     } elseif ($localRaw === '') {
         $currentDisplay = $name === 'disable_functions' ? naab_t('ui.none') : naab_t('ui.not_configured');
@@ -796,7 +796,15 @@ function naab_ini_assess(array $ctx, $name)
     if ($masterDisplay !== null && $masterRaw !== '' && naab_ini_is_path($name)) {
         $masterDisplay = naab_mask_path($masterDisplay);
     }
-    $runtimeOverride = $exists && $localRaw !== '' && $masterRaw !== '' && $localRaw !== $masterRaw;
+    if ($type === 'bool' || $type === 'context_bool' || $type === 'preference_bool') {
+        $localBoolEff = naab_ini_bool($localRaw);
+        $masterBoolEff = $master === null ? null : naab_ini_bool($masterRaw);
+        $runtimeOverride = $exists && $master !== null && $localBoolEff !== null && $masterBoolEff !== null
+            ? ($localBoolEff !== $masterBoolEff)
+            : ($exists && $master !== null && $localRaw !== $masterRaw);
+    } else {
+        $runtimeOverride = $exists && $master !== null && $localRaw !== $masterRaw;
+    }
     $details[] = ['label' => 'ini.runtime_override', 'value' => $runtimeOverride ? naab_t('ui.yes') : naab_t('ui.no')];
 
     $status = naab_ini_status($spec, $localRaw, $ctx);
@@ -1435,8 +1443,8 @@ function naab_build_datetime(array $ctx)
             'details' => $syncDetails,
         ]),
         naab_item('time.chrony', $chronyValue, $chronyStatus, ['desc' => 'desc.time_chrony', 'availability' => ($ntp['chrony_binary'] !== null || $ntp['chrony_conf']) ? 'available' : 'not_detected']),
-        naab_item('time.timesyncd', $timesyncdValue, NStatus::INFO),
-        naab_item('time.ntp', $ntp['ntp_conf'] ? naab_t('ui.available') : naab_t('ui.not_detected'), NStatus::INFO),
+        naab_item('time.timesyncd', $timesyncdValue, NStatus::INFO, ['availability' => ($ntp['timesyncd_conf'] || $ntp['marker_synced'] !== null) ? 'available' : 'not_detected']),
+        naab_item('time.ntp', $ntp['ntp_conf'] ? naab_t('ui.available') : naab_t('ui.not_detected'), NStatus::INFO, ['availability' => $ntp['ntp_conf'] ? 'available' : 'not_detected']),
         naab_item('time.clocksource', $ntp['clocksource'] !== null ? naab_safe_version(trim($ntp['clocksource'])) : null, NStatus::INFO),
     ], 'note.time_no_external');
 

@@ -4,13 +4,15 @@
 
 function naab_collect_web()
 {
+    $httpsContext = naab_https_context();
     $web = [
         'software'   => naab_safe_version(naab_server('SERVER_SOFTWARE')),
         'sapi'       => PHP_SAPI,
         'type'       => null,
         'mpm'        => null,
         'modules'    => null,
-        'https'      => naab_is_https(),
+        'https'      => !empty($httpsContext['https']),
+        'https_source' => $httpsContext['source'],
         'protocol'   => naab_safe_version(naab_server('SERVER_PROTOCOL')),
         'headers'    => [],
         'gateway'    => naab_safe_version(naab_server('GATEWAY_INTERFACE')),
@@ -81,6 +83,9 @@ function naab_collect_web()
             list($name, $value) = explode(':', $header, 2);
             $name = strtolower(trim($name));
             $value = trim($value);
+            if ($name === 'set-cookie' || naab_is_sensitive_name($name)) {
+                continue;
+            }
             // Never export the per-request CSP nonce; keep the policy shape.
             if ($name === 'content-security-policy') {
                 $value = naab_redact_csp_header($value);
@@ -96,7 +101,7 @@ function naab_collect_web()
 function naab_collect_php_runtime()
 {
     $ini = function ($name) {
-        $v = @ini_get($name);
+        $v = naab_safe_ini_get($name);
         return $v === false ? null : $v;
     };
 
@@ -166,7 +171,7 @@ function naab_collect_php_runtime()
         'output_buffering'   => $ini('output_buffering'),
         'zlib_compression'   => $ini('zlib.output_compression'),
         'error_reporting'    => $ini('error_reporting'),
-        'error_reporting_text' => naab_error_reporting_text((int) @ini_get('error_reporting')),
+        'error_reporting_text' => naab_error_reporting_text((int) $ini('error_reporting')),
         'log_errors'         => $ini('log_errors'),
         'display_errors'     => $ini('display_errors'),
         'display_startup'    => $ini('display_startup_errors'),
@@ -179,9 +184,9 @@ function naab_collect_php_runtime()
         'realpath_size'      => $ini('realpath_cache_size'),
         'realpath_ttl'       => $ini('realpath_cache_ttl'),
         'session_enabled'    => function_exists('session_start'),
-        'opcache_available'  => function_exists('opcache_get_status'),
+        'opcache_available'  => extension_loaded('Zend OPcache') || function_exists('opcache_get_status'),
         'pid'                => function_exists('getmypid') ? @getmypid() : null,
-        'current_user'       => function_exists('get_current_user') ? @get_current_user() : null,
+        'current_user'       => function_exists('get_current_user') ? (($cu = @get_current_user()) !== false && $cu !== '' ? $cu : null) : null,
         'process_user'       => $processUser,
         'rusage'             => $rusage,
         'memory'             => function_exists('memory_get_usage') ? memory_get_usage(true) : null,
@@ -436,7 +441,7 @@ function naab_collect_php_config()
     if (!$config['directives']) {
         $names = ['memory_limit', 'max_execution_time', 'max_input_time', 'max_input_vars', 'post_max_size', 'upload_max_filesize', 'max_file_uploads', 'default_socket_timeout', 'output_buffering', 'zlib.output_compression', 'display_errors', 'display_startup_errors', 'log_errors', 'error_reporting', 'short_open_tag', 'file_uploads', 'allow_url_fopen', 'allow_url_include', 'expose_php', 'disable_functions', 'open_basedir', 'session.auto_start', 'session.use_strict_mode', 'session.use_trans_sid', 'session.use_only_cookies', 'session.cookie_secure', 'session.cookie_httponly', 'session.cookie_samesite', 'session.gc_maxlifetime', 'session.save_handler', 'date.timezone', 'opcache.enable', 'opcache.enable_cli', 'opcache.memory_consumption', 'opcache.max_accelerated_files', 'realpath_cache_size', 'realpath_cache_ttl', 'zend.assertions'];
         foreach ($names as $name) {
-            $v = @ini_get($name);
+            $v = naab_safe_ini_get($name);
             if ($v !== false) {
                 $config['directives'][$name] = ['global' => $v, 'local' => $v, 'access' => null];
             }
@@ -673,7 +678,7 @@ function naab_parse_software_output($key, $stdout, $stderr = '')
 
 function naab_collect_software()
 {
-    $disabled = (string) @ini_get('disable_functions');
+    $disabled = (string) naab_safe_ini_get('disable_functions');
     $disabledList = array_filter(array_map('trim', explode(',', strtolower($disabled))));
     $procAvailable = function_exists('proc_open') && !in_array('proc_open', $disabledList, true);
     $software = [
@@ -792,8 +797,8 @@ function naab_collect_cache()
     ];
 
     $opcacheIniEnabled = PHP_SAPI === 'cli'
-        ? naab_ini_bool(@ini_get('opcache.enable_cli'))
-        : naab_ini_bool(@ini_get('opcache.enable'));
+        ? naab_ini_bool(naab_safe_ini_get('opcache.enable_cli'))
+        : naab_ini_bool(naab_safe_ini_get('opcache.enable'));
 
     if (function_exists('opcache_get_status')) {
         $status = @opcache_get_status(false);
@@ -824,7 +829,7 @@ function naab_collect_cache()
     }
 
     $cache['apcu'] = [
-        'enabled'  => (bool) naab_ini_bool(@ini_get('apc.enabled')),
+        'enabled'  => (bool) naab_ini_bool(naab_safe_ini_get('apc.enabled')),
         'available' => function_exists('apcu_cache_info'),
         'version'  => function_exists('phpversion') ? naab_safe_version(@phpversion('apcu')) : null,
     ];
@@ -852,7 +857,7 @@ function naab_collect_security()
         'process_label' => null,
         'shadow_readable' => null,
         'passwd_readable' => null,
-        'open_basedir' => ini_get('open_basedir'),
+        'open_basedir' => naab_safe_ini_get('open_basedir'),
         'https_context' => naab_https_context(),
         'php_user' => $processUser,
         'php_euid' => $processEuid,

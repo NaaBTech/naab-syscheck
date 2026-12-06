@@ -338,7 +338,7 @@ function naab_truncate($value, $max = 400)
         return null;
     }
     $value = (string) $value;
-    if (function_exists('mb_substr')) {
+    if (function_exists('mb_strlen') && function_exists('mb_substr')) {
         return mb_strlen($value, 'UTF-8') > $max ? mb_substr($value, 0, $max, 'UTF-8') . '…' : $value;
     }
     return strlen($value) > $max ? substr($value, 0, $max) . '…' : $value;
@@ -537,10 +537,19 @@ function naab_mount_info($path)
     return $out;
 }
 
+/** Safe ini_get() wrapper when ini_get is disabled in PHP configuration. */
+function naab_safe_ini_get($name)
+{
+    if (!function_exists('ini_get')) {
+        return false;
+    }
+    return @ini_get($name);
+}
+
 /** Effective PHP upload temporary directory (explicit or default). */
 function naab_upload_tmp_info()
 {
-    $configured = @ini_get('upload_tmp_dir');
+    $configured = naab_safe_ini_get('upload_tmp_dir');
     $explicit = is_string($configured) && trim($configured) !== '';
     $path = $explicit ? trim($configured) : (function_exists('sys_get_temp_dir') ? @sys_get_temp_dir() : null);
     return [
@@ -553,11 +562,11 @@ function naab_upload_tmp_info()
 /** Effective local filesystem session.save_path, or null for non-file handlers. */
 function naab_session_save_path()
 {
-    $handler = strtolower(trim((string) @ini_get('session.save_handler')));
+    $handler = strtolower(trim((string) naab_safe_ini_get('session.save_handler')));
     if ($handler !== '' && $handler !== 'files') {
         return null;
     }
-    $path = @ini_get('session.save_path');
+    $path = naab_safe_ini_get('session.save_path');
     if (!is_string($path) || trim($path) === '') {
         return null;
     }
@@ -711,7 +720,12 @@ function naab_is_https()
 function naab_ip_in_cidr($ip, $cidr)
 {
     if (strpos($cidr, '/') === false) {
-        return $ip === $cidr;
+        if ($ip === $cidr) {
+            return true;
+        }
+        $ipBin  = @inet_pton($ip);
+        $netBin = @inet_pton($cidr);
+        return $ipBin !== false && $netBin !== false && $ipBin === $netBin;
     }
     list($subnet, $bitsRaw) = explode('/', $cidr, 2);
     if (!ctype_digit($bitsRaw)) {
@@ -814,55 +828,54 @@ final class NaabSession
 
     public static function start(array $config)
     {
-        if (session_status() === PHP_SESSION_ACTIVE) {
-            return true;
-        }
-        if (!function_exists('session_start')) {
-            self::$error = 'session_extension_unavailable';
-            return false;
-        }
-        if (headers_sent()) {
-            self::$error = 'headers_already_sent';
-            return false;
-        }
-
-        $secure = naab_is_https();
         $name = 'NAABSYSCHECK';
         $hadSessionCookie = isset($_COOKIE[$name]) && is_string($_COOKIE[$name]);
-        if (preg_match('/^[A-Za-z0-9]{1,32}$/', $name)) {
-            @session_name($name);
-        }
-        $params = [
-            'lifetime' => 0,
-            'path'     => '/',
-            'domain'   => '',
-            'secure'   => $secure,
-            'httponly' => true,
-            'samesite' => 'Lax',
-        ];
-        if (PHP_VERSION_ID >= 70300) {
-            @session_set_cookie_params($params);
-        } else {
-            @session_set_cookie_params(0, '/; samesite=Lax', '', $secure, true);
-        }
+        if (session_status() !== PHP_SESSION_ACTIVE) {
+            if (!function_exists('session_start')) {
+                self::$error = 'session_extension_unavailable';
+                return false;
+            }
+            if (headers_sent()) {
+                self::$error = 'headers_already_sent';
+                return false;
+            }
 
-        @ini_set('session.use_strict_mode', '1');
-        @ini_set('session.use_only_cookies', '1');
-        @ini_set('session.use_trans_sid', '0');
-        @ini_set('session.cookie_httponly', '1');
-        @ini_set('session.cookie_secure', $secure ? '1' : '0');
-        @ini_set('session.cookie_samesite', 'Lax');
-        // PHP 8.4 deprecated changing these settings and now defaults to a
-        // 32-character hexadecimal session ID. Keep the longer ID only where
-        // it is still supported without deprecation.
-        if (PHP_VERSION_ID < 80400) {
-            @ini_set('session.sid_length', '48');
-            @ini_set('session.sid_bits_per_character', '6');
-        }
+            $secure = naab_is_https();
+            if (preg_match('/^[A-Za-z0-9]{1,32}$/', $name)) {
+                @session_name($name);
+            }
+            $params = [
+                'lifetime' => 0,
+                'path'     => '/',
+                'domain'   => '',
+                'secure'   => $secure,
+                'httponly' => true,
+                'samesite' => 'Lax',
+            ];
+            if (PHP_VERSION_ID >= 70300) {
+                @session_set_cookie_params($params);
+            } else {
+                @session_set_cookie_params(0, '/; samesite=Lax', '', $secure, true);
+            }
 
-        if (!@session_start()) {
-            self::$error = 'session_start_failed';
-            return false;
+            @ini_set('session.use_strict_mode', '1');
+            @ini_set('session.use_only_cookies', '1');
+            @ini_set('session.use_trans_sid', '0');
+            @ini_set('session.cookie_httponly', '1');
+            @ini_set('session.cookie_secure', $secure ? '1' : '0');
+            @ini_set('session.cookie_samesite', 'Lax');
+            // PHP 8.4 deprecated changing these settings and now defaults to a
+            // 32-character hexadecimal session ID. Keep the longer ID only where
+            // it is still supported without deprecation.
+            if (PHP_VERSION_ID < 80400) {
+                @ini_set('session.sid_length', '48');
+                @ini_set('session.sid_bits_per_character', '6');
+            }
+
+            if (!@session_start()) {
+                self::$error = 'session_start_failed';
+                return false;
+            }
         }
 
         $ua = isset($_SERVER['HTTP_USER_AGENT']) ? substr((string) $_SERVER['HTTP_USER_AGENT'], 0, 255) : '';
@@ -1132,7 +1145,7 @@ final class NaabAuth
 
     public static function login($password)
     {
-        if (!is_string($password) || $password === '') {
+        if (!is_string($password) || $password === '' || strlen($password) > 4096) {
             return false;
         }
         $hash = NaabStore::passwordHash();
@@ -1159,7 +1172,7 @@ final class NaabAuth
     /** Change the administrator password after verifying the current one. */
     public static function changePassword($current, $new)
     {
-        if (!is_string($current) || !is_string($new) || $new === '') {
+        if (!is_string($current) || !is_string($new) || $new === '' || strlen($current) > 4096 || strlen($new) > 4096) {
             return false;
         }
         $hash = NaabStore::passwordHash();

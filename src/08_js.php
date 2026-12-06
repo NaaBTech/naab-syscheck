@@ -192,17 +192,29 @@ function naab_js()
         reportButton.addEventListener('click', function () {
             var label = reportButton.querySelector('.lbl');
             var copied = reportButton.getAttribute('data-copied') || 'Copied';
-            var original = label ? label.textContent : '';
+            var prevTimer = Number(reportButton.getAttribute('data-copy-timer') || 0);
+            if (prevTimer) {
+                window.clearTimeout(prevTimer);
+            }
+            var original = reportButton.getAttribute('data-original-label');
+            if (label && original === null) {
+                original = label.textContent;
+                reportButton.setAttribute('data-original-label', original);
+            }
+            function restore(text) {
+                if (!label) { return; }
+                label.textContent = text;
+                var timer = window.setTimeout(function () {
+                    label.textContent = original || '';
+                    reportButton.removeAttribute('data-original-label');
+                    reportButton.removeAttribute('data-copy-timer');
+                }, 1600);
+                reportButton.setAttribute('data-copy-timer', String(timer));
+            }
             copyText(buildReportText()).then(function () {
-                if (label) {
-                    label.textContent = copied;
-                    window.setTimeout(function () { label.textContent = original; }, 1600);
-                }
+                restore(copied);
             }).catch(function () {
-                if (label) {
-                    label.textContent = '!';
-                    window.setTimeout(function () { label.textContent = original; }, 1600);
-                }
+                restore('!');
             });
         });
     }
@@ -845,7 +857,9 @@ function naab_handle_export($nonce)
         return;
     }
     naab_json_header('naab-syscheck-' . date('Ymd-His') . '.json');
-    header('Content-Length: ' . strlen($json));
+    if (!naab_ini_bool(naab_safe_ini_get('zlib.output_compression'))) {
+        header('Content-Length: ' . strlen($json));
+    }
     echo $json;
 }
 
@@ -872,6 +886,9 @@ function naab_bootstrap(array $rawConfig)
         naab_dispatch($config, $nonce);
     } catch (Throwable $e) {
         error_log('NaaB SysCheck failure: ' . $e->getMessage());
+        if (ob_get_level() > 0) {
+            ob_clean();
+        }
         if (!headers_sent()) {
             http_response_code(500);
         }

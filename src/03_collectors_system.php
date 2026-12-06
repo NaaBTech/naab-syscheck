@@ -463,8 +463,8 @@ function naab_collect_memory()
         'cgroup_swap'    => null,
         'php_usage'      => function_exists('memory_get_usage') ? memory_get_usage(true) : null,
         'php_peak'       => function_exists('memory_get_peak_usage') ? memory_get_peak_usage(true) : null,
-        'php_limit'      => naab_parse_bytes(ini_get('memory_limit')),
-        'php_limit_raw'  => ini_get('memory_limit'),
+        'php_limit'      => naab_parse_bytes(naab_safe_ini_get('memory_limit')),
+        'php_limit_raw'  => ($v = naab_safe_ini_get('memory_limit')) !== false ? $v : null,
         'notes'          => [],
     ];
 
@@ -559,9 +559,11 @@ function naab_collect_storage()
             return;
         }
         $real = @realpath($path);
-        $mount = naab_mount_info($path);
-        $totalSpace = function_exists('disk_total_space') ? @disk_total_space($path) : false;
-        $freeSpace  = function_exists('disk_free_space') ? @disk_free_space($path) : false;
+        $resolved = $real !== false ? $real : $path;
+        $spacePath = ($kind === 'file' || @is_file($resolved)) ? dirname($resolved) : $resolved;
+        $mount = naab_mount_info($resolved);
+        $totalSpace = function_exists('disk_total_space') ? @disk_total_space($spacePath) : false;
+        $freeSpace  = function_exists('disk_free_space') ? @disk_free_space($spacePath) : false;
         $paths[] = [
             'key'      => $key,
             'path'     => $path,
@@ -581,7 +583,7 @@ function naab_collect_storage()
     $appDir = __DIR__;
     $script = isset($_SERVER['SCRIPT_FILENAME']) ? $_SERVER['SCRIPT_FILENAME'] : '';
     $docRoot = isset($_SERVER['DOCUMENT_ROOT']) ? $_SERVER['DOCUMENT_ROOT'] : '';
-    $uploadTmp = ini_get('upload_tmp_dir');
+    $uploadTmp = naab_safe_ini_get('upload_tmp_dir');
     $sessionPath = naab_session_save_path();
 
     $add('app_dir', $appDir, 'dir');
@@ -653,6 +655,9 @@ function naab_collect_network()
 
     if (function_exists('gethostname')) {
         $n['hostname'] = naab_safe_version(@gethostname());
+    }
+    if ($n['hostname'] === null && function_exists('php_uname')) {
+        $n['hostname'] = naab_safe_version(@php_uname('n'));
     }
 
     if (!empty($n['server_addr']) && filter_var($n['server_addr'], FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
