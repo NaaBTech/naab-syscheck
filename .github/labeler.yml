@@ -17,7 +17,6 @@ dependencies:
 security:
   - changed-files:
       - any-glob-to-any-file:
-          - 'SECURITY.md'
           - '.gitleaks.toml'
           - '.github/workflows/security.yml'
           - '.github/workflows/scorecard.yml'

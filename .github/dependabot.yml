@@ -1,4 +1,6 @@
-# The pinned dependencies are kept current by Dependabot.
+# Direct action pins are kept current by Dependabot. The org reusable
+# workflow pins (NaaBTech/.github, tag-less) may need manual bumps — see
+# the SHA comments in .github/workflows/.
 version: 2
 
 updates:
@@ -6,6 +8,8 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
     commit-message:
       prefix: "build"

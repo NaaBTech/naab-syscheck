@@ -36,7 +36,8 @@ On Windows (the platform used for testing):
 - Host memory requires WMI/PowerShell, which is not executed in the default
   configuration; no value is fabricated.
 - `/proc`, `/sys`, cgroup, SELinux, AppArmor and DMI sources do not exist.
-- Owner/group names and Unix permission modes are limited; Windows ACLs are not
+- Owner/group names and Unix permission modes are reported as Unknown on
+  Windows (PHP would otherwise fabricate `UID 0`/`0666`); Windows ACLs are not
   reported.
 - GPU, motherboard and BIOS details are not read.
 - Private storage uses the Windows user profile. POSIX mode/owner checks are
@@ -86,7 +87,7 @@ On Linux, many hardware details still require root or dedicated tools.
 
 ## 5. PHP configuration and extensions
 
-- 52 relevant directives are shown in six groups (resource limits, runtime,
+- 54 relevant directives are shown in six groups (resource limits, runtime,
   files/URLs, sessions, OPcache/performance, other). The full INI set is not
   dumped. Formatting is directive-aware: bytes, MB, seconds, counts and
   percentages are never interchanged.
@@ -122,8 +123,9 @@ On Linux, many hardware details still require root or dedicated tools.
 - APCu exposes only enabled state and version, not cache contents.
 - `memory_get_usage()` reflects the current request, not the whole PHP pool.
 - PHP lifecycle status comes from a date-stamped internal table
-  (`as_of 2026-11-29`). Versions newer than the table or unusual builds are marked
-  unknown, and the table must be maintained.
+  (`as_of 2026-12-10`). Versions newer than the table or unusual builds are marked
+  unknown, and the table must be maintained: with the shipped snapshot all
+  lifecycle verdicts degrade to Unknown from 2027-12-11 until it is refreshed.
 
 ## 6. Permissions
 
@@ -216,7 +218,10 @@ On Linux, many hardware details still require root or dedicated tools.
   running as a dedicated service account), the application falls back to its own
   `0700` directory under the system temporary directory. If no acceptable
   location exists at all, it **fails closed** with an explanation; it never falls
-  back to public storage.
+  back to public storage. State locking relies on `flock()`; on NFS mounts
+  without byte-range locking, mutual exclusion degrades to possible
+  lost-update races (reads still never observe a torn file, because writes
+  are atomic renames outside the Windows in-place fallback).
 - **Temporary-backend limits.** A directory under `/tmp` is not durable: OS
   cleanup (`systemd-tmpfiles`, tmpreaper, container restarts, host maintenance)
   can delete it, after which the setup page appears again and a new password must
@@ -239,14 +244,23 @@ On Linux, many hardware details still require root or dedicated tools.
   ACLs are not inspected. Keep the profile directory private at the OS level.
 - Recovery is deletion of the private `.naab-syscheck` directory. That resets the
   password **and saved settings**; there is no reset endpoint.
-- Login and setup throttling are keyed to installation and client IP. A
-  distributed attacker with many IPs, or an attacker who can delete throttle
-  files, is outside the scope of a single-file tool.
+- Login, setup and password-change throttling are keyed to installation and
+  normalised client address (IPv6 by `/64`), with an additional install-wide
+  bucket at a higher threshold so rotating addresses cannot reset the budget
+  indefinitely. Attempts are counted before password verification and a
+  parallel burst beyond the budget is refused without verification, so
+  concurrency cannot multiply the guess budget. A distributed attacker who
+  can delete throttle files, or who deliberately trips the install-wide
+  bucket to delay the administrator, is outside the scope of a single-file
+  tool.
 - The first person who can reach an uninitialized file can complete setup. Upload
   and initialize immediately, or temporarily restrict the file at the web-server
   level.
 - If PHP sessions cannot start, the tool refuses access rather than degrading.
-- No HSTS header is emitted; configure HSTS at the web server or CDN.
+- On HTTPS the tool emits a host-scoped `Strict-Transport-Security` header
+  (`max-age=31536000`, no `includeSubDomains`/preload); stricter domain-wide
+  HSTS is configured at the web server or CDN. Note this makes the host
+  HTTPS-only for returning browsers for a year.
 - Reports are snapshots, not monitoring. There is no history, alerting or
   scheduling.
 - Exported JSON and printed reports contain sensitive infrastructure details;
@@ -269,9 +283,12 @@ On Linux, many hardware details still require root or dedicated tools.
 ## 13. Verification scope
 
 The repository ships automated checks (`tools/check.php`,
-`tests/report-regression.php`, `tools/cli-report-check.sh`, `tools/http-test.sh`,
-and `tools/fpm-storage-test.sh`) covering schema v2 invariants, collector
-fallbacks, path masking, CSP/session/CSRF/rate-limit security controls, and the
-collapsible dark UI. Environments not directly executed locally (e.g., LiteSpeed,
-IIS, Caddy, live orchestrator cgroups, production CDN headers, Safari/Firefox,
-and paper/PDF print output) remain code-reviewed rather than locally executed.
+`tests/report-regression.php`, `tests/storage-regression.php`,
+`tools/cli-report-check.sh`, `tools/http-test.sh`, and
+`tools/fpm-storage-test.sh`) covering schema v2 invariants, collector
+fallbacks, path masking, CSP/session/CSRF/rate-limit security controls, the
+private-storage resolver (pinned directories, symlink and inside-web-root
+rejection), and the collapsible dark UI. Environments not directly executed
+locally (e.g., LiteSpeed, IIS, Caddy, live orchestrator cgroups, production
+CDN headers, Safari/Firefox, and paper/PDF print output) remain
+code-reviewed rather than locally executed.

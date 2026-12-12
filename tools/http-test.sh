@@ -1,11 +1,19 @@
 #!/usr/bin/env bash
 # HTTP functional and security tests for NaaB SysCheck.
-# Requires a running server: php -S 127.0.0.1:8099 -t .
+# Requires a running server rooted at this repository:
+#   php -S 127.0.0.1:8099 -t .
 # Copies naab-syscheck.php to temporary test entrypoints so private state is
 # isolated and cleaned up on exit.
 set -u
 
-BASE="http://127.0.0.1:8099"
+# Resolve the repository root from this script's location so the suite
+# works from any caller working directory (the server docroot must be the
+# repository root, matching the documented `php -S ... -t .` invocation).
+SCRIPT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$SCRIPT_ROOT" || { echo "cannot cd to repository root" >&2; exit 2; }
+
+PORT="${HTTP_TEST_PORT:-8099}"
+BASE="http://127.0.0.1:$PORT"
 FILE_PROD="naab-syscheck.php"
 TMP_APP=".tmp-http-syscheck-$$.php"
 TMP_IP=".tmp-http-ip-$$.php"
@@ -65,6 +73,24 @@ APP_STORE=$(storage_path "$TMP_APP")
 [ -n "$APP_STORE" ] && ok "private storage path available" || bad "no private storage path"
 [ -f "$APP_STORE/state.json" ] && bad "state should not exist before setup" || ok "no state before first run"
 
+# Fail fast when the server is not actually serving this repository:
+# otherwise every check cascades into misleading failures (and vacuous
+# passes against a 404 body). Retry briefly: a just-started server may
+# need a moment before it accepts connections.
+ready=0
+for attempt in $(seq 1 15); do
+  if curl -sS --max-time 5 -o "$WORK/ready" "$APP" 2>/dev/null && grep -qF 'Welcome to NaaB SysCheck' "$WORK/ready"; then
+    ready=1
+    break
+  fi
+  sleep 1
+done
+if [ "$ready" != "1" ]; then
+  echo "server at $BASE is not serving this repository (expected the setup page from $APP)" >&2
+  echo "start it with: php -S 127.0.0.1:$PORT -t .   (from the repository root)" >&2
+  exit 2
+fi
+
 echo "== 1. First-run setup page =="
 code=$(curl -sS -c "$JAR" -b "$JAR" -D "$HDR" -o "$BODY" -w '%{http_code}' "$APP")
 [ "$code" = "200" ] && ok "setup page returns 200" || bad "setup page status $code"
@@ -95,7 +121,7 @@ not_contains "no inline event handlers" "$BODY" 'onsubmit='
 not_contains "no inline style attributes" "$BODY" ' style="'
 not_contains "no external scripts" "$BODY" '<script src='
 
-old_cookie=$(grep -i 'NAABSYSCHECK' "$JAR" | awk '{print $7}')
+old_cookie=$(grep -i 'NAAB' "$JAR" | awk '{print $7}')
 CSRF=$(csrf_from "$BODY")
 
 echo "== 2. Setup validation =="
@@ -130,8 +156,10 @@ php -r '$s=json_decode(file_get_contents($argv[1]),true); exit(is_array($s) && i
   && ok "state contains a hashed password" || bad "state hash invalid"
 not_contains "plain password not stored" "$APP_STORE/state.json" "$PW"
 [ "$(php "$TMP_APP" --storage | grep -c 'outside web root: yes')" = "1" ] && ok "storage is outside the web root" || bad "storage not outside web root"
-new_cookie=$(grep -i 'NAABSYSCHECK' "$JAR" | awk '{print $7}')
+new_cookie=$(grep -i 'NAAB' "$JAR" | awk '{print $7}')
 if [ -n "$new_cookie" ] && [ "$new_cookie" != "$old_cookie" ]; then ok "session regenerated during setup"; else bad "session not regenerated during setup"; fi
+APP_COOKIE_NAME=$(grep -i 'NAAB' "$JAR" | awk '{print $6}' | head -1)
+if [ -n "$APP_COOKIE_NAME" ] && [ "$APP_COOKIE_NAME" != "NAABSYSCHECK" ]; then ok "session cookie name is per-install"; else bad "session cookie name is not per-install ($APP_COOKIE_NAME)"; fi
 
 code=$(curl -sS -c "$JAR" -b "$JAR" -o "$BODY" -w '%{http_code}' "$APP")
 [ "$code" = "200" ] && ok "dashboard after setup returns 200" || bad "dashboard status $code"
@@ -168,11 +196,11 @@ code=$(curl -sS -c "$JAR2" -b "$JAR2" -o "$BODY" -w '%{http_code}' -X POST \
 contains "invalid password message" "$BODY" 'Incorrect password'
 not_contains "no dashboard after failed login" "$BODY" 'id="sec-php_runtime"'
 CSRF=$(csrf_from "$BODY")
-old_login_cookie=$(grep -i 'NAABSYSCHECK' "$JAR2" | awk '{print $7}')
+old_login_cookie=$(grep -i 'NAAB' "$JAR2" | awk '{print $7}')
 code=$(curl -sS -c "$JAR2" -b "$JAR2" -o /dev/null -w '%{http_code}' -X POST \
   --data-urlencode "action=login" --data-urlencode "csrf=$CSRF" --data-urlencode "password=$PW" "$APP?action=login")
 [ "$code" = "303" ] && ok "valid login redirects (303)" || bad "login status $code"
-new_login_cookie=$(grep -i 'NAABSYSCHECK' "$JAR2" | awk '{print $7}')
+new_login_cookie=$(grep -i 'NAAB' "$JAR2" | awk '{print $7}')
 if [ -n "$new_login_cookie" ] && [ "$new_login_cookie" != "$old_login_cookie" ]; then ok "session ID regenerated on login"; else bad "session not regenerated on login"; fi
 
 echo "== 5. Settings =="
@@ -209,8 +237,18 @@ code=$(curl -sS -c "$JAR2" -b "$JAR2" -o "$BODY" -w '%{http_code}' -X POST \
 contains "invalid IP message" "$BODY" 'not valid'
 
 CSRF=$(csrf_from "$BODY")
+code=$(curl -sS -c "$JAR2" -b "$JAR2" -o "$BODY" -w '%{http_code}' -X POST \
+  --data-urlencode "action=save_settings" --data-urlencode "csrf=$CSRF" \
+  --data-urlencode "session_idle_timeout=900" \
+  --data-urlencode "command_probes=1" --data-urlencode "allowed_ips=" --data-urlencode "trusted_proxies=" \
+  "$APP?action=save_settings")
+[ "$code" = "200" ] && ok "sensitive settings without current password rejected" || bad "step-up status $code"
+contains "step-up reauthentication message" "$BODY" 'Enter your current password correctly'
+
+CSRF=$(csrf_from "$BODY")
 code=$(curl -sS -c "$JAR2" -b "$JAR2" -D "$HDR" -o /dev/null -w '%{http_code}' -X POST \
   --data-urlencode "action=save_settings" --data-urlencode "csrf=$CSRF" \
+  --data-urlencode "current_password=$PW" \
   --data-urlencode "session_idle_timeout=900" \
   --data-urlencode "command_probes=1" --data-urlencode "allowed_ips=" --data-urlencode "trusted_proxies=" \
   "$APP?action=save_settings")
@@ -320,11 +358,19 @@ not_contains "spoofed X-Forwarded-For ignored" "$BODY" '1.2.3.4'
 not_contains "spoofed X-Real-IP ignored" "$BODY" '1.2.3.4'
 
 echo "== 10. Production file first run =="
-code=$(curl -sS -o "$BODY" -w '%{http_code}' "$PROD")
-[ "$code" = "200" ] && ok "production file shows setup wizard" || bad "production status $code"
-contains "production setup page" "$BODY" 'Welcome to NaaB SysCheck'
-not_contains "production exposes no diagnostics" "$BODY" 'id="sec-php_runtime"'
-not_contains "production has no embedded demo password" "$BODY" 'demo-password'
+# Section 10 assumes the production file was never initialized on this
+# machine. If a developer already ran first-time setup against it, skip
+# the stateful checks instead of failing (and never reset real state).
+PROD_STORE="$(storage_path "$FILE_PROD")"
+if [ -n "$PROD_STORE" ] && [ -f "$PROD_STORE/state.json" ]; then
+  echo "SKIP: production file is already initialized on this machine; first-run checks skipped"
+else
+  code=$(curl -sS -o "$BODY" -w '%{http_code}' "$PROD")
+  [ "$code" = "200" ] && ok "production file shows setup wizard" || bad "production status $code"
+  contains "production setup page" "$BODY" 'Welcome to NaaB SysCheck'
+  not_contains "production exposes no diagnostics" "$BODY" 'id="sec-php_runtime"'
+  not_contains "production has no embedded demo password" "$BODY" 'demo-password'
+fi
 [ "$(grep -c 'REPLACE_WITH_PASSWORD_HASH' "$FILE_PROD")" = "0" ] && ok "production has no hash placeholder" || bad "placeholder remains"
 [ "$(grep -c 'naab-demo-password' "$FILE_PROD")" = "0" ] && ok "production has no demo credential" || bad "demo credential present"
 
@@ -339,11 +385,24 @@ curl -sS -c "$IP_JAR" -b "$IP_JAR" -o /dev/null -X POST \
   --data-urlencode "action=setup" --data-urlencode "csrf=$CSRF" \
   --data-urlencode "password=Ip-Test-Passphrase-2026" --data-urlencode "password_confirm=Ip-Test-Passphrase-2026" "$IP_URL?action=setup"
 curl -sS -c "$IP_JAR" -b "$IP_JAR" -o "$BODY" "$IP_URL?view=settings"
+IP_COOKIE_NAME=$(grep -i 'NAAB' "$IP_JAR" | awk '{print $6}' | head -1)
+if [ -n "$IP_COOKIE_NAME" ] && [ -n "$APP_COOKIE_NAME" ] && [ "$IP_COOKIE_NAME" != "$APP_COOKIE_NAME" ]; then ok "same-directory installs use distinct session cookies"; else bad "same-directory installs share a session cookie ($APP_COOKIE_NAME vs $IP_COOKIE_NAME)"; fi
 CSRF=$(csrf_from "$BODY")
-curl -sS -c "$IP_JAR" -b "$IP_JAR" -o /dev/null -X POST \
+code=$(curl -sS -c "$IP_JAR" -b "$IP_JAR" -o "$BODY" -w '%{http_code}' -X POST \
   --data-urlencode "action=save_settings" --data-urlencode "csrf=$CSRF" \
+  --data-urlencode "current_password=Ip-Test-Passphrase-2026" \
   --data-urlencode "session_idle_timeout=1800" \
-  --data-urlencode "allowed_ips=203.0.113.7" "$IP_URL?action=save_settings"
+  --data-urlencode "allowed_ips=203.0.113.7" "$IP_URL?action=save_settings")
+contains "settings save that would lock out the current client is refused" "$BODY" 'lock you out'
+# Stage the allowlist directly in state (the recovery path an administrator
+# with file access would use), then verify the gate itself on the next request.
+IP_STORE=$(storage_path "$TMP_IP")
+php -r '
+  $p = $argv[1];
+  $s = json_decode(file_get_contents($p), true);
+  $s["settings"]["allowed_ips"] = ["203.0.113.7"];
+  file_put_contents($p, json_encode($s));
+' "$IP_STORE/state.json"
 code=$(curl -sS -o "$BODY" -w '%{http_code}' "$IP_URL")
 [ "$code" = "403" ] && ok "IP allowlist blocks unknown client (403)" || bad "IP allowlist status $code"
 contains "IP denied message" "$BODY" 'not allowed'
@@ -374,6 +433,13 @@ for i in 1 2 3 4 5 6; do
   CSRF=$(csrf_from "$BODY")
 done
 [ "$locked" = "1" ] && ok "repeated failures trigger 429 lockout" || bad "no lockout after repeated failures"
+
+echo "== 14. Session User-Agent binding =="
+curl -sS -c "$JAR3" -b "$JAR3" -o "$BODY" "$APP"
+contains "session valid with original user agent" "$BODY" 'id="sec-overview"'
+curl -sS -c "$JAR3" -b "$JAR3" -A "NaaB-Other-Agent/1.0" -o "$BODY" "$APP"
+contains "user-agent mismatch drops privileges" "$BODY" 'name="password"'
+not_contains "no report after user-agent mismatch" "$BODY" 'id="sec-php_runtime"'
 
 echo
 echo "RESULT: $pass passed, $fail failed"

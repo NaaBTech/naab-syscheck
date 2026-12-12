@@ -29,23 +29,92 @@ function naab_build_report()
 {
     $ctx = naab_collect_all();
     $sections = [];
-    $sections[] = naab_build_overview($ctx);
-    $sections[] = naab_build_hardware($ctx);
-    $sections[] = naab_build_os($ctx);
-    $sections[] = naab_build_memory($ctx);
-    $sections[] = naab_build_storage($ctx);
-    $sections[] = naab_build_network($ctx);
-    $sections[] = naab_build_web($ctx);
-    $sections[] = naab_build_php_runtime($ctx);
-    $sections[] = naab_build_extensions($ctx);
-    $sections[] = naab_build_php_config($ctx);
-    $sections[] = naab_build_software($ctx);
-    $sections[] = naab_build_database($ctx);
-    $sections[] = naab_build_cache($ctx);
-    $sections[] = naab_build_security($ctx);
-    $sections[] = naab_build_permissions($ctx);
-    $sections[] = naab_build_datetime($ctx);
-    $sections[] = naab_build_advanced($ctx);
+    // Builders are isolated like collectors: one builder failure degrades
+    // to an unavailable section instead of breaking the whole report.
+    $build = function ($fn, $id, $label, $icon) use (&$ctx, &$sections) {
+        try {
+            $sections[] = $fn($ctx);
+        } catch (Throwable $e) {
+            $ctx['errors'][] = ['collector' => $id, 'error' => 'builder_failed'];
+            $sections[] = naab_unavailable_section($id, $label, $icon);
+        }
+    };
+    $build('naab_build_overview', 'overview', 'section.overview', 'grid');
+    $build('naab_build_hardware', 'hardware', 'section.hardware', 'cpu');
+    $build('naab_build_os', 'os', 'section.os', 'server');
+    $build('naab_build_memory', 'memory', 'section.memory', 'memory');
+    $build('naab_build_storage', 'storage', 'section.storage', 'disk');
+    $build('naab_build_network', 'network', 'section.network', 'network');
+    $build('naab_build_web', 'web', 'section.web', 'globe');
+    $build('naab_build_php_runtime', 'php_runtime', 'section.php_runtime', 'code');
+    $build('naab_build_extensions', 'php_extensions', 'section.php_extensions', 'puzzle');
+    $build('naab_build_php_config', 'php_config', 'section.php_config', 'sliders');
+    $build('naab_build_software', 'software', 'section.software', 'package');
+    $build('naab_build_database', 'database', 'section.database', 'database');
+    $build('naab_build_cache', 'cache', 'section.cache', 'bolt');
+    $build('naab_build_security', 'security', 'section.security', 'shield');
+    $build('naab_build_permissions', 'permissions', 'section.permissions', 'lock');
+    $build('naab_build_datetime', 'datetime', 'section.datetime', 'clock');
+    $build('naab_build_advanced', 'advanced', 'section.advanced', 'terminal');
+
+    // A reference must always point at an existing primary check. When the
+    // target section degraded (collector/builder failure) the reference
+    // would dangle, so the item is promoted to a primary check instead.
+    $primaryIds = [];
+    foreach ($sections as $section) {
+        foreach ($section['groups'] as $group) {
+            if (empty($group['items'])) {
+                continue;
+            }
+            foreach ($group['items'] as $item) {
+                $isCounted = !array_key_exists('counted', $item) || $item['counted'];
+                if ($isCounted && isset($item['id']) && (string) $item['id'] !== '') {
+                    $primaryIds[(string) $item['id']] = true;
+                }
+            }
+        }
+    }
+    // Only the FIRST referrer to a missing target is promoted (e.g. both
+    // net.https and sec.ref.https reference web.https; promoting both would
+    // count one finding twice). Later referrers are rewritten to reference
+    // the promoted item instead, and promoted IDs join the primary set.
+    $promotedTargets = [];
+    foreach ($sections as &$section) {
+        foreach ($section['groups'] as &$group) {
+            if (empty($group['items'])) {
+                continue;
+            }
+            foreach ($group['items'] as &$item) {
+                if (empty($item['reference'])) {
+                    continue;
+                }
+                $target = (string) $item['reference'];
+                if (isset($promotedTargets[$target])) {
+                    $item['reference'] = $promotedTargets[$target];
+                    continue;
+                }
+                if (isset($primaryIds[$target])) {
+                    continue;
+                }
+                $ownId = isset($item['id']) ? (string) $item['id'] : '';
+                if ($ownId !== '' && isset($primaryIds[$ownId])) {
+                    // Own ID is already a primary (builder collision): never
+                    // promote, and never leave the dangling reference either.
+                    unset($item['reference']);
+                    continue;
+                }
+                unset($item['reference']);
+                $item['counted'] = true;
+                if ($ownId !== '') {
+                    $primaryIds[$ownId] = true;
+                    $promotedTargets[$target] = $ownId;
+                }
+            }
+            unset($item);
+        }
+        unset($group);
+    }
+    unset($section);
 
     $report = [
         'app'          => 'NaaB SysCheck',
@@ -85,6 +154,10 @@ function naab_summarize_sections(array $sections)
     //  - status totals count unique primary checks (references are excluded);
     //  - unique_findings counts distinct warning/critical checks.
     // Presentation-only metadata is never counted.
+    // The FIRST counted emission of an ID wins: a later duplicate ID (only
+    // possible from a builder bug) is emitted but never double-counted, so
+    // `total` always equals the number of distinct primary check IDs that
+    // carry an ID, and `unique_checks` repeats that count.
     $summary = [
         'good' => 0, 'warning' => 0, 'critical' => 0, 'unknown' => 0, 'info' => 0,
         'total' => 0, 'unique_checks' => 0, 'unique_findings' => 0,
@@ -92,6 +165,7 @@ function naab_summarize_sections(array $sections)
     ];
     $seenChecks = [];
     $seenFindings = [];
+    $countedIds = [];
 
     foreach ($sections as $section) {
         foreach ($section['groups'] as $group) {
@@ -105,13 +179,19 @@ function naab_summarize_sections(array $sections)
                     $summary['referenced_items']++;
                     continue;
                 }
+                $id = isset($item['id']) ? (string) $item['id'] : '';
+                if ($id !== '') {
+                    if (isset($countedIds[$id])) {
+                        continue;
+                    }
+                    $countedIds[$id] = true;
+                }
                 $status = isset($item['status']) ? $item['status'] : NStatus::UNKNOWN;
                 if (!isset($summary[$status])) {
                     $status = NStatus::UNKNOWN;
                 }
                 $summary[$status]++;
                 $summary['total']++;
-                $id = isset($item['id']) ? (string) $item['id'] : '';
                 if ($id !== '') {
                     $seenChecks[$id] = true;
                     if (($status === NStatus::WARNING || $status === NStatus::CRITICAL) && !isset($seenFindings[$id])) {
@@ -124,16 +204,6 @@ function naab_summarize_sections(array $sections)
     $summary['unique_checks'] = count($seenChecks);
     $summary['unique_findings'] = count($seenFindings);
     return $summary;
-}
-
-function naab_php_lifecycle()
-{
-    $registry = naab_lifecycle_registry();
-    return [
-        'as_of' => $registry['as_of'],
-        'branches' => $registry['products']['php']['branches'],
-        'source' => $registry['products']['php']['source'],
-    ];
 }
 
 function naab_php_version_assessment($version, $onDate = null)
@@ -242,6 +312,9 @@ function naab_build_overview(array $ctx)
         naab_item('overview.php_version', $php['version'], $phpAssessment['status'], [
             'desc' => $phpAssessment['note'],
             'rec'  => isset($phpAssessment['eol']) ? 'rec.php_eol|' . $phpAssessment['eol'] : null,
+            // Same measurement as php.version in the PHP runtime section;
+            // counted there, referenced here so one EOL counts once.
+            'reference' => 'php.version',
         ]),
         naab_item('overview.php_sapi', $php['sapi'], NStatus::INFO),
         naab_item('overview.web_server', $web['type'] !== null ? $web['type'] : $web['software'], NStatus::INFO),
@@ -266,7 +339,7 @@ function naab_build_overview(array $ctx)
         naab_item('overview.kernel', $os['kernel_name'] !== null ? trim($os['kernel_name'] . ' ' . (string) $os['kernel_release']) : null, NStatus::INFO),
         naab_item('overview.container', naab_environment_label($os['container']), NStatus::INFO),
         naab_item('overview.virtualization', $os['virtualization'] !== null ? naab_t('ui.detected') : naab_t('env.none_virt'), NStatus::INFO, ['desc' => 'desc.virtualization_evidence']),
-        naab_item('overview.cpu_quota', $hw['quota_cores'] !== null ? $hw['quota_cores'] . ' ' . naab_t('unit.cores') : null, NStatus::INFO, ['desc' => 'desc.cpu_quota', 'source' => $hw['quota_raw']]),
+        naab_item('overview.cpu_quota', $hw['quota_cores'] !== null ? $hw['quota_cores'] . ' ' . naab_t('unit.cores') : (!empty($hw['quota_unlimited']) ? naab_t('ui.unlimited') : null), NStatus::INFO, ['desc' => 'desc.cpu_quota', 'source' => $hw['quota_raw']]),
         naab_item('overview.php_memory_limit', $php['memory_limit'], NStatus::INFO),
         naab_item('overview.disk_filesystem', $appMount ? naab_filesystem_type($appMount['real']) : null, NStatus::INFO, ['source' => '/proc/mounts']),
     ]);
@@ -314,7 +387,7 @@ function naab_build_hardware(array $ctx)
         naab_item('hw.cores_physical', $hw['physical_cores'] !== null ? (string) $hw['physical_cores'] : null, NStatus::INFO, ['desc' => 'desc.cores_physical']),
         naab_item('hw.cores_logical', $hw['logical_cores'] !== null ? (string) $hw['logical_cores'] : null, NStatus::INFO, ['desc' => 'desc.cores_logical']),
         naab_item('hw.cpu_frequency', $hw['cpu_mhz_max'] !== null ? $hw['cpu_mhz_max'] . ' MHz' : null, NStatus::INFO, ['desc' => 'desc.cpu_frequency_source', 'source' => $hw['cpu_mhz_max'] !== null ? '/proc/cpuinfo' : null]),
-        naab_item('hw.cpu_threads', $hw['logical_cores'] !== null ? (string) $hw['logical_cores'] : null, NStatus::INFO, ['desc' => 'desc.cpu_threads']),
+        naab_item('hw.cpu_threads', $hw['logical_cores'] !== null ? (string) $hw['logical_cores'] : null, NStatus::INFO, ['desc' => 'desc.cpu_threads', 'reference' => 'hw.cores_logical']),
         naab_item('hw.host_cores', null, NStatus::UNKNOWN, ['desc' => 'desc.host_cores_unavailable', 'availability' => 'not_available']),
     ];
     if ($hw['flags']) {
@@ -331,7 +404,7 @@ function naab_build_hardware(array $ctx)
 
     $loadItems = [
         naab_item('hw.load_average', $hw['load'] !== null ? implode(' / ', $hw['load']) : null, NStatus::INFO, ['desc' => 'desc.load_average', 'source' => $hw['load'] !== null ? 'sys_getloadavg()' : null]),
-        naab_item('hw.cpu_quota', $hw['quota_cores'] !== null ? $hw['quota_cores'] . ' ' . naab_t('unit.cores') : null, NStatus::INFO, ['desc' => 'desc.cpu_quota', 'source' => $hw['quota_raw']]),
+        naab_item('hw.cpu_quota', $hw['quota_cores'] !== null ? $hw['quota_cores'] . ' ' . naab_t('unit.cores') : (!empty($hw['quota_unlimited']) ? naab_t('ui.unlimited') : null), NStatus::INFO, ['desc' => 'desc.cpu_quota', 'source' => $hw['quota_raw']]),
         naab_item('hw.cpu_available', $hw['logical_cores'] !== null ? (string) $hw['logical_cores'] : null, NStatus::INFO, ['desc' => 'desc.cpu_available']),
     ];
     $groups[] = naab_group('group.cpu_limits', $loadItems, 'note.cpu_container');
@@ -389,7 +462,7 @@ function naab_build_os(array $ctx)
         naab_item('os.kernel_name', $os['kernel_name'], NStatus::INFO),
         naab_item('os.kernel_release', $os['kernel_release'], NStatus::INFO),
         naab_item('os.kernel_version', $os['kernel_version'], NStatus::INFO),
-        naab_item('os.system_type', $os['architecture'], NStatus::INFO),
+        naab_item('os.system_type', $os['architecture'], NStatus::INFO, ['reference' => 'os.architecture']),
     ]);
 
     $groups[] = naab_group('group.os_time', [
@@ -467,8 +540,8 @@ function naab_build_memory(array $ctx)
         $cgroupPercent = round(($m['cgroup_current'] / $m['cgroup_limit']) * 100, 1);
     }
     $groups[] = naab_group('group.memory_cgroup', [
-        naab_item('mem.cgroup_limit', naab_fmt_bytes($m['cgroup_limit']), NStatus::INFO, ['source' => $m['cgroup_source']]),
-        naab_item('mem.cgroup_current', naab_fmt_bytes($m['cgroup_current']), NStatus::INFO, ['source' => $m['cgroup_source']]),
+        naab_item('mem.cgroup_limit', !empty($m['cgroup_limit_unlimited']) ? naab_t('ui.unlimited') : naab_fmt_bytes($m['cgroup_limit']), NStatus::INFO, ['source' => $m['cgroup_source']]),
+        naab_item('mem.cgroup_current', naab_fmt_bytes($m['cgroup_current']), NStatus::INFO, ['source' => isset($m['cgroup_current_source']) && $m['cgroup_current_source'] !== null ? $m['cgroup_current_source'] : $m['cgroup_source']]),
         naab_item('mem.cgroup_usage', $cgroupPercent !== null ? $cgroupPercent . '%' : null, NStatus::INFO, ['progress' => naab_progress($cgroupPercent)]),
     ], 'note.cgroup_memory');
 
@@ -527,7 +600,7 @@ function naab_build_storage(array $ctx)
     foreach ($storage['paths'] as $p) {
         $labelKey = isset($labelMap[$p['key']]) ? $labelMap[$p['key']] : $p['key'];
         $value = naab_fmt_bytes($p['total']) !== null
-            ? naab_fmt_bytes($p['total']) . ' — ' . naab_fmt_bytes($p['free']) . ' ' . naab_t('storage.free_short')
+            ? naab_fmt_bytes($p['total']) . (naab_fmt_bytes($p['free']) !== null ? ' — ' . naab_fmt_bytes($p['free']) . ' ' . naab_t('storage.free_short') : '')
             : naab_t('ui.not_available');
         $sharedWith = isset($p['same_filesystem_as']) && $p['same_filesystem_as'] !== null
             ? (isset($labelMap[$p['same_filesystem_as']]) ? naab_t($labelMap[$p['same_filesystem_as']]) : $p['same_filesystem_as'])
@@ -559,7 +632,7 @@ function naab_build_storage(array $ctx)
     $groups[] = naab_group('group.storage_status', [
         naab_item('storage.readable', $primary && $primary['readable'] ? naab_t('ui.yes') : ($primary ? naab_t('ui.no') : null), $primary && $primary['readable'] ? NStatus::GOOD : NStatus::WARNING),
         naab_item('storage.writable', $primary && $primary['writable'] ? naab_t('ui.yes') : ($primary ? naab_t('ui.no') : null), $primary && $primary['writable'] ? NStatus::GOOD : NStatus::WARNING, ['desc' => 'desc.storage_writable']),
-        naab_item('storage.session_storage', isset($byKey['session_path']) ? ($byKey['session_path']['writable'] ? naab_t('ui.available') : naab_t('ui.not_available')) : null, NStatus::INFO),
+        naab_item('storage.session_storage', isset($byKey['session_path']) ? ($byKey['session_path']['writable'] ? naab_t('ui.available') : naab_t('ui.not_available')) : null, isset($byKey['session_path']) && !$byKey['session_path']['writable'] ? NStatus::WARNING : NStatus::INFO),
     ], 'note.storage_quota');
 
     return naab_section('storage', 'section.storage', 'disk', $groups, ['note.no_temp_write']);
@@ -590,8 +663,8 @@ function naab_build_network(array $ctx)
             'id' => 'net.https', 'reference' => 'web.https',
             'desc' => $n['https'] ? 'desc.https_active' : 'desc.https_request_http',
         ]),
-        naab_item('net.ipv4', $n['ipv4'], NStatus::INFO),
-        naab_item('net.ipv6', $n['ipv6'], NStatus::INFO),
+        naab_item('net.ipv4', $n['ipv4'], NStatus::INFO, ['details' => !empty($n['ipv4_interface']) ? [['label' => 'details.interface', 'value' => $n['ipv4_interface']]] : []]),
+        naab_item('net.ipv6', $n['ipv6'], NStatus::INFO, ['details' => !empty($n['ipv6_interface']) ? [['label' => 'details.interface', 'value' => $n['ipv6_interface']]] : []]),
     ]);
 
     $groups[] = naab_group('group.network_client', [
@@ -612,9 +685,7 @@ function naab_build_network(array $ctx)
         if (!empty($iface['loopback'])) {
             $bits[] = naab_t('net.loopback');
         }
-        if ($iface['mac'] !== null) {
-            $bits[] = $iface['mac'];
-        }
+        // MAC addresses are not displayed or exported (see collector).
         if ($iface['mtu'] !== null) {
             $bits[] = 'MTU ' . $iface['mtu'];
         }
@@ -627,13 +698,14 @@ function naab_build_network(array $ctx)
         if ($safeId === '') {
             $safeId = substr(hash('sha256', $rawId), 0, 12);
         }
-        $fullId = 'net.iface.' . $safeId;
-        if (isset($seenIfaceIds[$fullId])) {
-            $seenIfaceIds[$fullId]++;
-            $fullId .= '.' . $seenIfaceIds[$fullId];
-        } else {
-            $seenIfaceIds[$fullId] = 1;
+        $baseId = 'net.iface.' . $safeId;
+        $fullId = $baseId;
+        $suffix = 1;
+        while (isset($seenIfaceIds[$fullId])) {
+            $suffix++;
+            $fullId = $baseId . '.' . $suffix;
         }
+        $seenIfaceIds[$fullId] = true;
         $ifaceItems[] = naab_item($iface['name'], $bits ? implode(' · ', $bits) : null, NStatus::INFO, [
             'id' => $fullId,
             'desc' => $desc,

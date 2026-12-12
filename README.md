@@ -16,9 +16,9 @@ the machine your PHP code is actually running on.
 
 - Version: **1.2.0**
 - Production file: **`naab-syscheck.php`** (the only file you upload)
-- Release size: **463,919 bytes**
-- SHA-256: **`8f1cf77e9e31963ec0c81df354262ab406ccbc3b707f3164192a757e8dbd0fc1`**
-- License: [AGPL-3.0](LICENSE)
+- Release size: **572,412 bytes**
+- SHA-256: **`7107418f362f80ebb976c700bafb7c66257f254efba0721c9789b574ff1a7216`**
+- License: [AGPL-3.0-or-later](LICENSE)
 - Interface: **English, dark theme** (embedded NaaB monogram mark & SVG data-URI favicon)
 
 It is not a `phpinfo()` page with a new coat of paint. Every value is collected
@@ -50,7 +50,7 @@ The dashboard has 17 diagnostic sections:
 9. **PHP extensions** — every canonical module with version, type, function
    count and dynamic category grouping; aliases merge once and linked-library
    versions stay separate
-10. **PHP configuration** — 52 directives with current/master values,
+10. **PHP configuration** — 54 directives with current/master values,
     directive-aware units (bytes, MB, seconds, counts, percentages, bitmasks)
     and plain-language descriptions
 11. **Software & services** — allow-listed binary detection with optional
@@ -126,7 +126,9 @@ That is the whole installation. You do **not** need to:
 The password is hashed with `password_hash(..., PASSWORD_DEFAULT)` and written to
 private runtime storage. Internal session/installation secrets are generated
 automatically with `random_bytes()`. The hash and those secrets are never shown
-in HTML, JavaScript, URLs or logs.
+in HTML, JavaScript, URLs or logs. (On PHP 7.4–8.3 `PASSWORD_DEFAULT` is
+bcrypt, which considers at most the first 72 bytes of the password; beyond
+that, extra characters add no strength — a long passphrase is still fine.)
 
 ### First-run security
 
@@ -160,13 +162,20 @@ Preferred location:
 
 `<install-key>` is derived from the canonical path of the uploaded PHP file, so
 two copies of NaaB SysCheck on the same hosting account keep separate passwords
-and settings.
+and settings. If another local user has squatted the shared `.naab-syscheck`
+name inside a world-writable temp base, a key-suffixed sibling container
+(`.naab-syscheck-<install-key>`) is used for that backend instead of failing.
+(Canonicalisation resolves symlinks and, on Windows, letter
+case: if a file was previously reached through a differently-cased or
+symlinked path, upgrading may show the setup screen once under the resolved
+key — create the password again there; the old directory can then be deleted.)
 
 The storage resolver tries candidates in order, and uses the first one that
 passes every check:
 
 1. a directory pinned with the optional `NAAB_SYSCHECK_DATA_DIR` constant
-   (advanced setups only);
+   (advanced setups only; created when missing, and a pin that cannot be
+   prepared fails closed instead of silently using another location);
 2. `HOME` / `USERPROFILE`;
 3. the POSIX home directory of the effective user, when `posix` is available;
 4. the parent of the document root;
@@ -181,9 +190,9 @@ For each candidate it:
 - rejects any location inside the document root;
 - creates the directory with mode `0700` where POSIX modes apply;
 - verifies the mode is not more permissive than `0700`;
-- writes and removes a probe file to prove the PHP process can actually write
-  there, and uses the probe's owner to learn the process's own effective UID
-  (so the check does not depend on the `posix` extension);
+- verifies the PHP process can actually write there — with a write probe
+  whose owner also establishes the process's effective UID when POSIX
+  cannot identify it (so the check does not depend on the `posix` extension);
 - verifies the directory owner is that same effective user;
 - writes state atomically through a temporary file and `rename()`, with a
   fallback for Windows, under `flock()` locking;
@@ -209,7 +218,10 @@ and is never served by the application.
 
 **If no verifiably private writable location exists, the application fails
 closed.** It shows a storage error page with instructions instead of falling
-back to a public directory. See §14 for the usual causes.
+back to a public directory. See §14 for the usual causes. In a web SAPI the
+application also fails closed when the server provides no `DOCUMENT_ROOT`,
+because it cannot then prove that a candidate is outside the web root; the
+script directory is never guessed to be the document root.
 
 The CLI and the web server are different execution contexts: `php
 naab-syscheck.php --storage` runs as *your* shell user, while the site runs as
@@ -270,7 +282,10 @@ change anything here.
 
 Settings are stored in the private state file and survive restarts and updates
 of the PHP file at the same path. Each field has a short explanation in the
-interface.
+interface. Security-sensitive changes — enabling version probes or full-path
+display, or changing the IP allowlist or trusted proxies — additionally
+require re-entering the current password (throttled like login), and a save
+that would lock out your current IP address is refused.
 
 The IP list understands single addresses and CIDR, for example:
 
@@ -323,7 +338,7 @@ Export is a `POST` request that requires a signed-in session **and** a valid CSR
 token. It is served as `application/json` with an attachment filename. Reports
 are generated in memory and are never stored on the server.
 
-Top-level structure (`schema: "naab-syscheck.report/2"`):
+Top-level structure (`schema: "naab-syscheck.report/2"`; example values are illustrative):
 
 ```jsonc
 {
@@ -331,7 +346,7 @@ Top-level structure (`schema: "naab-syscheck.report/2"`):
   "app_version": "1.2.0",
   "schema": "naab-syscheck.report/2",
   "schema_version": 2,
-  "generated_at": 1795681266,
+  "generated_at": 1795940466,
   "generated_iso": "2026-11-29T08:21:06Z",
   "language": "en",
   "environment": { "hostname": "server1", "container": null },
@@ -339,7 +354,8 @@ Top-level structure (`schema: "naab-syscheck.report/2"`):
                "unknown": 50, "info": 280, "total": 416,
                "unique_checks": 416, "unique_findings": 6,
                "emitted_total": 438, "referenced_items": 22 },
-  "limitations": ["snapshot_not_monitoring", "php_response_headers_only"],
+  "limitations": ["snapshot_not_monitoring", "php_response_headers_only",
+                  "shell_visibility_limits", "container_host_limits"],
   "collector_errors": [],
   "sections": [
     {
@@ -380,10 +396,16 @@ Top-level structure (`schema: "naab-syscheck.report/2"`):
 ```
 
 - `status` is one of `good`, `warning`, `critical`, `info`, `unknown`.
-- `label`, `desc`, `note` and `rec` are stable translation keys.
-- `availability` distinguishes `available`, `unknown`, `not_available`,
-  `not_configured`, `not_supported`, `not_detected`, `disabled`, `restricted`,
-  `permission_denied`, `not_applicable` and `not_observable`.
+- `desc`, `note` and `rec` are stable translation keys. `label` is a
+  translation key as well, except for dynamic entities (extension names,
+  interface names, INI directive names, database-driver names and
+  environment/server variable names), where it is the literal display name.
+- `availability` is one of `available`, `unknown`, `not_available`,
+  `not_configured`, `not_supported`, `not_detected`, `detected`, `disabled`,
+  `restricted`, `not_observable`, `installed`, `not_installed` and
+  `name_only` (an interface whose name is readable but whose addresses are
+  not). Additive, undocumented-in-the-example fields: INI groups carry
+  `"type": "ini"`, and the Overview section alone carries a `metrics` array.
 - Table groups carry `columns` (translation keys) and the **same `items` array**;
   each item adds `cells` for its row. There is no second, parallel row list.
 - `summary` counts each primary item exactly once. Secondary views (`reference`)
@@ -422,8 +444,10 @@ reject or adapt to the new shape rather than silently misreading it.
 - Setup route disabled permanently after initialization; concurrent setup is
   serialized under a lock.
 - CSRF tokens on every state-changing request; state changes are `POST` only.
-- Login and setup throttling with exponential delay, temporary lockout and
-  `Retry-After`.
+- Login and setup throttling with increasing (capped) delays, temporary
+  lockout and `Retry-After`. Attempts are counted before verification, and
+  a burst member beyond the budget is refused without verification, so
+  parallel requests cannot exceed the attempt budget.
 - Hardened sessions: strict mode, cookies only, HttpOnly, SameSite=Lax, Secure on
   HTTPS, ID regeneration, User-Agent binding, idle timeout.
 - Changing the password invalidates sessions issued under the old password via
@@ -437,8 +461,10 @@ reject or adapt to the new shape rather than silently misreading it.
 - The application is read-only with respect to the server. The only writes are
   its own private authentication/settings state and throttle files.
 
-NaaB SysCheck does not send an HSTS header; HSTS is a domain-wide policy and
-should be configured at the web server or CDN.
+On HTTPS responses NaaB SysCheck sends a host-scoped
+`Strict-Transport-Security: max-age=31536000` header (no `includeSubDomains`,
+no preload), so siblings on subdomains keep their own policy. Stricter
+domain-wide HSTS should still be configured at the web server or CDN.
 
 ---
 
@@ -516,7 +542,7 @@ web root until you remove it.
 | Symptom | Cause / resolution |
 | --- | --- |
 | Setup screen does not appear | The file has already been initialized. Sign in, or delete the `.naab-syscheck` directory to start over. |
-| “Private storage is unavailable” page | No acceptable private location was found: the account home, the parent directories and the system temp directory were all unwritable, inside the web root, or symlinked. Check that `/tmp` is writable by the PHP user (`open_basedir` may block it) and that no `.naab-syscheck` entry is a symlink. Run `php naab-syscheck.php --storage` in the same context for the rejection reasons. |
+| “Private storage is unavailable” page | No acceptable private location was found: the account home, the parent directories and the system temp directory were all unwritable, inside the web root, or symlinked — or the web server provided no `DOCUMENT_ROOT`, so outside-the-web-root could not be proven. Check that `/tmp` is writable by the PHP user (`open_basedir` may block it) and that no `.naab-syscheck` entry is a symlink. Run `php naab-syscheck.php --storage` in the same context for the rejection reasons. |
 | Asked to create a password again after a reboot or cleanup | The installation is using the temporary backend and the OS removed its directory. Create the password again, or make the account home writable to get persistent storage. See §4. |
 | Page says the state is corrupt | `state.json` is unreadable or invalid. Remove the installation's private directory and run setup again. |
 | `403` “Access from this IP address is not allowed” | Your client IP is not in the allowlist. Remember trusted-proxy resolution. |
@@ -542,9 +568,15 @@ php build.php                    # build naab-syscheck.php
 php -l naab-syscheck.php         # syntax check
 php tools/check.php              # collectors, labels and rendered pages
 php tests/report-regression.php  # JSON consistency, accuracy & UI regression suite
+php tests/storage-regression.php # storage resolver, pinned dirs, throttle gate
 bash tools/cli-report-check.sh   # real CLI report through private storage + invariant check
 bash tools/http-test.sh          # HTTP/security suite (requires: php -S 127.0.0.1:8099 -t .)
 ```
+
+Always run `php build.php` before the test suites: they exercise the built
+single file, and the regression suite fails if the built file is stale
+relative to `src/`. On stock Windows, `bash` is the WSL stub — use Git Bash
+(or WSL with a distro installed) for the `.sh` suites.
 
 `naab-syscheck.php` contains no demo password or debug endpoint. The HTTP suite
 tests a temporary isolated copy over HTTP with an ephemeral passphrase and cleans

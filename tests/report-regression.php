@@ -6,7 +6,9 @@
  * schema invariants, collectors, path masking, redaction, collapsible UI,
  * NaaB branding, and edge cases.
  *
- * Usage: php tests/report-regression.php
+ * Usage: php build.php && php tests/report-regression.php
+ * (The suite exercises the built single file; it also verifies that the
+ * built file is exactly the concatenation of src/ so a stale build fails.)
  */
 
 error_reporting(E_ALL);
@@ -196,6 +198,8 @@ foreach ($extSection['groups'] as $group) {
     }
 }
 t_same('every extension is shown once', $ext['total'], $shown);
+t_same('live report has 17 sections', 17, count($report['sections']));
+t_same('INI registry has exactly 54 directives', 54, count(naab_ini_specs()));
 
 /* PHP configuration: required directives and missing handling */
 $required = [
@@ -203,9 +207,9 @@ $required = [
     'upload_max_filesize', 'max_file_uploads', 'default_socket_timeout', 'max_input_nesting_level',
     'output_buffering', 'zlib.output_compression', 'error_reporting', 'log_errors', 'display_errors',
     'display_startup_errors', 'html_errors', 'ignore_repeated_errors', 'ignore_repeated_source',
-    'file_uploads', 'upload_tmp_dir', 'allow_url_fopen', 'allow_url_include', 'open_basedir',
+    'file_uploads', 'upload_tmp_dir', 'sys_temp_dir', 'allow_url_fopen', 'allow_url_include', 'open_basedir',
     'include_path', 'default_mimetype', 'session.auto_start', 'session.use_strict_mode',
-    'session.use_trans_sid', 'session.use_only_cookies', 'session.cookie_secure',
+    'session.use_trans_sid', 'session.use_only_cookies', 'session.use_cookies', 'session.cookie_secure',
     'session.cookie_httponly', 'session.cookie_samesite', 'session.gc_maxlifetime',
     'session.gc_probability', 'session.gc_divisor', 'session.save_handler', 'session.save_path',
     'opcache.enable', 'opcache.enable_cli', 'opcache.memory_consumption',
@@ -230,6 +234,10 @@ if (defined('E_NOTICE') && defined('E_DEPRECATED')) {
         naab_error_reporting_text(E_ALL & ~E_NOTICE & ~E_DEPRECATED));
 }
 t_same('error_reporting combined explicit flags', 'E_ERROR | E_WARNING', naab_error_reporting_text(E_ERROR | E_WARNING));
+t_same('error_reporting empty string is unknown, not None', null, naab_error_reporting_text(''));
+t_same('error_reporting non-numeric is unknown', null, naab_error_reporting_text('E_ALL'));
+t_same('error_reporting -1 string is E_ALL', 'E_ALL', naab_error_reporting_text('-1'));
+t_same('error_reporting other negatives are not E_ALL', '-5', naab_error_reporting_text(-5));
 
 /* Integer size */
 $intItem = find_item($report, 'php.int_size');
@@ -241,11 +249,16 @@ t_true('upload temp is explained', $upload !== null && $upload['status'] !== 'un
 
 /* PHP binary roles */
 $sapi = strtolower(PHP_SAPI);
+$currentBinary = find_item($report, 'php.current_binary');
+$cliBinaryItem = find_item($report, 'php.binary_cli');
 if (strpos($sapi, 'fpm') !== false) {
-    t_true('FPM binary is labelled as PHP-FPM', find_item($report, 'php.binary_fpm') !== null);
-    t_true('PHP CLI is reported separately', find_item($report, 'php.binary_cli') !== null);
+    t_true('FPM binary is labelled as PHP-FPM', $currentBinary !== null && $currentBinary['label'] === 'php.binary_fpm');
+    t_true('PHP CLI is reported separately', $cliBinaryItem !== null);
 } else {
-    t_true('current PHP binary is labelled by role', find_item($report, 'php.binary_cli') !== null || find_item($report, 'php.binary_current') !== null);
+    t_true('current PHP binary is labelled by role', $currentBinary !== null || $cliBinaryItem !== null);
+    // The current binary and the CLI binary are one path under CLI and
+    // must not be emitted as two identical rows.
+    t_true('CLI binary is not duplicated when identical to current binary', $cliBinaryItem === null || $currentBinary === null || $cliBinaryItem['value'] !== $currentBinary['value']);
 }
 $cpuTime = find_item($report, 'php.cpu_time');
 t_true('CPU time carries cumulative semantics', $cpuTime === null || $cpuTime['desc'] === 'desc.cpu_time_cumulative');
@@ -327,8 +340,15 @@ $label = find_item($report, 'sec.process_label');
 t_true('process security attribute has provenance', $label === null || $label['source'] === '/proc/self/attr/current');
 $shadow = find_item($report, 'sec.shadow_readable');
 $passwd = find_item($report, 'sec.passwd_readable');
-t_true('passwd readability is informational', $passwd === null || $passwd['status'] === 'info');
-t_true('shadow readability stays distinct', $shadow !== null);
+if (DIRECTORY_SEPARATOR === '\\') {
+    // No /etc/passwd or /etc/shadow concept on Windows: readability must be
+    // Unknown there, never a definite No (and never Good via shadow).
+    t_true('passwd readability is Unknown on Windows', $passwd !== null && $passwd['status'] === 'unknown' && $passwd['value'] === null);
+    t_true('shadow readability is Unknown on Windows', $shadow !== null && $shadow['status'] === 'unknown' && $shadow['value'] === null);
+} else {
+    t_true('passwd readability is informational', $passwd === null || $passwd['status'] === 'info');
+    t_true('shadow unreadable is not presented as Good', $shadow === null || $shadow['status'] !== 'good' || ($shadow['value'] !== null && $shadow['value'] !== ''));
+}
 
 /* Privacy / masking */
 t_same('path masking is on by default', naab_t('ui.hidden_path'), naab_mask_path('/var/www/html/index.php'));
@@ -498,17 +518,17 @@ t_true('bare client protocol is not asserted as server version', $mysqlOnly['ver
 t_same('bare client protocol is kept separate', '15.1', $mysqlOnly['utility_version']);
 $systemd = naab_parse_software_output('systemctl', "systemd 252 (252-46.el9_6.8)\n+PAM +AUDIT\n");
 t_same('systemd version is parsed from the systemd banner', '252', $systemd['version']);
-$phpLife = naab_lifecycle_assess('php', '8.3.36');
+$phpLife = naab_lifecycle_assess('php', '8.3.36', '2026-12-01');
 t_same('PHP 8.3 is security-only', 'security', $phpLife['stage']);
 t_same('PHP 8.3 EOL date', '2027-12-31', $phpLife['eol']);
-$pyLife = naab_lifecycle_assess('python', '3.9.25');
+$pyLife = naab_lifecycle_assess('python', '3.9.25', '2026-12-01');
 t_same('Python 3.9 is upstream EOL', 'eol', $pyLife['stage']);
 t_same('Python lifecycle source', 'https://devguide.python.org/versions/', $pyLife['source']);
-$nodeLife = naab_lifecycle_assess('node', '16.20.2');
+$nodeLife = naab_lifecycle_assess('node', '16.20.2', '2026-12-01');
 t_same('Node.js 16 is upstream EOL', 'eol', $nodeLife['stage']);
 t_same('Node lifecycle source', 'https://nodejs.org/en/about/previous-releases', $nodeLife['source']);
-t_same('unknown lifecycle branch stays unknown', 'unknown', naab_lifecycle_assess('python', '9.9.9')['stage']);
-t_same('PHP 8.2 is outside full support', 'security', naab_lifecycle_assess('php', '8.2.29')['stage']);
+t_same('unknown lifecycle branch stays unknown', 'unknown', naab_lifecycle_assess('python', '9.9.9', '2026-12-01')['stage']);
+t_same('PHP 8.2 is outside full support', 'security', naab_lifecycle_assess('php', '8.2.29', '2026-12-01')['stage']);
 
 /* Software section semantics from synthetic probe records */
 function software_section(array $items, $probesEnabled = true)
@@ -630,12 +650,14 @@ $newKeys = [
     'storage.mount_point', 'net.request_host', 'hw.host_cores', 'desc.int_size',
     'desc.cpu_time_cumulative', 'desc.hsts_not_observable', 'env.none_container',
     'settings.sensitive_paths_warning', 'rec.perm_writable_risk',
-    'sec.apparmor_enabled', 'sec.apparmor_disabled', 'group.ext_empty',
-    'sw.litespeed', 'sw.reason.spawn_failed', 'ui.collector_failed', 'desc.collector_failed',
+    'sec.apparmor_enabled', 'sec.apparmor_disabled', 'sec.apparmor_present', 'group.ext_empty',
+    'sw.litespeed', 'sw.reason.spawn_failed', 'sw.reason.available', 'sw.reason.probe_budget_exhausted',
+    'ui.collector_failed', 'desc.collector_failed', 'ui.collector_errors',
+    'settings.err_password_changed_relogin',
 ];
 $dict = naab_dictionary();
 foreach ($newKeys as $key) {
-    t_true('translation present: ' . $key, isset($dict[$key][0]) && isset($dict[$key][1]) && $dict[$key][0] !== '' && $dict[$key][1] !== '');
+    t_true('translation present: ' . $key, isset($dict[$key]) && is_string($dict[$key]) && trim($dict[$key]) !== '');
 }
 
 /* Security & accuracy regression tests added in review */
@@ -678,11 +700,22 @@ $nullSections = [
     naab_build_overview($nullCtx), naab_build_hardware($nullCtx), naab_build_os($nullCtx),
     naab_build_memory($nullCtx), naab_build_storage($nullCtx), naab_build_network($nullCtx),
     naab_build_web($nullCtx), naab_build_php_runtime($nullCtx), naab_build_extensions($nullCtx),
+    naab_build_php_config($nullCtx),
     naab_build_software($nullCtx), naab_build_database($nullCtx), naab_build_cache($nullCtx),
     naab_build_security($nullCtx), naab_build_permissions($nullCtx), naab_build_datetime($nullCtx),
     naab_build_advanced($nullCtx),
 ];
-t_same('all builders tolerate null collector context', 16, count($nullSections));
+t_same('all 17 builders tolerate null collector context', 17, count($nullSections));
+$nullConfigItem = find_item(['sections' => [$nullSections[9]]], 'ini.memory_limit');
+$nullOverrideDetail = null;
+if ($nullConfigItem !== null) {
+    foreach ($nullConfigItem['details'] as $detail) {
+        if ($detail['label'] === 'ini.runtime_override') {
+            $nullOverrideDetail = $detail['value'];
+        }
+    }
+}
+t_true('null php_config context still builds from ini_get with unknown master', $nullConfigItem !== null && $nullOverrideDetail === naab_t('ui.unknown'));
 t_same('php_timezone matches date_default_timezone_get()', @date_default_timezone_get(), naab_collect_datetime()['php_timezone']);
 
 /* Second-pass accuracy regressions: DMI commas, unlimited bytes, OPcache states, interfaces */
@@ -754,6 +787,162 @@ t_same('naab_label supports fallback for unknown keys', 'CustomRuntime', naab_la
 t_same('print view does not nest <main> tags', 1, substr_count($htmlPrint, '<main'));
 $errHtml = naab_render_error_page('ui.access_denied', 'ui.csrf_error', 'nonce123', 403);
 t_same('error page renders footer brand once', 1, substr_count($errHtml, 'class="auth-foot"'));
+
+/* Fourth-pass audit regressions */
+t_same('error_reporting runtime matches error_reporting() (no @ suppression)', error_reporting(), naab_error_reporting_runtime());
+t_same('error_reporting -1 renders as E_ALL', 'E_ALL', naab_error_reporting_text(-1));
+t_same('error_reporting null stays null', null, naab_error_reporting_text(null));
+t_same('PHP 8.6 lifecycle is active in Dec 2026', 'good', naab_php_version_assessment('8.6.0', '2026-12-01')['status']);
+t_same('Python 3.15 lifecycle is known', 'active', naab_lifecycle_assess('python', '3.15.0', '2026-12-01')['stage']);
+t_same('Node 25 lifecycle is EOL in Dec 2026', 'eol', naab_lifecycle_assess('node', '25.9.0', '2026-12-01')['stage']);
+t_same('Node 26 lifecycle is active in Dec 2026', 'active', naab_lifecycle_assess('node', '26.0.0', '2026-12-01')['stage']);
+
+$deStderr = naab_ini_assess(['php_config' => ['directives' => ['display_errors' => ['global' => 'stderr', 'local' => 'stderr', 'access' => 7]]]], 'display_errors');
+t_same('display_errors=stderr is shown as stderr, not Off', 'stderr', $deStderr['display']);
+t_same('display_errors=stderr is informational', 'info', $deStderr['status']);
+$deStdout = naab_ini_assess(['php_config' => ['directives' => ['display_errors' => ['global' => 'stdout', 'local' => 'stdout', 'access' => 7]]]], 'display_errors');
+t_same('display_errors=stdout is shown as stdout, not Off', 'stdout', $deStdout['display']);
+t_same('display_errors=stdout is critical like On', 'critical', $deStdout['status']);
+$postZero = naab_ini_assess(['php_config' => ['directives' => ['post_max_size' => ['global' => '0', 'local' => '0', 'access' => 7]]]], 'post_max_size');
+t_same('post_max_size=0 is informational (unlimited)', 'info', $postZero['status']);
+t_same('post_max_size=0 displays as unlimited', naab_t('ui.unlimited') . ' (0)', $postZero['display']);
+t_same('INI byte values compare semantically (128M == 134217728)', true, naab_ini_values_equal('128M', '134217728', 'bytes', 'bytes_min'));
+t_same('IPv4-mapped IPv6 matches plain IPv4', true, naab_ip_in_cidr('::ffff:203.0.113.7', '203.0.113.7'));
+t_same('plain IPv4 matches mapped CIDR /120', true, naab_ip_in_cidr('203.0.113.7', '::ffff:203.0.113.0/120'));
+t_same('mapped IPv6 matches IPv4 CIDR', true, naab_ip_in_cidr('::ffff:203.0.113.7', '203.0.113.0/24'));
+t_same('session cookie path scopes to the script directory', '/tools/', (function () {
+    $saved = isset($_SERVER['SCRIPT_NAME']) ? $_SERVER['SCRIPT_NAME'] : null;
+    $_SERVER['SCRIPT_NAME'] = '/tools/naab-syscheck.php';
+    $path = naab_session_cookie_path();
+    if ($saved === null) { unset($_SERVER['SCRIPT_NAME']); } else { $_SERVER['SCRIPT_NAME'] = $saved; }
+    return $path;
+})());
+t_same('session cookie path falls back to root for unsafe script names', '/', (function () {
+    $saved = isset($_SERVER['SCRIPT_NAME']) ? $_SERVER['SCRIPT_NAME'] : null;
+    $_SERVER['SCRIPT_NAME'] = '/foo bar/x.php';
+    $path = naab_session_cookie_path();
+    if ($saved === null) { unset($_SERVER['SCRIPT_NAME']); } else { $_SERVER['SCRIPT_NAME'] = $saved; }
+    return $path;
+})());
+t_same('throttle key collapses IPv6 to /64', '20010db800010002/64', naab_throttle_ip_key('2001:db8:1:2::1'));
+t_same('throttle key unmaps IPv4-mapped IPv6', '203.0.113.7', naab_throttle_ip_key('::ffff:203.0.113.7'));
+t_same('throttle key expands compressed IPv6 zeros', '20010db800000000/64', naab_throttle_ip_key('2001:db8::1'));
+t_same('throttle key is case-insensitive for IPv6', '20010db800000000/64', naab_throttle_ip_key('2001:DB8::1'));
+
+$savedRemote = isset($_SERVER['REMOTE_ADDR']) ? $_SERVER['REMOTE_ADDR'] : null;
+$savedXff = isset($_SERVER['HTTP_X_FORWARDED_FOR']) ? $_SERVER['HTTP_X_FORWARDED_FOR'] : null;
+$_SERVER['REMOTE_ADDR'] = '10.0.0.1';
+$_SERVER['HTTP_X_FORWARDED_FOR'] = 'unknown, 10.0.0.1';
+t_same('invalid XFF hop yields unknown client, not the proxy', '', naab_client_ip_from_list(['10.0.0.0/24']));
+$_SERVER['HTTP_X_FORWARDED_FOR'] = '203.0.113.9, 10.0.0.1';
+t_same('well-formed XFF resolves the client', '203.0.113.9', naab_client_ip_from_list(['10.0.0.0/24']));
+if ($savedRemote === null) { unset($_SERVER['REMOTE_ADDR']); } else { $_SERVER['REMOTE_ADDR'] = $savedRemote; }
+if ($savedXff === null) { unset($_SERVER['HTTP_X_FORWARDED_FOR']); } else { $_SERVER['HTTP_X_FORWARDED_FOR'] = $savedXff; }
+
+$apacheTimeoutSec = software_section(['apache' => ['binary' => '/usr/sbin/httpd', 'version' => '2.4.62', 'version_source' => 'request_metadata', 'product' => 'Apache HTTP Server', 'utility_version' => null, 'version_kind' => 'server_banner', 'probe' => ['ran' => true, 'reason' => 'timeout', 'exit' => null, 'timed_out' => true, 'banner' => null], 'metadata_only' => true, 'request_metadata' => 'Apache/2.4.62']]);
+t_same('metadata version after failed probe is not Good', 'info', find_item($apacheTimeoutSec, 'sw.apache')['status']);
+$pyUnknownSec = software_section(['python3' => ['binary' => '/usr/bin/python3', 'version' => '3.99.0', 'version_source' => 'command', 'product' => null, 'utility_version' => null, 'version_kind' => null, 'probe' => ['ran' => true, 'reason' => 'ok', 'exit' => 0, 'timed_out' => false, 'banner' => 'Python 3.99.0'], 'metadata_only' => false, 'request_metadata' => null]]);
+t_same('lifecycle-unknown software version is not Good', 'info', find_item($pyUnknownSec, 'sw.python3')['status']);
+
+$opAbsentSec = naab_build_cache(['cache' => [
+    'opcache' => ['enabled' => true, 'restricted' => true],
+    'opcache_loaded' => false,
+    'apcu' => ['enabled' => false, 'available' => false, 'version' => null],
+    'realpath' => ['enabled' => false],
+]]);
+t_same('OPcache absent extension is informational even if ini says on', 'info', find_item(['sections' => [$opAbsentSec]], 'cache.opcache_available')['status']);
+t_same('APCu absent extension is not reported as Off', 'not_available', find_item(['sections' => [$opAbsentSec]], 'cache.apcu_enabled')['availability']);
+
+$permSec = naab_build_permissions(['permissions' => [
+    'process_user' => 'www-data', 'process_user_source' => 'posix',
+    'paths' => ['upload_tmp' => ['available' => true, 'risk' => false, 'readable' => true, 'writable' => false, 'executable' => true, 'effective_access' => 'read', 'type' => 'dir', 'path' => '/tmp/up', 'owner' => 'www-data', 'group' => 'www-data', 'mode' => '0755', 'mount' => ['mount' => null], 'upload_configured' => true]],
+]]);
+t_same('read-only upload_tmp is a warning, not Good', 'warning', find_item(['sections' => [$permSec]], 'perm.upload_tmp')['status']);
+
+$chronySec = naab_build_datetime(['datetime' => [
+    'php_time' => '2026-12-01 00:00:00', 'utc' => '2026-12-01 00:00:00', 'offset' => '+00:00', 'dst' => false,
+    'php_timezone' => 'UTC', 'os_timezone' => null,
+    'ntp' => ['synced' => null, 'provider' => 'chrony', 'reason' => 'chrony_tracking_unreadable', 'chrony_tracking' => 'Reference ID : 00000000', 'chrony_synced' => null, 'chrony_binary' => '/usr/bin/chronyc', 'chrony_conf' => true, 'chrony_query_failed' => false, 'timesyncd_conf' => false, 'marker_synced' => null, 'ntp_conf' => false, 'clocksource' => null],
+]]);
+t_same('unparseable chrony tracking is Unknown, not not-synchronized', 'unknown', find_item(['sections' => [$chronySec]], 'time.chrony')['status']);
+
+if (function_exists('net_get_interfaces') && @net_get_interfaces()) {
+    $mtuOk = true;
+    foreach (naab_collect_network()['interfaces'] as $iface) {
+        if ($iface['mtu'] !== null && $iface['mtu'] >= 2147483648) {
+            $mtuOk = false;
+        }
+    }
+    t_true('no interface MTU sentinel values are displayed', $mtuOk);
+}
+if (DIRECTORY_SEPARATOR === '\\') {
+    t_same('Windows file mode is unknown, not fabricated 0666', null, naab_file_mode(__FILE__));
+    t_same('Windows owner/group are unknown, not fabricated UID 0', [null, null], naab_file_owner_group(__FILE__));
+}
+/* Helper accuracy regressions (sizes, bools, durations, trust-all, summarizer) */
+t_same('parse_bytes canonical values', 134217728, naab_parse_bytes('128M'));
+t_same('parse_bytes overflow is refused, not wrapped', null, naab_parse_bytes('999999P'));
+t_same('parse_bytes negative other than -1 is refused', null, naab_parse_bytes('-2M'));
+t_same('parse_bytes -1 stays unlimited sentinel', -1, naab_parse_bytes('-1'));
+t_same('ini_bool numeric level is on', true, naab_ini_bool('5'));
+t_same('ini_bool zero is off', false, naab_ini_bool('0'));
+t_true('duration keeps minutes beside days', strpos((string) naab_fmt_duration(90061), '1 ' . naab_t('unit.minute')) !== false, (string) naab_fmt_duration(90061));
+t_true('trust-all /00 spelling rejected', naab_is_trust_all_cidr('0.0.0.0/00'));
+t_true('trust-all ::/0 rejected', naab_is_trust_all_cidr('::/0'));
+t_true('trust-all mapped /96 rejected', naab_is_trust_all_cidr('::ffff:0.0.0.0/96'));
+t_same('ordinary proxy range kept', false, naab_is_trust_all_cidr('10.0.0.0/8'));
+t_same('sanitize drops only trust-all ranges', ['10.0.0.1'], naab_sanitize_trusted_proxies(['0.0.0.0/0', '10.0.0.1']));
+$savedRemote2 = isset($_SERVER['REMOTE_ADDR']) ? $_SERVER['REMOTE_ADDR'] : null;
+$savedXff2 = isset($_SERVER['HTTP_X_FORWARDED_FOR']) ? $_SERVER['HTTP_X_FORWARDED_FOR'] : null;
+$_SERVER['REMOTE_ADDR'] = '192.0.2.10';
+$_SERVER['HTTP_X_FORWARDED_FOR'] = '198.51.100.7';
+t_same('trust-all proxy never consumes XFF', '192.0.2.10', naab_client_ip_from_list(['0.0.0.0/0']));
+if ($savedRemote2 === null) { unset($_SERVER['REMOTE_ADDR']); } else { $_SERVER['REMOTE_ADDR'] = $savedRemote2; }
+if ($savedXff2 === null) { unset($_SERVER['HTTP_X_FORWARDED_FOR']); } else { $_SERVER['HTTP_X_FORWARDED_FOR'] = $savedXff2; }
+$dupSummary = naab_summarize_sections([['groups' => [['items' => [
+    ['id' => 'dup.id', 'status' => 'warning', 'counted' => true],
+    ['id' => 'dup.id', 'status' => 'warning', 'counted' => true],
+    ['id' => 'other.id', 'status' => 'good', 'counted' => true],
+]]]]]);
+t_same('summarizer counts a duplicate ID once (total)', 2, $dupSummary['total']);
+t_same('summarizer counts a duplicate ID once (warning)', 1, $dupSummary['warning']);
+t_same('summarizer unique_checks matches deduped total', 2, $dupSummary['unique_checks']);
+t_same('summarizer unique_findings dedupes', 1, $dupSummary['unique_findings']);
+t_true('puzzle icon is a real glyph, not the fallback', naab_icon('puzzle') !== naab_icon('definitely_missing_icon_xyz'));
+
+/* Built artifact must be exactly the src/ concatenation (no stale build) */
+$srcManifest = ['00_header.php', '01_config.php', '02_core.php', '02_storage.php', '03_collectors_system.php', '03_i18n.php', '03_lifecycle.php', '04_collectors_php.php', '05_report_core.php', '06_report_php.php', '06b_css.php', '07_render.php', '08_js.php'];
+$expectedBuilt = "<?php\n";
+$srcOk = true;
+foreach ($srcManifest as $partName) {
+    $chunk = @file_get_contents(__DIR__ . '/../src/' . $partName);
+    if ($chunk === false) {
+        $srcOk = false;
+        break;
+    }
+    $stripped = preg_replace('/^\s*<\?php\s*/', '', $chunk, 1);
+    $stripped = str_replace("\r\n", "\n", $stripped);
+    $stripped = str_replace("\r", "\n", $stripped);
+    $expectedBuilt .= rtrim($stripped) . "\n\n";
+}
+t_true('src/ parts are readable for the sync check', $srcOk);
+if ($srcOk) {
+    t_same('built file matches src/ concatenation (run php build.php)', hash('sha256', $expectedBuilt), hash('sha256', file_get_contents(__DIR__ . '/../naab-syscheck.php')));
+}
+
+$readmeText = @file_get_contents(__DIR__ . '/../README.md');
+$builtFile = __DIR__ . '/../naab-syscheck.php';
+t_true('README version badge matches the version constant', is_string($readmeText) && strpos($readmeText, 'version-' . NAAB_SYSCHECK_VERSION . '-') !== false);
+t_true('README Version line matches the version constant', is_string($readmeText) && strpos($readmeText, 'Version: **' . NAAB_SYSCHECK_VERSION . '**') !== false);
+t_true('README example app_version matches the version constant', is_string($readmeText) && strpos($readmeText, '"app_version": "' . NAAB_SYSCHECK_VERSION . '"') !== false);
+$headerSrc = @file_get_contents(__DIR__ . '/../src/00_header.php');
+t_true('file header version matches the version constant', is_string($headerSrc) && strpos($headerSrc, 'v' . NAAB_SYSCHECK_VERSION) !== false);
+if (!is_string($readmeText) || !preg_match('/Release size: \*\*([\d,]+) bytes\*\*/', $readmeText, $mSize) || !preg_match('/SHA-256: \*\*`([0-9a-f]{64})`\*\*/', $readmeText, $mSha)) {
+    t_fail('README release size/SHA-256 pin is present and well-formed');
+} else {
+    t_same('README release size matches the built file', (int) str_replace(',', '', $mSize[1]), filesize($builtFile));
+    t_same('README SHA-256 matches the built file', $mSha[1], hash('sha256', file_get_contents($builtFile)));
+}
 
 echo "\nRESULT: $pass passed, $fail failed\n";
 if ($fail > 0) {

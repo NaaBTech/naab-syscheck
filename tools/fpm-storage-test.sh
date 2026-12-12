@@ -7,8 +7,9 @@
 # situation. Verifies storage discovery, permissions, persistence across
 # requests/workers, CLI vs web context, symlink rejection and concurrency.
 #
-# Requirements: Linux, root, curl, tar, chroot, network access to
-# dl-cdn.alpinelinux.org (first run only).
+# Requirements: Linux (GNU coreutils + util-linux chroot with --userspec),
+# root, curl, tar, ss (iproute2), network access to dl-cdn.alpinelinux.org
+# (first run only).
 # Usage: sudo bash tools/fpm-storage-test.sh [path-to-naab-syscheck.php]
 
 set -u
@@ -36,20 +37,33 @@ csrf_from() { grep -o 'name="csrf" value="[^"]*"' "$1" | head -1 | sed 's/.*valu
 echo "== 0. Build Alpine chroot with php84-fpm + nginx =="
 if [ ! -x "$R/usr/sbin/php-fpm84" ] || [ ! -x "$R/usr/sbin/nginx" ]; then
   mkdir -p "$R"
-  f=$(curl -fsSL https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/x86_64/ \
-      | grep -o 'alpine-minirootfs-3\.22\.[0-9]*-x86_64\.tar\.gz' | sort -V | tail -1)
-  [ -n "$f" ] || { echo "cannot find Alpine rootfs" >&2; exit 2; }
-  curl -fsSL -o /tmp/alpine.tgz "https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/x86_64/$f"
-  tar -xzf /tmp/alpine.tgz -C "$R"
+  # Pinned minirootfs version + SHA-256 (published checksum for 3.22.8,
+  # verified 2026-12-10); never execute an unpinned "latest" download as root.
+  f="alpine-minirootfs-3.22.8-x86_64.tar.gz"
+  expected_sha256="2d7f46af9b7e86ad64ebeba3fe9b75b62dd5b259e708afb2ab21268f627696e5"
+  command -v sha256sum >/dev/null 2>&1 || { echo "sha256sum is required to verify the Alpine rootfs" >&2; exit 2; }
+  ALPINE_TGZ="$(mktemp)"
+  trap 'rm -f "$ALPINE_TGZ"' EXIT
+  curl -fsSL -o "$ALPINE_TGZ" "https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/x86_64/$f"
+  actual_sha256=$(sha256sum "$ALPINE_TGZ" | awk '{print $1}')
+  [ "$actual_sha256" = "$expected_sha256" ] || { echo "Alpine rootfs SHA-256 mismatch" >&2; exit 2; }
+  tar -xzf "$ALPINE_TGZ" -C "$R"
   cp /etc/resolv.conf "$R/etc/resolv.conf"
-  chroot "$R" /bin/sh -c 'apk add --no-cache php84 php84-fpm php84-session nginx curl' >/dev/null 2>&1 \
-    || { echo "apk add failed" >&2; exit 2; }
+  if ! chroot "$R" /bin/sh -c 'apk add --no-cache php84 php84-fpm php84-session nginx curl'; then
+    echo "apk add failed" >&2
+    exit 2
+  fi
 fi
 PHPV=$(chroot "$R" /usr/bin/php84 -r 'echo PHP_VERSION;')
 FPMV=$(chroot "$R" /usr/sbin/php-fpm84 -v 2>&1 | head -1)
 NGINXV=$(chroot "$R" /usr/sbin/nginx -v 2>&1 | head -1)
 echo "php: $PHPV | $FPMV | $NGINXV"
-ok "chroot ready (PHP $PHPV, php-fpm, nginx)"
+if [ -n "$PHPV" ] && [ -n "$FPMV" ] && [ -n "$NGINXV" ]; then
+  ok "chroot ready (PHP $PHPV, php-fpm, nginx)"
+else
+  bad "chroot binaries did not run (wrong-arch rootfs on this host?)"
+  exit 2
+fi
 
 # Service account with a home directory it cannot write to.
 chroot "$R" /bin/sh -c "
@@ -115,14 +129,22 @@ EOF
 FPM_PID=""
 NGINX_PID=""
 start_stack() {
+  # Never let a leftover stack satisfy readiness for a new case: stop any
+  # previous listeners first and verify OUR pids are the ones answering.
+  stop_stack >/dev/null 2>&1 || true
   write_configs "$1" "$2"
-  : > "$R/tmp/fpm.log"; : > "$R/tmp/php-error.log"; : > "$R/tmp/nginx-error.log"
+  # Append (do not truncate): the final case asserts the whole run's logs
+  # are warning-free, so earlier cases must not be erased here.
+  : >> "$R/tmp/fpm.log"; : >> "$R/tmp/php-error.log"; : >> "$R/tmp/nginx-error.log"
   chroot "$R" /usr/sbin/php-fpm84 -F -y /tmp/naab-fpm.conf >/dev/null 2>&1 &
   FPM_PID=$!
   chroot "$R" /usr/sbin/nginx -c /etc/nginx/naab.conf -g 'daemon off;' >/dev/null 2>&1 &
   NGINX_PID=$!
   for i in $(seq 1 60); do
-    if curl -s -o /dev/null "$BASE/naab-syscheck.php"; then return 0; fi
+    kill -0 "$FPM_PID" 2>/dev/null || break
+    kill -0 "$NGINX_PID" 2>/dev/null || break
+    http_code=$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' "$BASE/naab-syscheck.php" || true)
+    if [ -n "$http_code" ] && [ "$http_code" != "000" ]; then return 0; fi
     sleep 0.25
   done
   echo "stack did not start"
@@ -130,8 +152,20 @@ start_stack() {
   return 1
 }
 stop_stack() {
-  [ -n "$NGINX_PID" ] && { kill "$NGINX_PID" 2>/dev/null; wait "$NGINX_PID" 2>/dev/null; NGINX_PID=""; }
-  [ -n "$FPM_PID" ] && { kill "$FPM_PID" 2>/dev/null; wait "$FPM_PID" 2>/dev/null; FPM_PID=""; }
+  # TERM first with a bounded wait, then KILL: a wedged worker must never
+  # block the test (or keep answering readiness probes) forever.
+  for pidvar in NGINX_PID FPM_PID; do
+    pid="${!pidvar}"
+    [ -n "$pid" ] || continue
+    kill "$pid" 2>/dev/null || true
+    for i in $(seq 1 20); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.25
+    done
+    kill -9 "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    eval "$pidvar=\"\""
+  done
   # Wait for both FastCGI and HTTP listeners to disappear so the next case
   # cannot be served by a process left over from the previous one.
   for i in $(seq 1 40); do
@@ -149,9 +183,14 @@ stop_stack() {
 store_dirs() { find "$R/tmp" "$R/usr/share/httpd" "$R/home/naabtest" -maxdepth 2 -type d -name '.naab-syscheck' 2>/dev/null; }
 install_dirs() { find "$R/tmp" "$R/usr/share/httpd" "$R/home/naabtest" -maxdepth 3 -type d -path '*/.naab-syscheck/*' 2>/dev/null; }
 
-trap 'stop_stack' EXIT
-
 WORK=$(mktemp -d)
+cleanup_all() {
+  stop_stack
+  [ -n "${ALPINE_TGZ:-}" ] && rm -f "$ALPINE_TGZ"
+  case "${WORK:-}" in /tmp/tmp.*) rm -rf "$WORK" ;; esac
+}
+trap cleanup_all EXIT
+
 JAR="$WORK/jar"
 HDR="$WORK/hdr"
 BODY="$WORK/body"
@@ -169,9 +208,15 @@ case "$DIR" in
   "$R"/tmp/.naab-syscheck/*) ok "storage fell back to the system temporary directory" ;;
   *) bad "unexpected storage location: $DIR" ;;
 esac
-[ "$(stat -c '%a' "$DIR")" = "700" ] && ok "install directory mode is 0700" || bad "install directory mode $(stat -c '%a' "$DIR")"
+case "$(stat -c '%a' "$DIR")" in
+  700|2700) ok "install directory mode is 0700 (setgid-inherited 2700 accepted)" ;;
+  *) bad "install directory mode $(stat -c '%a' "$DIR")" ;;
+esac
 [ "$(stat -c '%u' "$DIR")" = "$UID_TEST" ] && ok "install directory owned by the PHP-FPM user" || bad "owner $(stat -c '%u' "$DIR")"
-[ "$(stat -c '%a' "$R/tmp/.naab-syscheck")" = "700" ] && ok "application container directory is 0700" || bad "container mode $(stat -c '%a' "$R/tmp/.naab-syscheck")"
+case "$(stat -c '%a' "$R/tmp/.naab-syscheck")" in
+  700|2700) ok "application container directory is 0700" ;;
+  *) bad "container mode $(stat -c '%a' "$R/tmp/.naab-syscheck")" ;;
+esac
 
 CSRF=$(csrf_from "$BODY")
 code=$(curl -sS -c "$JAR" -b "$JAR" -D "$HDR" -o "$BODY" -w '%{http_code}' -X POST \
@@ -216,18 +261,36 @@ PAR=()
 for i in 1 2 3 4 5 6 7 8; do curl -sS -o /dev/null "$BASE/naab-syscheck.php" & PAR+=($!); done
 for p in "${PAR[@]}"; do wait "$p"; done
 [ "$(install_dirs | grep -c .)" = "1" ] && ok "parallel requests share one directory" || bad "parallel requests created extra directories"
-CSRF=$(curl -sS -c "$JAR" -b "$JAR" "$BASE/naab-syscheck.php?view=settings" | grep -o 'name="csrf" value="[^"]*"' | head -1 | sed 's/.*value="//;s/"$//')
+# True lock contention needs DISTINCT sessions per worker (a shared
+# PHPSESSID would just serialize on the session lock and never reach the
+# state-file lock). Each worker logs in with its own jar, then writes
+# settings; every status is captured and asserted, so a silently failing
+# POST can no longer hide behind the untouched state file.
+par_worker() {
+  local i="$1" jar="$WORK/jar-par-$i" page="$WORK/par-page-$i" token login_code save_code
+  curl -sS -c "$jar" -b "$jar" -o "$page" "$BASE/naab-syscheck.php"
+  token=$(printf '%s' "$(grep -o 'name="csrf" value="[^"]*"' "$page" | head -1 | sed 's/.*value="//;s/"$//')")
+  login_code=$(curl -sS -c "$jar" -b "$jar" -o /dev/null -w '%{http_code}' -X POST \
+    --data-urlencode "action=login" --data-urlencode "csrf=$token" \
+    --data-urlencode "password=$PW" "$BASE/naab-syscheck.php?action=login")
+  curl -sS -c "$jar" -b "$jar" -o "$page" "$BASE/naab-syscheck.php?view=settings"
+  token=$(printf '%s' "$(grep -o 'name="csrf" value="[^"]*"' "$page" | head -1 | sed 's/.*value="//;s/"$//')")
+  save_code=$(curl -sS -c "$jar" -b "$jar" -o /dev/null -w '%{http_code}' -X POST \
+    --data-urlencode "action=save_settings" --data-urlencode "csrf=$token" \
+    --data-urlencode "allowed_ips=" --data-urlencode "trusted_proxies=" \
+    --data-urlencode "session_idle_timeout=1800" \
+    "$BASE/naab-syscheck.php?action=save_settings")
+  echo "$login_code $save_code" > "$WORK/par-$i.code"
+}
 PAR=()
-for i in 1 2 3 4; do
-  curl -sS -o /dev/null -b "$JAR" -c "$JAR" -X POST \
-    --data-urlencode "action=save_settings" --data-urlencode "csrf=$CSRF" \
-    --data-urlencode "language=en" --data-urlencode "allowed_ips=" --data-urlencode "trusted_proxies=" \
-    --data-urlencode "session_idle_timeout=1800" --data-urlencode "login_max_attempts=5" \
-    --data-urlencode "login_lockout_seconds=300" \
-    "$BASE/naab-syscheck.php?action=save_settings" &
-  PAR+=($!)
-done
+for i in 1 2 3 4; do par_worker "$i" & PAR+=($!); done
 for p in "${PAR[@]}"; do wait "$p"; done
+par_ok=1
+for i in 1 2 3 4; do
+  read -r login_code save_code < "$WORK/par-$i.code" 2>/dev/null || { par_ok=0; continue; }
+  { [ "$login_code" = "303" ] && [ "$save_code" = "303" ]; } || par_ok=0
+done
+[ "$par_ok" = "1" ] && ok "concurrent per-worker logins and settings writes all succeeded (303)" || bad "concurrent workers reported failures: $(cat "$WORK"/par-*.code 2>/dev/null | tr '\n' ' ')"
 chroot "$R" /usr/bin/php84 -r '$s=json_decode(file_get_contents($argv[1]),true); exit(is_array($s) && isset($s["password_hash"]) ? 0 : 1);' "${DIR#$R}/state.json" \
   && ok "state stays valid JSON after concurrent writes" || bad "state corrupted by concurrent writes"
 

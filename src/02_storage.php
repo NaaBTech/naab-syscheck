@@ -45,18 +45,79 @@ final class NaabStore
             return false;
         }
 
-        $docRoot = self::documentRoot();
-        $candidates = self::candidateBases($docRoot);
+        if (defined('NAAB_SYSCHECK_DATA_DIR')) {
+            $pinValue = constant('NAAB_SYSCHECK_DATA_DIR');
+            $pinIsAbsolute = is_string($pinValue) && trim($pinValue) !== ''
+                && ($pinValue[0] === '/' || $pinValue[0] === '\\' || preg_match('/^[A-Za-z]:[\\\\\/]/', $pinValue) === 1);
+            if (!$pinIsAbsolute) {
+                // A defined-but-invalid pin (empty, non-string, relative)
+                // must fail closed, never silently fall through to HOME/tmp
+                // and split the installation across backends.
+                self::$error = 'pinned_invalid';
+                self::$candidates = [[
+                    'path'   => '(invalid NAAB_SYSCHECK_DATA_DIR)',
+                    'kind'   => 'persistent',
+                    'source' => 'configured (NAAB_SYSCHECK_DATA_DIR)',
+                    'result' => 'pinned_invalid',
+                ]];
+                return false;
+            }
+        }
+
+        try {
+            $docRoot = self::documentRoot();
+            $candidates = self::candidateBases($docRoot);
+        } catch (Throwable $e) {
+            // e.g. realpath()/is_dir() disabled by the host: fail closed
+            // with a storage diagnostic instead of propagating an Error.
+            self::$error = 'storage_error';
+            self::$candidates = [];
+            return false;
+        }
         $report = [];
         if (!$candidates) {
             self::$error = 'home_not_found';
             self::$candidates = $report;
             return false;
         }
+        // Without a real document root a web SAPI cannot prove any candidate
+        // is outside the web root, so fail closed instead of guessing from
+        // the script directory (which may be nested inside the real root).
+        if ($docRoot === null && PHP_SAPI !== 'cli' && PHP_SAPI !== 'cli-server') {
+            self::$error = 'document_root_unavailable';
+            foreach ($candidates as $candidate) {
+                $report[] = [
+                    'path'   => $candidate['path'],
+                    'kind'   => $candidate['kind'],
+                    'source' => $candidate['source'],
+                    'result' => 'document_root_unavailable',
+                ];
+            }
+            self::$candidates = $report;
+            return false;
+        }
 
+        $expectedKey = self::installKey();
+        $skippedWithState = false;
         foreach ($candidates as $candidate) {
             $reason = null;
-            $result = self::prepare($candidate['path'], $docRoot, $reason);
+            try {
+                if (!empty($candidate['pinned']) && function_exists('mkdir') && !@is_dir($candidate['path'])) {
+                    // A pinned directory that does not exist yet is created
+                    // (and then validated exactly like any other candidate)
+                    // instead of silently falling through to a home/temp
+                    // location the administrator explicitly did not pin.
+                    @mkdir($candidate['path'], 0700, true);
+                    if (function_exists('clearstatcache')) {
+                        clearstatcache(true, $candidate['path']);
+                    }
+                }
+                $result = self::prepare($candidate['path'], $docRoot, $reason);
+            } catch (Throwable $e) {
+                // e.g. a required filesystem function is disabled.
+                $result = null;
+                $reason = 'storage_error';
+            }
             $report[] = [
                 'path'   => $candidate['path'],
                 'kind'   => $candidate['kind'],
@@ -64,6 +125,15 @@ final class NaabStore
                 'result' => $result !== null ? 'selected' : $reason,
             ];
             if ($result !== null) {
+                // If a higher-priority (preferred) backend already holds an
+                // installation but failed preparation this request, silently
+                // falling through to a backend without state would resurrect
+                // unauthenticated first-run setup. Fail closed instead.
+                if ($skippedWithState && !self::stateFileExistsAt($candidate['path'], $expectedKey)) {
+                    self::$error = 'backend_changed';
+                    self::$candidates = $report;
+                    return false;
+                }
                 self::$base = $result['base'];
                 self::$dir = $result['dir'];
                 self::$kind = $candidate['kind'];
@@ -74,7 +144,18 @@ final class NaabStore
                 self::$error = null;
                 return true;
             }
+            if (!empty($candidate['pinned'])) {
+                // An explicitly pinned location that cannot be prepared is
+                // fatal: silently using another backend would split the
+                // installation across directories with different passwords.
+                self::$error = $reason;
+                self::$candidates = $report;
+                return false;
+            }
             self::$error = $reason;
+            if (!$skippedWithState && self::stateFileExistsAt($candidate['path'], $expectedKey)) {
+                $skippedWithState = true;
+            }
         }
 
         self::$candidates = $report;
@@ -104,12 +185,6 @@ final class NaabStore
     public static function isTemporary()
     {
         return self::kind() === 'temporary';
-    }
-
-    /** Where the selected backend came from, for diagnostics and notices. */
-    public static function source()
-    {
-        return self::init() ? self::$source : null;
     }
 
     public static function error()
@@ -148,8 +223,8 @@ final class NaabStore
             'dir'            => $ok ? self::$dir : null,
             'kind'           => $ok ? self::$kind : null,
             'source'         => $ok ? self::$source : null,
-            'mode'           => $ok ? self::fileMode(self::$dir) : null,
-            'outside_root'   => $ok ? !self::isWithin(self::$dir, self::documentRoot()) : null,
+            'mode'           => $ok && DIRECTORY_SEPARATOR !== '\\' ? self::fileMode(self::$dir) : null,
+            'outside_root'   => $ok ? !self::isWithin(self::$dir, self::exclusionRoot(self::documentRoot())) : null,
             'candidates'     => (array) self::$candidates,
         ];
     }
@@ -175,7 +250,7 @@ final class NaabStore
         self::$state = null;
 
         $path = self::$dir . DIRECTORY_SEPARATOR . 'state.json';
-        if (!@is_file($path)) {
+        if (!function_exists('is_file') || !@is_file($path)) {
             return null;
         }
         $raw = self::readLocked($path);
@@ -183,7 +258,11 @@ final class NaabStore
             self::$error = 'state_unreadable';
             return null;
         }
-        $data = json_decode($raw, true);
+        if (!function_exists('json_decode')) {
+            self::$error = 'state_corrupt';
+            return null;
+        }
+        $data = @json_decode($raw, true);
         if (!is_array($data)) {
             self::$error = 'state_corrupt';
             return null;
@@ -201,7 +280,49 @@ final class NaabStore
         if (!self::init()) {
             return false;
         }
-        return @is_file(self::$dir . DIRECTORY_SEPARATOR . 'state.json');
+        return function_exists('is_file') && @is_file(self::$dir . DIRECTORY_SEPARATOR . 'state.json');
+    }
+
+    /** Cheap existence probe for a candidate base without preparing it. */
+    private static function stateFileExistsAt($base, $key)
+    {
+        if (!is_string($base) || $base === '' || !function_exists('is_file')) {
+            return false;
+        }
+        $baseTrimmed = rtrim($base, '/\\');
+        $primary = $baseTrimmed . DIRECTORY_SEPARATOR . '.naab-syscheck' . DIRECTORY_SEPARATOR
+            . $key . DIRECTORY_SEPARATOR . 'state.json';
+        if (@is_file($primary)) {
+            return true;
+        }
+        // Alternate (anti-squatting) layout: key-suffixed container.
+        $alternate = $baseTrimmed . DIRECTORY_SEPARATOR . '.naab-syscheck-' . $key . DIRECTORY_SEPARATOR . 'state.json';
+        return @is_file($alternate);
+    }
+
+    /** Symlink check tolerant of a disabled is_link(). */
+    private static function isLinkPath($path)
+    {
+        if (function_exists('is_link')) {
+            return @is_link($path);
+        }
+        if (function_exists('lstat')) {
+            $st = @lstat($path);
+            return is_array($st) && (($st['mode'] & 0120000) === 0120000);
+        }
+        return false;
+    }
+
+    /** Effective UID from POSIX when observable (avoids a write probe). */
+    private static function expectedUid()
+    {
+        if (function_exists('posix_geteuid')) {
+            $uid = @posix_geteuid();
+            if (is_int($uid)) {
+                return $uid;
+            }
+        }
+        return null;
     }
 
     public static function passwordHash()
@@ -310,7 +431,10 @@ final class NaabStore
 
     public static function fileMode($path)
     {
-        if (!@file_exists($path)) {
+        if (!is_string($path) || $path === '' || DIRECTORY_SEPARATOR === '\\') {
+            return null;
+        }
+        if (!function_exists('file_exists') || !function_exists('fileperms') || !@file_exists($path)) {
             return null;
         }
         $perms = @fileperms($path);
@@ -325,12 +449,7 @@ final class NaabStore
         if (!self::init()) {
             return false;
         }
-        return !self::isWithin(self::$dir, self::documentRoot());
-    }
-
-    public static function stateFilePath()
-    {
-        return self::dir() !== null ? self::$dir . DIRECTORY_SEPARATOR . 'state.json' : null;
+        return !self::isWithin(self::$dir, self::exclusionRoot(self::documentRoot()));
     }
 
     /* ---------------------------------------------------------------------
@@ -355,8 +474,34 @@ final class NaabStore
         if (!is_string($hash) || strlen($hash) < 20) {
             return false;
         }
-        $info = password_get_info($hash);
-        return isset($info['algoName']) && $info['algoName'] !== 'unknown';
+        if (function_exists('password_get_info')) {
+            $info = @password_get_info($hash);
+            return isset($info['algoName']) && $info['algoName'] !== 'unknown';
+        }
+        return (bool) preg_match('/^\$(2y|2a|2b|argon2i|argon2id)\$/', $hash);
+    }
+
+    /**
+     * Deterministic installation key from the canonical script path.
+     * realpath() collapses symlinked/relative spellings of the same file;
+     * on Windows the path is also lower-cased because the filesystem is
+     * case-insensitive, so one deployment cannot split into two installs
+     * (two passwords) through a differently-cased access path.
+     */
+    public static function installKey()
+    {
+        $file = __FILE__;
+        if (function_exists('realpath')) {
+            $real = @realpath($file);
+            if (is_string($real) && $real !== '') {
+                $file = $real;
+            }
+        }
+        $file = str_replace('\\', '/', $file);
+        if (DIRECTORY_SEPARATOR === '\\') {
+            $file = strtolower($file);
+        }
+        return substr(hash('sha256', $file), 0, 16);
     }
 
     /**
@@ -366,6 +511,7 @@ final class NaabStore
      */
     private static function prepare($base, $docRoot, &$reason)
     {
+        $excludeRoot = self::exclusionRoot($docRoot);
         $baseReal = @realpath($base);
         if ($baseReal === false || !@is_dir($baseReal)) {
             $reason = 'not_a_directory';
@@ -375,13 +521,46 @@ final class NaabStore
             $reason = 'not_writable';
             return null;
         }
-        if (self::isWithin($baseReal, $docRoot)) {
+        if (self::isWithin($baseReal, $excludeRoot)) {
             $reason = 'inside_web_root';
             return null;
         }
 
-        $candidate = rtrim($baseReal, '/\\') . DIRECTORY_SEPARATOR . '.naab-syscheck';
-        if (@is_link($candidate)) {
+        $key = self::installKey();
+        $containerName = '.naab-syscheck';
+        $installIsContainer = false;
+        $primaryContainer = rtrim($baseReal, '/\\') . DIRECTORY_SEPARATOR . '.naab-syscheck';
+        $primaryUnusable = false;
+        if (self::isLinkPath($primaryContainer)) {
+            $primaryUnusable = true;
+        } elseif (function_exists('file_exists') && @file_exists($primaryContainer) && !@is_dir($primaryContainer)) {
+            $primaryUnusable = true;
+        } elseif (@is_dir($primaryContainer)) {
+            $expectedUidEarly = self::expectedUid();
+            if ($expectedUidEarly !== null && !self::sameOwner($primaryContainer, $expectedUidEarly)) {
+                $primaryUnusable = true;
+            } elseif (function_exists('is_writable') && !@is_writable($primaryContainer)) {
+                $primaryUnusable = true;
+            } elseif (!self::permissionsPrivate($primaryContainer, true)) {
+                @chmod($primaryContainer, 0700);
+                clearstatcache(true, $primaryContainer);
+                if (!self::permissionsPrivate($primaryContainer, true)) {
+                    $primaryUnusable = true;
+                }
+            }
+        }
+        if ($primaryUnusable) {
+            // Another local user pre-created the shared container name in a
+            // world-writable base (classic /tmp squatting). Fall back to the
+            // key-suffixed sibling container instead of failing closed
+            // outright. The primary layout is always preferred when usable,
+            // so existing installations never move.
+            $containerName = '.naab-syscheck-' . $key;
+            $installIsContainer = true;
+        }
+
+        $candidate = rtrim($baseReal, '/\\') . DIRECTORY_SEPARATOR . $containerName;
+        if (self::isLinkPath($candidate)) {
             $reason = 'symlink_rejected';
             return null;
         }
@@ -394,7 +573,7 @@ final class NaabStore
             // by chmod() below so the result never depends on process umask.
             @mkdir($candidate, 0700);
             clearstatcache(true, $candidate);
-            if (@is_link($candidate)) {
+            if (self::isLinkPath($candidate)) {
                 $reason = 'symlink_rejected';
                 return null;
             }
@@ -408,7 +587,7 @@ final class NaabStore
             $reason = 'create_failed';
             return null;
         }
-        if (self::isWithin($real, $docRoot)) {
+        if (self::isWithin($real, $excludeRoot)) {
             $reason = 'inside_web_root';
             return null;
         }
@@ -416,13 +595,27 @@ final class NaabStore
             $reason = 'not_writable';
             return null;
         }
-        @chmod($real, 0700);
+        if (self::isLinkPath($candidate)) {
+            $reason = 'symlink_rejected';
+            return null;
+        }
         clearstatcache(true, $real);
+        if (!self::permissionsPrivate($real, true)) {
+            @chmod($real, 0700);
+            clearstatcache(true, $real);
+        }
         if (!self::permissionsPrivate($real, true)) {
             $reason = 'permissions_not_restrictive';
             return null;
         }
-        $probe = self::writeProbe($real);
+        // Skip the create/delete write probe when POSIX already identifies
+        // this process and the directory owner matches it.
+        $expectedUid = self::expectedUid();
+        if ($expectedUid !== null && self::sameOwner($real, $expectedUid)) {
+            $probe = $expectedUid;
+        } else {
+            $probe = self::writeProbe($real);
+        }
         if ($probe === null) {
             $reason = 'not_writable';
             return null;
@@ -434,16 +627,15 @@ final class NaabStore
 
         // Deterministic installation key: the deployed file path is stable
         // across requests, workers and restarts, and distinct per deployment.
-        $key = substr(hash('sha256', str_replace('\\', '/', __FILE__)), 0, 16);
-        $dir = rtrim($real, '/\\') . DIRECTORY_SEPARATOR . $key;
-        if (@is_link($dir)) {
+        $dir = $installIsContainer ? $real : rtrim($real, '/\\') . DIRECTORY_SEPARATOR . $key;
+        if (self::isLinkPath($dir)) {
             $reason = 'symlink_rejected';
             return null;
         }
         if (!@file_exists($dir)) {
             @mkdir($dir, 0700);
             clearstatcache(true, $dir);
-            if (@is_link($dir)) {
+            if (self::isLinkPath($dir)) {
                 $reason = 'symlink_rejected';
                 return null;
             }
@@ -457,17 +649,29 @@ final class NaabStore
             $reason = 'create_failed';
             return null;
         }
-        if (self::isWithin($dirReal, $docRoot)) {
+        if (self::isWithin($dirReal, $excludeRoot)) {
             $reason = 'inside_web_root';
             return null;
         }
-        @chmod($dirReal, 0700);
+        if (self::isLinkPath($dir)) {
+            $reason = 'symlink_rejected';
+            return null;
+        }
         clearstatcache(true, $dirReal);
+        if (!self::permissionsPrivate($dirReal, true)) {
+            @chmod($dirReal, 0700);
+            clearstatcache(true, $dirReal);
+        }
         if (!self::permissionsPrivate($dirReal, true)) {
             $reason = 'permissions_not_restrictive';
             return null;
         }
-        $probe = self::writeProbe($dirReal);
+        $expectedUid = self::expectedUid();
+        if ($expectedUid !== null && self::sameOwner($dirReal, $expectedUid)) {
+            $probe = $expectedUid;
+        } else {
+            $probe = self::writeProbe($dirReal);
+        }
         if ($probe === null) {
             $reason = 'not_writable';
             return null;
@@ -514,8 +718,19 @@ final class NaabStore
             return false;
         }
         $path = self::$dir . DIRECTORY_SEPARATOR . 'state.json';
-        $raw = @file_get_contents($path, false, null, 0, 65536);
-        $state = is_string($raw) ? json_decode($raw, true) : null;
+        if (self::isLinkPath($path)) {
+            self::$error = 'state_symlink_rejected';
+            self::releaseLock($lock);
+            return false;
+        }
+        $raw = false;
+        $state = null;
+        try {
+            $raw = function_exists('file_get_contents') ? @file_get_contents($path, false, null, 0, 65536) : false;
+            $state = is_string($raw) && function_exists('json_decode') ? @json_decode($raw, true) : null;
+        } catch (Throwable $e) {
+            $state = null;
+        }
         if (!is_array($state) || empty($state['password_hash']) || !self::validHash($state['password_hash'])) {
             self::$error = 'state_corrupt';
             self::releaseLock($lock);
@@ -540,42 +755,131 @@ final class NaabStore
     private static function writeStateData(array $state)
     {
         $path = self::$dir . DIRECTORY_SEPARATOR . 'state.json';
-        $json = json_encode($state, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-        if ($json === false) {
+        if (!function_exists('json_encode')) {
+            self::$error = 'state_encode_failed';
+            return false;
+        }
+        $json = @json_encode($state, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        if (!is_string($json)) {
             self::$error = 'state_encode_failed';
             return false;
         }
 
         $tmp = self::$dir . DIRECTORY_SEPARATOR . '.state-' . bin2hex(random_bytes(6)) . '.tmp';
-        $ok = @file_put_contents($tmp, $json, LOCK_EX) === strlen($json);
-        if ($ok) {
-            @chmod($tmp, 0600);
-            if (!@rename($tmp, $path)) {
-                // Windows cannot always replace an existing file with rename();
-                // fall back to a locked in-place write. Readers take a shared lock.
-                $ok = @file_put_contents($path, $json, LOCK_EX) === strlen($json);
-                @unlink($tmp);
+        $ok = false;
+        try {
+            if (function_exists('fopen') && function_exists('fwrite')) {
+                $fp = @fopen($tmp, 'x');
+                if (is_resource($fp)) {
+                    $written = @fwrite($fp, $json);
+                    $ok = $written === strlen($json);
+                    if ($ok && function_exists('fflush')) {
+                        @fflush($fp);
+                    }
+                    if ($ok && function_exists('fsync')) {
+                        @fsync($fp);
+                    }
+                    if (function_exists('fclose')) {
+                        @fclose($fp);
+                    }
+                }
             }
-        } else {
+            if (!$ok && function_exists('file_put_contents')) {
+                $ok = @file_put_contents($tmp, $json, LOCK_EX) === strlen($json);
+            }
+        } catch (Throwable $e) {
+            $ok = false;
+        }
+        if ($ok) {
+            if (function_exists('chmod')) {
+                @chmod($tmp, 0600);
+            }
+            $renamed = function_exists('rename') ? @rename($tmp, $path) : false;
+            if (!$renamed) {
+                // Windows cannot always replace an existing file with rename();
+                // fall back to a locked in-place write. Readers take the
+                // shared state lock, so they never observe a torn write.
+                // Refuse to follow a planted symlink at the state path.
+                if (self::isLinkPath($path)) {
+                    self::$error = 'state_symlink_rejected';
+                    $ok = false;
+                } else {
+                    $ok = function_exists('file_put_contents')
+                        ? @file_put_contents($path, $json, LOCK_EX) === strlen($json)
+                        : false;
+                }
+                if (function_exists('unlink')) {
+                    @unlink($tmp);
+                }
+            } else {
+                self::fsyncDir();
+            }
+        } elseif (function_exists('unlink')) {
             @unlink($tmp);
         }
         if ($ok) {
-            @chmod($path, 0600);
+            if (function_exists('chmod')) {
+                @chmod($path, 0600);
+            }
+            if (!self::permissionsPrivate($path, false)) {
+                // A filesystem that cannot represent 0600 (mode bits ignored)
+                // must not silently keep the password hash world-readable
+                // beyond what the verified 0700 directory already enforces.
+                // permissionsPrivate() always passes on Windows (ACLs), and
+                // the directory check in prepare() has already validated the
+                // container, so only a genuinely lax file mode lands here.
+                if (function_exists('chmod')) {
+                    @chmod($path, 0600);
+                    clearstatcache(true, $path);
+                }
+                if (!self::permissionsPrivate($path, false)) {
+                    self::$error = 'state_permissions_not_restrictive';
+                    $ok = false;
+                }
+            }
         } else {
             self::$error = 'state_write_failed';
         }
         return $ok;
     }
 
+    /** Best-effort fsync of the state directory (POSIX, PHP >= 8.1). */
+    private static function fsyncDir()
+    {
+        if (DIRECTORY_SEPARATOR === '\\' || !function_exists('fsync') || !function_exists('fopen')) {
+            return;
+        }
+        try {
+            $fp = @fopen(self::$dir, 'r');
+            if (is_resource($fp)) {
+                @fsync($fp);
+                if (function_exists('fclose')) {
+                    @fclose($fp);
+                }
+            }
+        } catch (Throwable $e) {
+            // Durability hint only; never fail the write for it.
+        }
+    }
+
     private static function readLocked($path)
     {
-        $lock = self::acquireLock('.lock', LOCK_SH);
-        if ($lock) {
-            $raw = @file_get_contents($path, false, null, 0, 65536);
-            self::releaseLock($lock);
-            return $raw;
+        if (self::isLinkPath($path)) {
+            return false;
         }
-        return @file_get_contents($path, false, null, 0, 65536);
+        // Fail closed: never fall back to an unlocked read, which could
+        // observe the torn file of an in-place Windows fallback write.
+        $lock = self::acquireLock('.lock', LOCK_SH);
+        if (!$lock) {
+            return false;
+        }
+        try {
+            $raw = function_exists('file_get_contents') ? @file_get_contents($path, false, null, 0, 65536) : false;
+        } catch (Throwable $e) {
+            $raw = false;
+        }
+        self::releaseLock($lock);
+        return $raw;
     }
 
     private static function acquireLock($name, $mode = LOCK_EX)
@@ -583,14 +887,28 @@ final class NaabStore
         if (!self::$ready) {
             return false;
         }
-        $path = self::$dir . DIRECTORY_SEPARATOR . $name;
-        $fp = @fopen($path, 'c');
-        if (!$fp) {
+        if (!function_exists('fopen') || !function_exists('flock')) {
             return false;
         }
-        @chmod($path, 0600);
-        if (!@flock($fp, $mode)) {
-            @fclose($fp);
+        $path = self::$dir . DIRECTORY_SEPARATOR . $name;
+        if (self::isLinkPath($path)) {
+            return false;
+        }
+        try {
+            $fp = @fopen($path, 'c');
+            if (!is_resource($fp)) {
+                return false;
+            }
+            if (function_exists('chmod')) {
+                @chmod($path, 0600);
+            }
+            if (!@flock($fp, $mode)) {
+                if (function_exists('fclose')) {
+                    @fclose($fp);
+                }
+                return false;
+            }
+        } catch (Throwable $e) {
             return false;
         }
         return $fp;
@@ -599,8 +917,12 @@ final class NaabStore
     private static function releaseLock($fp)
     {
         if (is_resource($fp)) {
-            @flock($fp, LOCK_UN);
-            @fclose($fp);
+            if (function_exists('flock')) {
+                @flock($fp, LOCK_UN);
+            }
+            if (function_exists('fclose')) {
+                @fclose($fp);
+            }
         }
     }
 
@@ -612,12 +934,12 @@ final class NaabStore
     private static function candidateBases($docRoot)
     {
         $list = [];
-        $push = function ($path, $kind, $source, $keepUnresolved = false) use (&$list) {
+        $push = function ($path, $kind, $source, $keepUnresolved = false, $pinned = false) use (&$list) {
             if (!is_string($path) || $path === '') {
                 return;
             }
-            $real = @realpath($path);
-            if ($real === false || !@is_dir($real)) {
+            $real = function_exists('realpath') ? @realpath($path) : false;
+            if ($real === false || !function_exists('is_dir') || !@is_dir($real)) {
                 if (!$keepUnresolved) {
                     return;
                 }
@@ -630,12 +952,12 @@ final class NaabStore
                     return;
                 }
             }
-            $list[] = ['path' => $real, 'kind' => $kind, 'source' => $source];
+            $list[] = ['path' => $real, 'kind' => $kind, 'source' => $source, 'pinned' => $pinned];
         };
 
         // 1. Administrator-pinned location (fully validated like any other).
         if (defined('NAAB_SYSCHECK_DATA_DIR')) {
-            $push(constant('NAAB_SYSCHECK_DATA_DIR'), 'persistent', 'configured (NAAB_SYSCHECK_DATA_DIR)', true);
+            $push(constant('NAAB_SYSCHECK_DATA_DIR'), 'persistent', 'configured (NAAB_SYSCHECK_DATA_DIR)', true, true);
         }
 
         // 2. Effective execution user's home directory. Environment variables
@@ -731,19 +1053,38 @@ final class NaabStore
 
     private static function documentRoot()
     {
-        if (!empty($_SERVER['DOCUMENT_ROOT'])) {
-            $real = @realpath((string) $_SERVER['DOCUMENT_ROOT']);
+        if (!empty($_SERVER['DOCUMENT_ROOT']) && is_string($_SERVER['DOCUMENT_ROOT'])) {
+            $real = function_exists('realpath') ? @realpath($_SERVER['DOCUMENT_ROOT']) : false;
             if ($real !== false) {
                 return $real;
             }
         }
-        if (PHP_SAPI !== 'cli' && !empty($_SERVER['SCRIPT_FILENAME'])) {
-            $real = @realpath(dirname((string) $_SERVER['SCRIPT_FILENAME']));
+        // The script directory is only a document-root proxy for CLI
+        // diagnostics (a trusted local operator), never for a web SAPI:
+        // a nested script would otherwise misclassify its parent as
+        // "outside the web root". Web requests without DOCUMENT_ROOT
+        // fail closed in init().
+        if (PHP_SAPI === 'cli' || PHP_SAPI === 'cli-server') {
+            $script = !empty($_SERVER['SCRIPT_FILENAME']) && is_string($_SERVER['SCRIPT_FILENAME'])
+                ? dirname($_SERVER['SCRIPT_FILENAME'])
+                : '';
+            $target = $script !== '' ? $script : dirname(__FILE__);
+            $real = function_exists('realpath') ? @realpath($target) : false;
             if ($real !== false) {
                 return $real;
             }
         }
         return null;
+    }
+
+    /** Root that candidates must stay outside when no document root is known. */
+    private static function exclusionRoot($docRoot)
+    {
+        if ($docRoot !== null) {
+            return $docRoot;
+        }
+        $real = function_exists('realpath') ? @realpath(dirname(__FILE__)) : false;
+        return $real === false ? null : $real;
     }
 
     private static function isWithin($path, $root)
@@ -765,11 +1106,16 @@ final class NaabStore
         if (DIRECTORY_SEPARATOR === '\\') {
             return true; // Windows ACLs are not represented by POSIX mode bits.
         }
+        if (!function_exists('fileperms')) {
+            return false; // cannot verify privacy: fail closed
+        }
         $perms = @fileperms($path);
         if ($perms === false) {
             return false;
         }
-        $mode = $perms & 0777;
+        // Include setuid/setgid/sticky bits: a setgid-inherited 02700 is
+        // not the promised 0700, even though its low bits are restrictive.
+        $mode = $perms & 07777;
         $max = $isDir ? 0700 : 0600;
         return ($mode & ~$max) === 0;
     }
@@ -803,7 +1149,14 @@ final class NaabStore
 
     private static function sameOwner($path, $uid)
     {
-        $owner = @fileowner($path);
+        if (!function_exists('fileowner')) {
+            return false;
+        }
+        try {
+            $owner = @fileowner($path);
+        } catch (Throwable $e) {
+            return false;
+        }
         return $owner !== false && (int) $owner === (int) $uid;
     }
 }

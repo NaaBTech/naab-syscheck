@@ -36,7 +36,9 @@
  *  show_sensitive_paths  bool     Show full filesystem paths in reports.
  *  session_idle_timeout  int      Seconds before an idle session is dropped.
  *  login_max_attempts    int      Failed logins before temporary lockout.
+ *                                 (file-level only; not a Settings field)
  *  login_lockout_seconds int      Lockout duration in seconds.
+ *                                 (file-level only; not a Settings field)
  *
  *  ---------------------------------------------------------------------------
  *  CLI (local maintenance only)
@@ -55,7 +57,9 @@
  *  - Sensitive values (credentials, tokens, keys) are redacted centrally.
  *  - This tool is for point-in-time inspection, NOT continuous monitoring.
  *
- *  LICENSE: AGPL-3.0-or-later (GNU Affero General Public License v3.0). See LICENSE.
+ *  Copyright (C) 2026 NaaB Tech <https://naabtech.ir>
+ *  LICENSE: AGPL-3.0-or-later (GNU Affero General Public License v3.0).
+ *  When redistributing this single file, accompany it with the LICENSE text.
  * ============================================================================
  */
 
@@ -134,7 +138,9 @@ function naab_config_load(array $raw)
     $config = array_merge($defaults, $raw);
 
     $config['allowed_ips']          = is_array($config['allowed_ips']) ? array_values($config['allowed_ips']) : [];
-    $config['trusted_proxies']      = is_array($config['trusted_proxies']) ? array_values($config['trusted_proxies']) : [];
+    // Trust-all proxy ranges are stripped here so no configuration source
+    // (file defaults or persisted settings) can re-enable header spoofing.
+    $config['trusted_proxies']      = naab_sanitize_trusted_proxies(is_array($config['trusted_proxies']) ? array_values($config['trusted_proxies']) : []);
     $config['command_probes']       = (bool) $config['command_probes'];
     $config['show_sensitive_paths'] = (bool) $config['show_sensitive_paths'];
     $config['session_idle_timeout'] = max(60, (int) $config['session_idle_timeout']);
@@ -161,52 +167,83 @@ function naab_config_with_settings(array $raw, array $settings)
     return naab_config_load($raw);
 }
 
+/** String POST value without array-to-string warnings on crafted input. */
+function naab_input_string(array $input, $key)
+{
+    return isset($input[$key]) && is_string($input[$key]) ? $input[$key] : '';
+}
+
 /** Validate and normalise settings submitted from the Settings page. */
 function naab_settings_from_post(array $input, array $base)
 {
     $settings = $base;
     unset($settings['language']);
-    $timeout = isset($input['session_idle_timeout']) ? (int) $input['session_idle_timeout'] : (int) $base['session_idle_timeout'];
+    $timeoutRaw = naab_input_string($input, 'session_idle_timeout');
+    $timeout = $timeoutRaw !== '' && ctype_digit(trim($timeoutRaw)) ? (int) $timeoutRaw : (int) $base['session_idle_timeout'];
     $settings['session_idle_timeout'] = max(300, min(86400, $timeout));
     $settings['command_probes'] = !empty($input['command_probes']);
     $settings['show_sensitive_paths'] = !empty($input['show_sensitive_paths']);
 
-    list($ips, $badIps) = naab_parse_ip_list(isset($input['allowed_ips']) ? (string) $input['allowed_ips'] : '');
-    list($proxies, $badProxies) = naab_parse_ip_list(isset($input['trusted_proxies']) ? (string) $input['trusted_proxies'] : '');
+    list($ips, $badIps) = naab_parse_ip_list(naab_input_string($input, 'allowed_ips'));
+    list($proxies, $badProxies) = naab_parse_ip_list(naab_input_string($input, 'trusted_proxies'));
+    // Trusting every possible source address as a proxy would let any client
+    // spoof X-Forwarded-* headers, defeating the allowlist and throttling.
+    $keptProxies = [];
+    foreach ($proxies as $proxy) {
+        if (naab_is_trust_all_cidr($proxy)) {
+            $badProxies[] = naab_truncate($proxy, 60);
+            continue;
+        }
+        $keptProxies[] = $proxy;
+    }
     $settings['allowed_ips'] = $ips;
-    $settings['trusted_proxies'] = $proxies;
+    $settings['trusted_proxies'] = $keptProxies;
 
     return [$settings, array_merge($badIps, $badProxies)];
 }
 
-/** Parse newline/comma separated IPs and CIDR ranges. */
+/** Parse newline/comma separated IPs and CIDR ranges (bounded). */
 function naab_parse_ip_list($text)
 {
     $valid = [];
     $invalid = [];
-    $parts = preg_split('/[\s,]+/', trim((string) $text));
+    // Bound input so a crafted huge list cannot bloat the 64 KiB state file.
+    $text = substr((string) $text, 0, 20000);
+    $parts = preg_split('/[\s,]+/', trim($text));
     foreach ((array) $parts as $part) {
         $part = trim($part);
         if ($part === '') {
             continue;
         }
         $check = strpos($part, '/') !== false ? explode('/', $part, 2)[0] : $part;
-        if (filter_var($check, FILTER_VALIDATE_IP) === false) {
-            $invalid[] = naab_truncate($part, 60);
+        if (!naab_valid_ip($check)) {
+            if (count($invalid) < 20) {
+                $invalid[] = naab_truncate($part, 60);
+            }
             continue;
         }
         if (strpos($part, '/') !== false) {
             $bitsRaw = explode('/', $part, 2)[1];
             if (!ctype_digit($bitsRaw)) {
-                $invalid[] = naab_truncate($part, 60);
+                if (count($invalid) < 20) {
+                    $invalid[] = naab_truncate($part, 60);
+                }
                 continue;
             }
             $bits = (int) $bitsRaw;
             $max = strpos($check, ':') !== false ? 128 : 32;
             if ($bits < 0 || $bits > $max) {
-                $invalid[] = naab_truncate($part, 60);
+                if (count($invalid) < 20) {
+                    $invalid[] = naab_truncate($part, 60);
+                }
                 continue;
             }
+        }
+        if (count($valid) >= 200) {
+            if (count($invalid) < 20) {
+                $invalid[] = naab_truncate($part, 60);
+            }
+            continue;
         }
         if (!in_array($part, $valid, true)) {
             $valid[] = $part;
@@ -227,8 +264,9 @@ function naab_e($value)
 function naab_t($key, $fallback = null)
 {
     static $cache = [];
-    if (isset($cache[$key])) {
-        return $cache[$key];
+    $cacheKey = $key . "\0" . (is_string($fallback) ? $fallback : '');
+    if (isset($cache[$cacheKey])) {
+        return $cache[$cacheKey];
     }
     $dict = naab_dictionary();
     if (isset($dict[$key]) && is_string($dict[$key])) {
@@ -243,8 +281,25 @@ function naab_t($key, $fallback = null)
         }
         $out = ucwords(str_replace(['_', '-'], ' ', $short));
     }
-    $cache[$key] = $out;
+    $cache[$cacheKey] = $out;
     return $out;
+}
+
+/**
+ * Character length of a password. Counts Unicode code points when possible
+ * so the minimum-length policy cannot be met with a few multi-byte glyphs
+ * on builds without mbstring.
+ */
+function naab_text_length($text)
+{
+    if (!is_string($text)) {
+        return 0;
+    }
+    if (function_exists('mb_strlen')) {
+        return (int) mb_strlen($text, 'UTF-8');
+    }
+    $count = preg_match_all('/./us', $text);
+    return $count === false ? strlen($text) : (int) $count;
 }
 
 function naab_ini_bool($value)
@@ -261,6 +316,10 @@ function naab_ini_bool($value)
     }
     if (in_array($v, ['0', 'off', 'no', 'false', 'none', ''], true)) {
         return false;
+    }
+    // Numeric levels such as zlib.output_compression=5 are definitely on.
+    if (is_numeric($v)) {
+        return (float) $v != 0.0;
     }
     return null;
 }
@@ -281,13 +340,23 @@ function naab_parse_bytes($value)
     if ($v === '-1') {
         return -1;
     }
-    if (!preg_match('/^(-?\d+(?:\.\d+)?)\s*([KMGTP]?)B?$/i', $v, $m)) {
+    if (!preg_match('/^([+-]?\d+(?:\.\d+)?)\s*([KMGTP]?)B?$/i', $v, $m)) {
         return null;
     }
     $number = (float) $m[1];
+    if ($number < 0) {
+        // Only exactly "-1" (handled above) is special; other negatives
+        // are not a meaningful size and must not pose as "-1 = unlimited".
+        return null;
+    }
     $unit   = strtoupper($m[2]);
     $map    = ['' => 1, 'K' => 1024, 'M' => 1048576, 'G' => 1073741824, 'T' => 1099511627776, 'P' => 1125899906842624];
-    return (int) round($number * $map[$unit]);
+    $bytes  = $number * $map[$unit];
+    if ($bytes > (float) PHP_INT_MAX) {
+        // Refuse rather than let the float-to-int cast wrap to a wrong size.
+        return null;
+    }
+    return (int) round($bytes);
 }
 
 /** Human readable byte size using binary steps, e.g. "3.5 GB". */
@@ -328,25 +397,6 @@ function naab_fmt_bytes($bytes, $decimals = 2)
     return number_format($value, $places, '.', '') . ' ' . $units[$index];
 }
 
-function naab_percent($part, $total, $decimals = 1)
-{
-    if (!is_numeric($part) || !is_numeric($total)) {
-        return null;
-    }
-    $total = (float) $total;
-    if ($total <= 0) {
-        return null;
-    }
-    $value = ((float) $part / $total) * 100;
-    if ($value < 0) {
-        $value = 0;
-    }
-    if ($value > 100) {
-        $value = 100;
-    }
-    return number_format($value, $decimals, '.', '');
-}
-
 function naab_fmt_bool($value)
 {
     if ($value === null) {
@@ -375,7 +425,7 @@ function naab_fmt_duration($seconds)
     if ($hours > 0) {
         $parts[] = $hours . ' ' . naab_t('unit.hour');
     }
-    if ($days === 0 && $minutes > 0) {
+    if ($minutes > 0) {
         $parts[] = $minutes . ' ' . naab_t('unit.minute');
     }
     return implode(' ', $parts);
@@ -483,12 +533,29 @@ function naab_safe_text($value, $max = 200)
     if ($value === null || $value === false) {
         return null;
     }
-    $value = preg_replace('/[\x00-\x1F\x7F]+/', ' ', (string) $value);
-    $value = trim(preg_replace('/\s+/', ' ', $value));
+    $value = (string) preg_replace('/[\x00-\x1F\x7F]+/', ' ', (string) $value);
+    $value = trim((string) preg_replace('/\s+/', ' ', $value));
     if ($value === '') {
         return null;
     }
     return naab_truncate($value, $max);
+}
+
+/**
+ * Effective runtime error_reporting mask. ini_get('error_reporting') can be
+ * an empty string when no ini entry exists, although PHP still applies its
+ * compiled default; error_reporting() is the ground truth for "current".
+ * Returns null when the function is unavailable (disabled).
+ */
+function naab_error_reporting_runtime()
+{
+    if (!function_exists('error_reporting')) {
+        return null;
+    }
+    // No @ here: under @, error_reporting() returns 4437 (fatal-error bits)
+    // instead of the real mask on PHP 8. The call itself cannot warn.
+    $value = error_reporting();
+    return is_int($value) ? $value : null;
 }
 
 /**
@@ -497,6 +564,14 @@ function naab_safe_text($value, $max = 200)
  */
 function naab_error_reporting_text($value)
 {
+    if ($value === null) {
+        return null;
+    }
+    if (is_string($value) && (trim($value) === '' || !is_numeric(trim($value)))) {
+        // ini_get() returns '' when no entry exists although PHP applies a
+        // compiled default: that is unknown here, never a fabricated "None".
+        return null;
+    }
     $mask = (int) $value;
     $bits = [];
     foreach ([
@@ -506,7 +581,10 @@ function naab_error_reporting_text($value)
         'E_RECOVERABLE_ERROR', 'E_DEPRECATED', 'E_USER_DEPRECATED',
     ] as $name) {
         // E_STRICT is deprecated as of PHP 8.4; reading the constant warns.
+        // Its bit value (2048) is part of the stable error-level ABI and is
+        // still included in E_ALL, so supply it without reading the constant.
         if ($name === 'E_STRICT' && defined('PHP_VERSION_ID') && PHP_VERSION_ID >= 80400) {
+            $bits[$name] = 2048;
             continue;
         }
         if (defined($name)) {
@@ -515,6 +593,15 @@ function naab_error_reporting_text($value)
     }
     if ($mask === 0) {
         return naab_t('ui.none');
+    }
+    if ($mask === -1) {
+        // Only exactly -1 enables every level, present and future.
+        return 'E_ALL';
+    }
+    if ($mask < 0) {
+        // Other negative masks clear individual bits in two's complement;
+        // report the number instead of claiming E_ALL.
+        return (string) $mask;
     }
     if (defined('E_ALL')) {
         $all = (int) E_ALL;
@@ -587,8 +674,8 @@ function naab_https_context()
 function naab_redact_csp_header($value)
 {
     $value = (string) $value;
-    $value = preg_replace("/'nonce-[^']*'/i", "'nonce-<redacted>'", $value);
-    return preg_replace('/nonce-[^\s;\'"]+/i', 'nonce-<redacted>', $value);
+    $value = (string) preg_replace("/'nonce-[^']*'/i", "'nonce-<redacted>'", $value);
+    return (string) preg_replace('/nonce-[^\s;\'"]+/i', 'nonce-<redacted>', $value);
 }
 
 /** Resolve the mount point, device and filesystem type for a path. */
@@ -598,11 +685,11 @@ function naab_mount_info($path)
     if (!is_string($path) || $path === '' || DIRECTORY_SEPARATOR === '\\') {
         return $out;
     }
-    $mounts = naab_read_file('/proc/mounts', 131072);
+    $mounts = naab_read_file('/proc/mounts', 524288);
     if ($mounts === null) {
         return $out;
     }
-    $real = @realpath($path);
+    $real = function_exists('realpath') ? @realpath($path) : false;
     if ($real === false) {
         $real = $path;
     }
@@ -612,16 +699,20 @@ function naab_mount_info($path)
         if (count($parts) < 3) {
             continue;
         }
-        $mountPoint = str_replace('\\040', ' ', $parts[1]);
+        // /proc/mounts octal-escapes space/tab/newline/backslash; strtr()
+        // decodes in one simultaneous pass so "\134040" stays a backslash
+        // followed by literal "040" instead of becoming a space.
+        $mountPoint = strtr($parts[1], ['\\040' => ' ', '\\011' => "\t", '\\012' => "\n", '\\134' => '\\']);
         if ($mountPoint === '') {
             continue;
         }
         $prefix = rtrim($mountPoint, '/') . '/';
         if ($real === $mountPoint || strpos($real . '/', $prefix) === 0) {
-            if (strlen($mountPoint) > $bestLen) {
+            // ">=" keeps the last bind mount shadowing this mountpoint.
+            if (strlen($mountPoint) >= $bestLen) {
                 $bestLen = strlen($mountPoint);
                 $out['mount'] = $mountPoint;
-                $out['device'] = $parts[0];
+                $out['device'] = strtr($parts[0], ['\\040' => ' ', '\\011' => "\t", '\\012' => "\n", '\\134' => '\\']);
                 $out['fs'] = naab_safe_version($parts[2]);
             }
         }
@@ -647,7 +738,7 @@ function naab_upload_tmp_info()
     return [
         'explicit' => $explicit,
         'path' => $path !== null && $path !== '' ? $path : null,
-        'writable' => $path !== null && $path !== '' ? @is_writable($path) : null,
+        'writable' => $path !== null && $path !== '' ? naab_fs_is_writable($path) : null,
     ];
 }
 
@@ -702,18 +793,165 @@ function naab_getenv($name)
     return @getenv($name);
 }
 
+/** headers_sent() that survives disable_functions (returns false if unknown). */
+function naab_headers_sent()
+{
+    return function_exists('headers_sent') ? (bool) @headers_sent() : false;
+}
+
+/** ini_set() that survives disable_functions. */
+function naab_ini_set_safe($name, $value)
+{
+    if (!function_exists('ini_set')) {
+        return false;
+    }
+    return @ini_set($name, $value);
+}
+
+/** error_log() that survives disable_functions. */
+function naab_log_error($message)
+{
+    if (function_exists('error_log')) {
+        @error_log($message);
+    }
+}
+
+/** Binary form of an IP via inet_pton(), or false when unavailable/invalid. */
+function naab_ip_bin($ip)
+{
+    if (!is_string($ip) || !function_exists('inet_pton')) {
+        return false;
+    }
+    $bin = @inet_pton($ip);
+    return $bin === false ? false : $bin;
+}
+
+/** extension_loaded() that survives disable_functions. */
+function naab_extension_loaded($name)
+{
+    return function_exists('extension_loaded') ? (bool) @extension_loaded($name) : false;
+}
+
+/** Validate an IP literal without requiring filter_var(). */
+function naab_valid_ip($ip)
+{
+    if (!is_string($ip) || $ip === '') {
+        return false;
+    }
+    if (function_exists('filter_var')) {
+        return @filter_var($ip, FILTER_VALIDATE_IP) !== false;
+    }
+    return naab_ip_bin($ip) !== false;
+}
+
+/**
+ * Dotted IPv4 form of an IPv4-mapped IPv6 literal (::ffff:a.b.c.d), or null
+ * when the value is not a mapped address. Dual-stack servers often report
+ * REMOTE_ADDR in mapped form while allowlists are written in IPv4 form.
+ */
+function naab_unmap_ipv4($ip)
+{
+    $bin = naab_ip_bin($ip);
+    if ($bin === false || strlen($bin) !== 16) {
+        return null;
+    }
+    if (substr($bin, 0, 12) !== "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff") {
+        return null;
+    }
+    return ord($bin[12]) . '.' . ord($bin[13]) . '.' . ord($bin[14]) . '.' . ord($bin[15]);
+}
+
+/** Session cookie path scoped to the script directory when safely derivable. */
+function naab_session_cookie_path()
+{
+    $script = isset($_SERVER['SCRIPT_NAME']) && is_string($_SERVER['SCRIPT_NAME'])
+        ? str_replace('\\', '/', $_SERVER['SCRIPT_NAME']) : '';
+    $dir = $script !== '' ? dirname($script) : '';
+    if ($dir === '' || $dir === '.' || !preg_match('#^/[A-Za-z0-9._~%/-]*$#', $dir)) {
+        return '/';
+    }
+    return substr($dir, -1) === '/' ? $dir : $dir . '/';
+}
+
+/** True when a session is active, tolerating a disabled session_status(). */
+function naab_session_is_active()
+{
+    return function_exists('session_status') && @session_status() === PHP_SESSION_ACTIVE;
+}
+
+/**
+ * Regenerate the session ID. Returns false (rather than silently continuing
+ * on the pre-authentication ID) when regeneration is unavailable or fails.
+ */
+function naab_session_regenerate()
+{
+    if (!function_exists('session_regenerate_id')) {
+        return false;
+    }
+    try {
+        return (bool) @session_regenerate_id(true);
+    } catch (Throwable $e) {
+        return false;
+    }
+}
+
 /* ---------------------------------------------------------------------------
  * Filesystem (read-only, bounded) helpers
  * -------------------------------------------------------------------------*/
 
+/* Disable-function-proof filesystem predicates. A function listed in
+ * disable_functions makes function_exists() return false, and calling it
+ * on PHP 8 throws an Error that @ cannot suppress, so every probe goes
+ * through these guards and degrades to false instead of killing a collector. */
+function naab_fs_is_file($path)
+{
+    return is_string($path) && $path !== '' && function_exists('is_file') && (bool) @is_file($path);
+}
+
+function naab_fs_is_dir($path)
+{
+    return is_string($path) && $path !== '' && function_exists('is_dir') && (bool) @is_dir($path);
+}
+
+function naab_fs_is_readable($path)
+{
+    return is_string($path) && $path !== '' && function_exists('is_readable') && (bool) @is_readable($path);
+}
+
+function naab_fs_is_writable($path)
+{
+    return is_string($path) && $path !== '' && function_exists('is_writable') && (bool) @is_writable($path);
+}
+
+function naab_fs_is_executable($path)
+{
+    return is_string($path) && $path !== '' && function_exists('is_executable') && (bool) @is_executable($path);
+}
+
+function naab_fs_file_exists($path)
+{
+    return is_string($path) && $path !== '' && function_exists('file_exists') && (bool) @file_exists($path);
+}
+
+function naab_fs_realpath($path)
+{
+    if (!is_string($path) || $path === '' || !function_exists('realpath')) {
+        return false;
+    }
+    return @realpath($path);
+}
+
 function naab_read_file($path, $maxBytes = 65536)
 {
-    if (!is_string($path) || $path === '' || !@is_file($path) || !@is_readable($path)) {
+    if (!naab_fs_is_file($path) || !naab_fs_is_readable($path)) {
         return null;
     }
-    $size = @filesize($path);
+    $size = function_exists('filesize') ? @filesize($path) : false;
     if ($size !== false && $size > $maxBytes * 8) {
         return null; // refuse unexpectedly large pseudo/regular files
+    }
+    if (!function_exists('file_get_contents')) {
+        return null;
     }
     $data = @file_get_contents($path, false, null, 0, $maxBytes);
     if ($data === false) {
@@ -724,7 +962,7 @@ function naab_read_file($path, $maxBytes = 65536)
 
 function naab_list_dir($path, $max = 200)
 {
-    if (!is_string($path) || $path === '' || !@is_dir($path) || !@is_readable($path)) {
+    if (!naab_fs_is_dir($path) || !naab_fs_is_readable($path)) {
         return null;
     }
     if (!function_exists('scandir')) {
@@ -749,7 +987,12 @@ function naab_list_dir($path, $max = 200)
 
 function naab_file_owner_group($path)
 {
-    if (!function_exists('fileowner') || !@file_exists($path)) {
+    // PHP reports owner/group as 0 on Windows; presenting "UID 0"/"GID 0"
+    // would fabricate Unix identities. ACLs are not exposed by PHP APIs.
+    if (DIRECTORY_SEPARATOR === '\\') {
+        return [null, null];
+    }
+    if (!function_exists('fileowner') || !function_exists('filegroup') || !function_exists('file_exists') || !@file_exists($path)) {
         return [null, null];
     }
     $owner = @fileowner($path);
@@ -783,7 +1026,12 @@ function naab_file_owner_group($path)
 
 function naab_file_mode($path)
 {
-    if (!@file_exists($path)) {
+    // Windows fileperms() only reflects the read-only attribute (typically
+    // 0666/0444), which is not a Unix mode. Report unknown instead.
+    if (DIRECTORY_SEPARATOR === '\\' || !is_string($path) || $path === '') {
+        return null;
+    }
+    if (!function_exists('file_exists') || !function_exists('fileperms') || !@file_exists($path)) {
         return null;
     }
     $perms = @fileperms($path);
@@ -797,9 +1045,45 @@ function naab_file_mode($path)
  * Request / client helpers
  * -------------------------------------------------------------------------*/
 
+/**
+ * True when a CIDR entry trusts every source address: a zero prefix in any
+ * spelling ("0", "00", "000") for either family, or the IPv4-mapped IPv6
+ * form ("::ffff:0.0.0.0/96") which naab_ip_in_cidr() reduces to IPv4 /0.
+ * Detected by parsed prefix value, never by string suffix.
+ */
+function naab_is_trust_all_cidr($entry)
+{
+    if (!is_string($entry) || strpos($entry, '/') === false) {
+        return false;
+    }
+    list($subnet, $bitsRaw) = explode('/', $entry, 2);
+    $subnet = trim($subnet);
+    $bitsRaw = trim($bitsRaw);
+    if ($bitsRaw === '' || !ctype_digit($bitsRaw)) {
+        return false;
+    }
+    $bits = (int) $bitsRaw;
+    if ($bits === 0) {
+        return true;
+    }
+    return $bits === 96 && naab_unmap_ipv4($subnet) !== null;
+}
+
+/** Drop trust-all ranges (and non-string entries) from a proxy list. */
+function naab_sanitize_trusted_proxies(array $list)
+{
+    $out = [];
+    foreach ($list as $entry) {
+        if (is_string($entry) && trim($entry) !== '' && !naab_is_trust_all_cidr($entry)) {
+            $out[] = $entry;
+        }
+    }
+    return $out;
+}
+
 function naab_trusted_proxy($ip)
 {
-    $list = (array) naab_config('trusted_proxies', []);
+    $list = naab_sanitize_trusted_proxies((array) naab_config('trusted_proxies', []));
     return $list && naab_ip_in_list($ip, $list);
 }
 
@@ -811,12 +1095,25 @@ function naab_is_https()
 
 function naab_ip_in_cidr($ip, $cidr)
 {
+    // Treat IPv4-mapped IPv6 forms as their IPv4 address when either side
+    // uses the IPv4 representation (dual-stack REMOTE_ADDR vs IPv4 lists).
+    $ipMapped = naab_unmap_ipv4($ip);
     if (strpos($cidr, '/') === false) {
         if ($ip === $cidr) {
             return true;
         }
-        $ipBin  = @inet_pton($ip);
-        $netBin = @inet_pton($cidr);
+        $netMapped = naab_unmap_ipv4($cidr);
+        if ($ipMapped !== null && $ipMapped === $cidr) {
+            return true;
+        }
+        if ($netMapped !== null && $ip === $netMapped) {
+            return true;
+        }
+        if ($ipMapped !== null && $netMapped !== null && $ipMapped === $netMapped) {
+            return true;
+        }
+        $ipBin  = naab_ip_bin($ip);
+        $netBin = naab_ip_bin($cidr);
         return $ipBin !== false && $netBin !== false && $ipBin === $netBin;
     }
     list($subnet, $bitsRaw) = explode('/', $cidr, 2);
@@ -824,8 +1121,16 @@ function naab_ip_in_cidr($ip, $cidr)
         return false;
     }
     $bits = (int) $bitsRaw;
-    $ipBin  = @inet_pton($ip);
-    $netBin = @inet_pton($subnet);
+    $netMapped = naab_unmap_ipv4($subnet);
+    if ($netMapped !== null && $bits >= 96) {
+        $subnet = $netMapped;
+        $bits -= 96;
+    }
+    if ($ipMapped !== null) {
+        $ip = $ipMapped;
+    }
+    $ipBin  = naab_ip_bin($ip);
+    $netBin = naab_ip_bin($subnet);
     if ($ipBin === false || $netBin === false || strlen($ipBin) !== strlen($netBin)) {
         return false;
     }
@@ -870,29 +1175,103 @@ function naab_ip_in_list($ip, array $list)
 /** Resolve the effective client IP, trusting forwarding headers only from configured proxies. */
 function naab_client_ip()
 {
+    return naab_client_ip_from_list((array) naab_config('trusted_proxies', []));
+}
+
+/**
+ * Client-IP resolution against an explicit proxy list (used to simulate a
+ * proposed Settings save before persisting it). Returns '' when the chain
+ * cannot be resolved to a trustworthy client address instead of falling
+ * back to a proxy address, which would corrupt the allowlist and throttle.
+ */
+function naab_client_ip_from_list(array $proxies)
+{
+    // Consumption-side enforcement: a trust-all range must never take
+    // effect even if it reached the configuration by another path.
+    $proxies = naab_sanitize_trusted_proxies($proxies);
     $remote = isset($_SERVER['REMOTE_ADDR']) ? trim((string) $_SERVER['REMOTE_ADDR']) : '';
-    if ($remote === '' || filter_var($remote, FILTER_VALIDATE_IP) === false) {
+    if ($remote === '' || !naab_valid_ip($remote)) {
         return '';
     }
-    if (!naab_trusted_proxy($remote) || empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
+    if (!naab_ip_in_list($remote, $proxies) || empty($_SERVER['HTTP_X_FORWARDED_FOR']) || !is_string($_SERVER['HTTP_X_FORWARDED_FOR'])) {
         return $remote;
     }
     // Walk right-to-left once through the X-Forwarded-For chain while each hop
     // is a trusted proxy, stopping at the first untrusted client address.
     $parts = array_map('trim', explode(',', (string) $_SERVER['HTTP_X_FORWARDED_FOR']));
     $guard = 0;
-    while ($parts && $guard < 10) {
+    while ($parts) {
+        if ($guard >= 10) {
+            // Still walking trusted hops after 10 entries: unresolvable.
+            return '';
+        }
         $guard++;
         $candidate = array_pop($parts);
-        if ($candidate === '' || filter_var($candidate, FILTER_VALIDATE_IP) === false) {
-            break;
+        if ($candidate === '' || !naab_valid_ip($candidate)) {
+            return '';
         }
         $remote = $candidate;
-        if (!naab_trusted_proxy($remote)) {
-            break;
+        if (!naab_ip_in_list($remote, $proxies)) {
+            return $remote;
         }
     }
-    return $remote;
+    // The chain contained only trusted proxies; no client address was given.
+    return '';
+}
+
+/**
+ * Normalise a client IP for login throttling so address rotation inside one
+ * customer allocation cannot reset the failure budget: IPv4 stays /32,
+ * IPv4-mapped IPv6 becomes its IPv4 form, and IPv6 collapses to its /64.
+ */
+function naab_throttle_ip_key($ip)
+{
+    if (!is_string($ip) || $ip === '') {
+        return '';
+    }
+    $mapped = naab_unmap_ipv4($ip);
+    if ($mapped !== null) {
+        return $mapped;
+    }
+    $bin = naab_ip_bin($ip);
+    if ($bin !== false && strlen($bin) === 16) {
+        return bin2hex(substr($bin, 0, 8)) . '/64';
+    }
+    if ($bin !== false && strlen($bin) === 4) {
+        return $ip;
+    }
+    if (strpos($ip, ':') !== false) {
+        // Fallback expansion for builds without inet_pton(): expand "::"
+        // compression and any embedded IPv4 tail so equivalent addresses
+        // in one /64 still share a key.
+        $v6 = $ip;
+        if (strpos($v6, '.') !== false) {
+            $pos = strrpos($v6, ':');
+            $octets = $pos !== false ? explode('.', substr($v6, $pos + 1)) : [];
+            if (count($octets) === 4) {
+                $hi = dechex(((int) $octets[0] << 8) | (int) $octets[1]);
+                $lo = dechex(((int) $octets[2] << 8) | (int) $octets[3]);
+                $v6 = substr($v6, 0, $pos + 1) . $hi . ':' . $lo;
+            }
+        }
+        if (strpos($v6, '::') !== false) {
+            list($left, $right) = explode('::', $v6, 2);
+            $lg = $left === '' ? [] : explode(':', $left);
+            $rg = $right === '' ? [] : explode(':', $right);
+            $groups = array_merge($lg, array_fill(0, max(0, 8 - count($lg) - count($rg)), '0'), $rg);
+        } else {
+            $groups = explode(':', $v6);
+        }
+        $groups = array_map(function ($g) {
+            $g = ltrim(strtolower($g), '0');
+            return $g === '' ? '0' : $g;
+        }, $groups);
+        while (count($groups) < 8) {
+            $groups[] = '0';
+        }
+        return implode(':', array_slice($groups, 0, 4)) . '/64';
+    }
+    return $ip;
 }
 
 function naab_server($key, $default = null)
@@ -920,51 +1299,65 @@ final class NaabSession
 
     public static function start(array $config)
     {
-        $name = 'NAABSYSCHECK';
+        // Per-install cookie name: two copies in the SAME directory would
+        // otherwise share one session cookie (auth_version still prevents
+        // cross-install authentication, but sessions would clobber each
+        // other and log users out of both). Derived from the canonical
+        // install key; pre-upgrade cookies are ignored (one re-login).
+        $name = 'NAAB' . substr(NaabStore::installKey(), 0, 10);
         $hadSessionCookie = isset($_COOKIE[$name]) && is_string($_COOKIE[$name]);
-        if (session_status() !== PHP_SESSION_ACTIVE) {
+        if (!naab_session_is_active()) {
             if (!function_exists('session_start')) {
                 self::$error = 'session_extension_unavailable';
                 return false;
             }
-            if (headers_sent()) {
+            if (naab_headers_sent()) {
                 self::$error = 'headers_already_sent';
                 return false;
             }
 
             $secure = naab_is_https();
-            if (preg_match('/^[A-Za-z0-9]{1,32}$/', $name)) {
+            if (preg_match('/^[A-Za-z0-9]{1,32}$/', $name) && function_exists('session_name')) {
                 @session_name($name);
             }
             $params = [
                 'lifetime' => 0,
-                'path'     => '/',
+                'path'     => naab_session_cookie_path(),
                 'domain'   => '',
                 'secure'   => $secure,
                 'httponly' => true,
                 'samesite' => 'Lax',
             ];
-            if (PHP_VERSION_ID >= 70300) {
+            if (function_exists('session_set_cookie_params')) {
+                // Array form exists since PHP 7.3; the supported floor is 7.4.
                 @session_set_cookie_params($params);
-            } else {
-                @session_set_cookie_params(0, '/; samesite=Lax', '', $secure, true);
             }
 
-            @ini_set('session.use_strict_mode', '1');
-            @ini_set('session.use_only_cookies', '1');
-            @ini_set('session.use_trans_sid', '0');
-            @ini_set('session.cookie_httponly', '1');
-            @ini_set('session.cookie_secure', $secure ? '1' : '0');
-            @ini_set('session.cookie_samesite', 'Lax');
+            naab_ini_set_safe('session.use_strict_mode', '1');
+            naab_ini_set_safe('session.use_only_cookies', '1');
+            naab_ini_set_safe('session.use_trans_sid', '0');
+            naab_ini_set_safe('session.cookie_httponly', '1');
+            naab_ini_set_safe('session.cookie_secure', $secure ? '1' : '0');
+            naab_ini_set_safe('session.cookie_samesite', 'Lax');
+            // The same hardening is also passed as session_start() options,
+            // which still apply when ini_set() itself is disabled.
+            $sessionOptions = [
+                'use_strict_mode'    => 1,
+                'use_only_cookies'   => 1,
+                'use_trans_sid'      => 0,
+                'cookie_httponly'    => 1,
+                'cookie_secure'      => $secure ? 1 : 0,
+                'cookie_samesite'    => 'Lax',
+            ];
             // PHP 8.4 deprecated changing these settings and now defaults to a
             // 32-character hexadecimal session ID. Keep the longer ID only where
             // it is still supported without deprecation.
             if (PHP_VERSION_ID < 80400) {
-                @ini_set('session.sid_length', '48');
-                @ini_set('session.sid_bits_per_character', '6');
+                naab_ini_set_safe('session.sid_length', '48');
+                naab_ini_set_safe('session.sid_bits_per_character', '6');
             }
 
-            if (!@session_start()) {
+            if (!@session_start($sessionOptions)) {
                 self::$error = 'session_start_failed';
                 return false;
             }
@@ -978,28 +1371,26 @@ final class NaabSession
                 $_SESSION['naab_created'] = time();
                 // A brand-new session already has a fresh ID. Only rotate an
                 // ID supplied by the client, which is the fixation case.
-                if ($hadSessionCookie) {
-                    @session_regenerate_id(true);
+                if ($hadSessionCookie && !naab_session_regenerate()) {
+                    // Never continue on a client-supplied ID we could not rotate.
+                    $_SESSION = [];
+                    self::$error = 'session_regeneration_failed';
+                    return false;
                 }
             }
         } elseif (!hash_equals((string) $_SESSION['naab_ua'], $uaHash)) {
             // Bind the session to the client's user agent. A mismatch means an
             // unexpected client: drop privileges rather than continue.
             $_SESSION = [];
-            @session_regenerate_id(true);
+            if (!naab_session_regenerate()) {
+                self::$error = 'session_regeneration_failed';
+                return false;
+            }
             $_SESSION['naab_ua'] = $uaHash;
             $_SESSION['naab_created'] = time();
         }
 
         return true;
-    }
-
-    public static function age()
-    {
-        if (!isset($_SESSION['naab_created'])) {
-            return 0;
-        }
-        return time() - (int) $_SESSION['naab_created'];
     }
 }
 
@@ -1026,10 +1417,24 @@ function naab_csrf_rotate()
     return $_SESSION['naab_csrf'];
 }
 
-function naab_send_security_headers($nonce, $isHttps)
+/** Send the host-scoped HSTS header once (no includeSubDomains/preload). */
+function naab_send_hsts_header()
 {
-    if (headers_sent()) {
+    static $sent = false;
+    if ($sent || naab_headers_sent() || !function_exists('header')) {
         return;
+    }
+    $sent = true;
+    header('Strict-Transport-Security: max-age=31536000');
+}
+
+function naab_send_security_headers($nonce, $isHttps = null)
+{
+    if (naab_headers_sent() || !function_exists('header')) {
+        return;
+    }
+    if ($isHttps) {
+        naab_send_hsts_header();
     }
     header('X-Content-Type-Options: nosniff');
     header('X-Frame-Options: DENY');
@@ -1060,76 +1465,106 @@ function naab_nonce()
 
 final class NaabThrottle
 {
-    private $file;
+    private $buckets = [];
+    private $dir = null;
     private $maxAttempts;
     private $lockoutSeconds;
+    /** Set by bump(): the just-reserved attempt exceeded a bucket budget. */
+    private $reserveExceeded = false;
+    private $lockDegraded = false;
+    /** Identity (seed + client key) the session mirror belongs to. */
+    private $sessionKey = '';
 
     public function __construct($seed, $maxAttempts = 5, $lockoutSeconds = 300)
     {
-        $this->maxAttempts = (int) $maxAttempts;
+        $this->maxAttempts = max(1, (int) $maxAttempts);
         $this->lockoutSeconds = (int) $lockoutSeconds;
-        $dir = NaabStore::dir();
-        $ip = naab_client_ip();
-        if ($dir && $ip !== '') {
-            $key = hash('sha256', $seed . '|' . $ip);
-            $this->file = rtrim($dir, '/\\') . DIRECTORY_SEPARATOR . '.throttle-' . substr($key, 0, 32) . '.json';
-        } else {
-            $this->file = null;
+        $ipKey = naab_throttle_ip_key(naab_client_ip());
+        // Session counters are only meaningful for the exact throttle
+        // identity (seed + normalised client) that produced them. Without
+        // this binding, one IP's failures would poison another IP's bucket
+        // through a shared browser session (dock/VPN/address rotation).
+        $this->sessionKey = hash('sha256', $seed . '|' . ($ipKey !== '' ? $ipKey : '__global__'));
+        $this->dir = NaabStore::dir();
+        if (!$this->dir) {
+            return;
         }
+        if ($ipKey !== '') {
+            $this->buckets[] = [
+                'file'      => $this->bucketFile($seed . '|' . $ipKey),
+                'threshold' => $this->maxAttempts,
+                'primary'   => true,
+            ];
+        }
+        // Install-wide bucket with a higher threshold: address rotation
+        // (e.g. across IPv6 prefixes) cannot reset the failure budget,
+        // while a single hostile source cannot lock out the administrator
+        // at the ordinary per-address threshold.
+        $this->buckets[] = [
+            'file'      => $this->bucketFile($seed . '|__global__'),
+            'threshold' => max(40, $this->maxAttempts * 8),
+            'primary'   => $ipKey === '',
+        ];
+    }
+
+    private function bucketFile($material)
+    {
+        $key = hash('sha256', $material);
+        return rtrim($this->dir, '/\\') . DIRECTORY_SEPARATOR . '.throttle-' . substr($key, 0, 32) . '.json';
     }
 
     public function remainingLockSeconds()
     {
-        $state = $this->read();
-        $until = isset($state['until']) ? (int) $state['until'] : 0;
+        $until = $this->sessionUntil();
+        foreach ($this->buckets as $bucket) {
+            $state = $this->readBucket($bucket['file']);
+            $until = max($until, (int) $state['until']);
+        }
         $left = $until - time();
         return $left > 0 ? $left : 0;
     }
 
-    public function attempts()
-    {
-        $state = $this->read();
-        return isset($state['fails']) ? (int) $state['fails'] : 0;
-    }
-
+    /** Count a failure (with the small increasing delay) and return primary fails. */
     public function registerFailure()
     {
-        $now = time();
-        $fp = null;
-        if ($this->file) {
-            $fp = @fopen($this->file, 'c+');
-            if ($fp) {
-                @chmod($this->file, 0600);
-                @flock($fp, LOCK_EX);
-            }
-        }
-        $state = $this->read($fp);
-        $last = isset($state['last']) ? (int) $state['last'] : 0;
-        $until = isset($state['until']) ? (int) $state['until'] : 0;
-        $decayWindow = max($this->lockoutSeconds * 2, 3600);
-        if ($last > 0 && ($now - $last) > $decayWindow && $until <= $now) {
-            $state['fails'] = 0;
-            $state['until'] = 0;
-        }
-        $fails = (isset($state['fails']) ? (int) $state['fails'] : 0) + 1;
-        $state['fails'] = $fails;
-        $state['last'] = $now;
-        if ($fails >= $this->maxAttempts) {
-            $over = $fails - $this->maxAttempts;
-            $state['until'] = $now + min($this->lockoutSeconds * (1 + $over), 86400);
-        }
-        $this->write($state, $fp);
-        if (is_resource($fp)) {
-            @flock($fp, LOCK_UN);
-            @fclose($fp);
-        }
-        $_SESSION['naab_fails'] = $fails;
-        $_SESSION['naab_until'] = isset($state['until']) ? (int) $state['until'] : 0;
-        $_SESSION['naab_fails_last'] = $now;
-        // Small increasing delay to slow automated guessing.
-        $delayMs = min(200 * $fails, 1500);
-        usleep($delayMs * 1000);
+        $fails = $this->bump();
+        $this->penaltyDelay($fails);
         return $fails;
+    }
+
+    /**
+     * Atomically count an attempt BEFORE password verification, so parallel
+     * requests cannot all pass the lock check before any failure lands.
+     * Cleared on success, kept on failure (do not also registerFailure()).
+     * Callers must check reserveAttemptExhausted() afterwards and refuse
+     * verification (429) when it is true: counting alone does not bound
+     * the number of guesses a parallel burst can verify.
+     */
+    public function reserveAttempt()
+    {
+        return $this->bump();
+    }
+
+    /**
+     * True when the most recent reservation was counted against a bucket
+     * that was already locked (a parallel burst whose members all passed
+     * the pre-check together). The attempt that exactly reaches the
+     * threshold is the last allowed verification; the first attempt after
+     * a lockout expires is verified again (one free try per window), even
+     * though it increments the counter past the threshold.
+     */
+    public function reserveAttemptExhausted()
+    {
+        return (bool) $this->reserveExceeded;
+    }
+
+    /** Small increasing delay to slow automated guessing. */
+    public function penaltyDelay($fails)
+    {
+        $delayMs = min(200 * max(1, (int) $fails), 1500);
+        if (function_exists('usleep')) {
+            @usleep($delayMs * 1000);
+        }
     }
 
     public function clear()
@@ -1137,47 +1572,245 @@ final class NaabThrottle
         $_SESSION['naab_fails'] = 0;
         $_SESSION['naab_until'] = 0;
         $_SESSION['naab_fails_last'] = 0;
-        if ($this->file) {
-            @unlink($this->file);
+        $_SESSION['naab_fails_key'] = $this->sessionKey;
+        foreach ($this->buckets as $bucket) {
+            if (empty($bucket['primary'])) {
+                // The install-wide bucket must survive a routine successful
+                // login: clearing it would re-arm the distributed-guessing
+                // budget that address rotation is supposed to remain bounded
+                // by. It decays on its own via the normal decay window.
+                continue;
+            }
+            // Reset under the bucket lock instead of unlinking: a concurrent
+            // bump() holding an open handle to an unlinked inode would
+            // otherwise write its increment into a file nobody reads again.
+            $this->resetBucketLocked($bucket['file']);
+        }
+        $this->reserveExceeded = false;
+    }
+
+    /** Zero one bucket file while holding its lock (race-free reset). */
+    private function resetBucketLocked($file)
+    {
+        if (function_exists('is_link') && @is_link($file)) {
+            return; // never follow a planted symlink out of the state dir
+        }
+        $zero = '{"fails":0,"until":0,"last":0}';
+        try {
+            if (function_exists('fopen') && function_exists('flock')) {
+                $fp = @fopen($file, 'c+');
+                if (is_resource($fp)) {
+                    if (@flock($fp, LOCK_EX)) {
+                        if (function_exists('rewind')) {
+                            @rewind($fp);
+                        }
+                        if (function_exists('ftruncate')) {
+                            @ftruncate($fp, 0);
+                        }
+                        if (function_exists('fwrite')) {
+                            @fwrite($fp, $zero);
+                        }
+                        if (function_exists('fflush')) {
+                            @fflush($fp);
+                        }
+                        @flock($fp, LOCK_UN);
+                        if (function_exists('fclose')) {
+                            @fclose($fp);
+                        }
+                        return;
+                    }
+                    if (function_exists('fclose')) {
+                        @fclose($fp);
+                    }
+                }
+            }
+        } catch (Throwable $e) {
+            // Fall through to the locked rewrite below.
+        }
+        if (function_exists('file_put_contents')) {
+            @file_put_contents($file, $zero, LOCK_EX);
+        }
+        if (function_exists('chmod')) {
+            @chmod($file, 0600);
         }
     }
 
-    private function read($fp = null)
+    private function bump()
+    {
+        $now = time();
+        $decayWindow = max($this->lockoutSeconds * 2, 3600);
+        $primaryFails = 0;
+        $this->reserveExceeded = false;
+        $this->lockDegraded = false;
+
+        if (!$this->buckets) {
+            // Session-only fallback (storage momentarily unavailable).
+            $state = $this->sessionState();
+            if ($state['last'] > 0 && ($now - $state['last']) > $decayWindow && $state['until'] <= $now) {
+                $state = ['fails' => 0, 'until' => 0, 'last' => 0];
+            }
+            if ($state['until'] > $now) {
+                // Already locked (parallel burst): count nothing further,
+                // so the lockout end cannot be extended by extra attempts.
+                $this->reserveExceeded = true;
+            } else {
+                $state['fails']++;
+                $state['last'] = $now;
+                if ($state['fails'] >= $this->maxAttempts) {
+                    $state['until'] = $now + min($this->lockoutSeconds * (1 + ($state['fails'] - $this->maxAttempts)), 86400);
+                }
+                // NOTE: fails > threshold alone is NOT exhaustion. After a
+                // lockout expires, the first new attempt increments past the
+                // threshold and must still be verified (one free try per
+                // lockout window); only an attempt counted while already
+                // locked (a parallel burst) is refused unverified.
+            }
+            $this->syncSession($state);
+            return (int) $state['fails'];
+        }
+
+        foreach ($this->buckets as $bucket) {
+            $state = $this->bumpBucket($bucket, $now, $decayWindow);
+            $bucketLocked = !empty($state['_locked']);
+            unset($state['_locked']);
+            // Exhaustion is set inside bumpBucket() only when the bucket was
+            // already locked at bump time (parallel burst). A post-expiry
+            // attempt that increments past the threshold is verified.
+            if (!empty($bucket['primary'])) {
+                $primaryFails = (int) $state['fails'];
+                $this->syncSession($state);
+                if (!$bucketLocked) {
+                    // The file count may be lost under contention; the synced
+                    // session counter above remains authoritative for it.
+                    $this->lockDegraded = true;
+                }
+            } elseif (!$bucketLocked) {
+                // Degraded non-primary bucket: keep the strictest known
+                // count in the session mirror instead of losing it silently.
+                $session = $this->sessionState();
+                $this->syncSession([
+                    'fails' => max($session['fails'], (int) $state['fails']),
+                    'until' => max($session['until'], (int) $state['until']),
+                    'last'  => max($session['last'], (int) $state['last']),
+                ]);
+                $this->lockDegraded = true;
+            }
+        }
+        $this->pruneExpired($now, $decayWindow);
+        return $primaryFails;
+    }
+
+    private function bumpBucket(array $bucket, $now, $decayWindow)
+    {
+        $file = $bucket['file'];
+        $fp = null;
+        $locked = false;
+        try {
+            if (function_exists('fopen') && !(function_exists('is_link') && @is_link($file))) {
+                $fp = @fopen($file, 'c+');
+            }
+            if (is_resource($fp)) {
+                if (function_exists('chmod')) {
+                    @chmod($file, 0600);
+                }
+                if (function_exists('flock')) {
+                    $locked = (bool) @flock($fp, LOCK_EX);
+                }
+            }
+        } catch (Throwable $e) {
+            $fp = null;
+            $locked = false;
+        }
+        if (!$locked) {
+            // Fail closed: without the bucket lock the durable count cannot
+            // be trusted (a session-only counter is client-rotatable), so
+            // this attempt must be refused without verification instead of
+            // being verified against a counter an attacker can reset by
+            // dropping their session cookie.
+            $this->reserveExceeded = true;
+            $this->lockDegraded = true;
+        }
+        $state = $this->readBucket($file, is_resource($fp) ? $fp : null);
+        if (!empty($bucket['primary'])) {
+            $session = $this->sessionState();
+            $state['fails'] = max($state['fails'], $session['fails']);
+            $state['until'] = max($state['until'], $session['until']);
+            $state['last'] = max($state['last'], $session['last']);
+        }
+        if ($state['last'] > 0 && ($now - $state['last']) > $decayWindow && $state['until'] <= $now) {
+            $state = ['fails' => 0, 'until' => 0, 'last' => 0];
+        }
+        $threshold = (int) $bucket['threshold'];
+        if ((int) $state['until'] > $now) {
+            // Already locked when this attempt was counted (a parallel burst
+            // that passed the pre-check together): do not verify it, and do
+            // not extend the lockout by counting it.
+            $this->reserveExceeded = true;
+        } else {
+            $state['fails']++;
+            $state['last'] = $now;
+            if ($state['fails'] >= $threshold) {
+                $state['until'] = $now + min($this->lockoutSeconds * (1 + ($state['fails'] - $threshold)), 86400);
+            }
+            // fails > threshold here means the lockout already expired and
+            // this is the first attempt of a new window: still verified.
+            // Only the wasLocked branch above marks exhaustion.
+        }
+        // Only a locked handle may be truncate-written; an unlocked handle
+        // would race the legitimate holder. Without any handle, the locked
+        // rewrite in writeBucket() is the last resort.
+        $this->writeBucket($file, $state, ($locked && is_resource($fp)) ? $fp : (!is_resource($fp) ? null : false));
+        if (is_resource($fp)) {
+            if ($locked && function_exists('flock')) {
+                @flock($fp, LOCK_UN);
+            }
+            if (function_exists('fclose')) {
+                @fclose($fp);
+            }
+        }
+        $state['_locked'] = $locked;
+        return $state;
+    }
+
+    private function readBucket($file, $fp = null)
     {
         $state = ['fails' => 0, 'until' => 0, 'last' => 0];
-        if (isset($_SESSION['naab_fails'])) {
-            $state['fails'] = (int) $_SESSION['naab_fails'];
-        }
-        if (isset($_SESSION['naab_until'])) {
-            $state['until'] = (int) $_SESSION['naab_until'];
-        }
-        if (isset($_SESSION['naab_fails_last'])) {
-            $state['last'] = (int) $_SESSION['naab_fails_last'];
+        if (!is_resource($fp) && $file && function_exists('is_link') && @is_link($file)) {
+            return $state; // never follow a planted symlink
         }
         $raw = false;
-        if (is_resource($fp)) {
-            @rewind($fp);
-            $raw = @fread($fp, 2048);
-        } elseif ($this->file && @is_file($this->file)) {
-            $raw = @file_get_contents($this->file, false, null, 0, 2048);
+        try {
+            if (is_resource($fp)) {
+                if (function_exists('rewind')) {
+                    @rewind($fp);
+                }
+                $raw = function_exists('fread') ? @fread($fp, 2048) : false;
+            } elseif ($file && function_exists('is_file') && function_exists('file_get_contents') && @is_file($file)) {
+                $raw = @file_get_contents($file, false, null, 0, 2048);
+            }
+        } catch (Throwable $e) {
+            return $state;
         }
-        if (is_string($raw) && $raw !== '') {
-            $decoded = json_decode($raw, true);
+        if (is_string($raw) && $raw !== '' && function_exists('json_decode')) {
+            $decoded = @json_decode($raw, true);
             if (is_array($decoded)) {
-                $state['fails'] = max($state['fails'], isset($decoded['fails']) ? (int) $decoded['fails'] : 0);
-                $state['until'] = max($state['until'], isset($decoded['until']) ? (int) $decoded['until'] : 0);
-                $state['last']  = max($state['last'], isset($decoded['last']) ? (int) $decoded['last'] : 0);
+                $state['fails'] = isset($decoded['fails']) ? (int) $decoded['fails'] : 0;
+                $state['until'] = isset($decoded['until']) ? (int) $decoded['until'] : 0;
+                $state['last'] = isset($decoded['last']) ? (int) $decoded['last'] : 0;
             }
         }
         return $state;
     }
 
-    private function write(array $state, $fp = null)
+    private function writeBucket($file, array $state, $fp = null)
     {
-        if (!$this->file) {
+        if (!function_exists('json_encode')) {
             return;
         }
-        $json = json_encode([
+        if (!is_resource($fp) && function_exists('is_link') && @is_link($file)) {
+            return; // never follow a planted symlink
+        }
+        $json = @json_encode([
             'fails' => (int) $state['fails'],
             'until' => (int) $state['until'],
             'last'  => isset($state['last']) ? (int) $state['last'] : time(),
@@ -1185,18 +1818,185 @@ final class NaabThrottle
         if (!is_string($json)) {
             return;
         }
-        if (is_resource($fp)) {
-            @rewind($fp);
-            @ftruncate($fp, 0);
-            @fwrite($fp, $json);
-            @fflush($fp);
+        if ($fp === false) {
+            // Unlocked handle: writing would race the lock holder. The
+            // session mirror (see bump()) carries this count instead.
             return;
         }
-        @file_put_contents($this->file, $json, LOCK_EX);
-        @chmod($this->file, 0600);
+        try {
+            if (is_resource($fp)) {
+                if (function_exists('rewind')) {
+                    @rewind($fp);
+                }
+                if (function_exists('ftruncate')) {
+                    @ftruncate($fp, 0);
+                }
+                if (function_exists('fwrite')) {
+                    @fwrite($fp, $json);
+                }
+                if (function_exists('fflush')) {
+                    @fflush($fp);
+                }
+                return;
+            }
+            if (function_exists('file_put_contents')) {
+                @file_put_contents($file, $json, LOCK_EX);
+            }
+            if (function_exists('chmod')) {
+                @chmod($file, 0600);
+            }
+        } catch (Throwable $e) {
+            // Session counters remain as fallback.
+        }
+    }
+
+    private function sessionState()
+    {
+        $storedKey = isset($_SESSION['naab_fails_key']) && is_string($_SESSION['naab_fails_key']) ? $_SESSION['naab_fails_key'] : '';
+        if ($storedKey === '' || $this->sessionKey === '' || !hash_equals($this->sessionKey, $storedKey)) {
+            // Counters from a different seed/client must never leak into
+            // this throttle instance (cross-IP/session poisoning).
+            return ['fails' => 0, 'until' => 0, 'last' => 0];
+        }
+        return [
+            'fails' => isset($_SESSION['naab_fails']) ? (int) $_SESSION['naab_fails'] : 0,
+            'until' => isset($_SESSION['naab_until']) ? (int) $_SESSION['naab_until'] : 0,
+            'last'  => isset($_SESSION['naab_fails_last']) ? (int) $_SESSION['naab_fails_last'] : 0,
+        ];
+    }
+
+    private function sessionUntil()
+    {
+        return (int) $this->sessionState()['until'];
+    }
+
+    private function syncSession(array $state)
+    {
+        $_SESSION['naab_fails'] = (int) $state['fails'];
+        $_SESSION['naab_until'] = (int) $state['until'];
+        $_SESSION['naab_fails_last'] = (int) $state['last'];
+        $_SESSION['naab_fails_key'] = $this->sessionKey;
+    }
+
+    /**
+     * Drop expired per-address counters so they cannot accumulate forever.
+     * mtime is only a cheap pre-filter: the authoritative check (`until`)
+     * is re-read under the bucket lock, so a still-locked bucket whose
+     * lockout was escalated past the decay window is never unlocked early.
+     * Already-zero expired files are unlinked while holding the lock (and
+     * do not consume the scan budget); expired non-zero files are reset to
+     * zero under the lock so their mtime refreshes the decay window.
+     */
+    private function pruneExpired($now, $decayWindow)
+    {
+        if (!$this->dir || !function_exists('scandir') || !function_exists('filemtime')) {
+            return;
+        }
+        try {
+            $entries = @scandir($this->dir);
+        } catch (Throwable $e) {
+            return;
+        }
+        if (!is_array($entries)) {
+            return;
+        }
+        $kept = 0;
+        foreach ($entries as $entry) {
+            if (strpos($entry, '.throttle-') !== 0 || substr($entry, -5) !== '.json') {
+                continue;
+            }
+            $path = rtrim($this->dir, '/\\') . DIRECTORY_SEPARATOR . $entry;
+            if (function_exists('is_link') && @is_link($path)) {
+                continue;
+            }
+            $mtime = @filemtime($path);
+            if ($mtime === false || $mtime >= $now - $decayWindow) {
+                continue;
+            }
+            if ($this->pruneBucketLocked($path, $now) === 'kept' && ++$kept > 500) {
+                break;
+            }
+        }
+    }
+
+    /** Prune one stale bucket under its lock. Returns kept|reset|deleted|skip. */
+    private function pruneBucketLocked($path, $now)
+    {
+        if (!function_exists('fopen') || !function_exists('flock')) {
+            return 'skip';
+        }
+        $fp = null;
+        try {
+            $fp = @fopen($path, 'c+');
+            if (!is_resource($fp) || !@flock($fp, LOCK_EX)) {
+                if (is_resource($fp) && function_exists('fclose')) {
+                    @fclose($fp);
+                }
+                return 'skip';
+            }
+            if (function_exists('fstat') && function_exists('stat')) {
+                $fst = @fstat($fp);
+                $pst = @stat($path);
+                if (is_array($fst) && is_array($pst) && !empty($fst['ino']) && !empty($pst['ino'])
+                    && ($fst['ino'] !== $pst['ino'] || (isset($fst['dev'], $pst['dev']) && $fst['dev'] !== $pst['dev']))) {
+                    @flock($fp, LOCK_UN);
+                    @fclose($fp);
+                    return 'skip'; // path was replaced after open; not ours to prune
+                }
+            }
+            if (function_exists('rewind')) {
+                @rewind($fp);
+            }
+            $raw = function_exists('fread') ? @fread($fp, 2048) : false;
+            $state = ['fails' => 0, 'until' => 0, 'last' => 0];
+            if (is_string($raw) && $raw !== '' && function_exists('json_decode')) {
+                $decoded = @json_decode($raw, true);
+                if (is_array($decoded)) {
+                    $state['fails'] = isset($decoded['fails']) ? (int) $decoded['fails'] : 0;
+                    $state['until'] = isset($decoded['until']) ? (int) $decoded['until'] : 0;
+                }
+            }
+            if ((int) $state['until'] > $now) {
+                @flock($fp, LOCK_UN);
+                @fclose($fp);
+                return 'kept'; // still locked (escalated lockout): leave it alone
+            }
+            if ((int) $state['fails'] === 0) {
+                if (function_exists('unlink')) {
+                    @unlink($path);
+                }
+                @flock($fp, LOCK_UN);
+                @fclose($fp);
+                return 'deleted';
+            }
+            if (function_exists('rewind')) {
+                @rewind($fp);
+            }
+            if (function_exists('ftruncate')) {
+                @ftruncate($fp, 0);
+            }
+            if (function_exists('fwrite')) {
+                @fwrite($fp, '{"fails":0,"until":0,"last":0}');
+            }
+            if (function_exists('fflush')) {
+                @fflush($fp);
+            }
+            @flock($fp, LOCK_UN);
+            @fclose($fp);
+            return 'reset';
+        } catch (Throwable $e) {
+            if (is_resource($fp)) {
+                if (function_exists('flock')) {
+                    @flock($fp, LOCK_UN);
+                }
+                if (function_exists('fclose')) {
+                    @fclose($fp);
+                }
+            }
+            return 'skip';
+        }
     }
 }
-
 /* ---------------------------------------------------------------------------
  * Authentication
  * -------------------------------------------------------------------------*/
@@ -1213,8 +2013,20 @@ final class NaabAuth
         if ($version === '' || !hash_equals((string) NaabStore::authVersion(), $version)) {
             $ua = isset($_SERVER['HTTP_USER_AGENT']) ? substr((string) $_SERVER['HTTP_USER_AGENT'], 0, 255) : '';
             $_SESSION = ['naab_ua' => hash('sha256', $ua), 'naab_created' => time()];
-            if (session_status() === PHP_SESSION_ACTIVE) {
-                @session_regenerate_id(true);
+            if (naab_session_is_active()) {
+                naab_session_regenerate();
+            }
+            naab_csrf_rotate();
+            return false;
+        }
+        // Absolute lifetime cap: activity extends the idle window but must
+        // never keep a stolen session cookie alive indefinitely.
+        $created = isset($_SESSION['naab_created']) ? (int) $_SESSION['naab_created'] : 0;
+        if ($created > 0 && (time() - $created) > 86400) {
+            $ua = isset($_SERVER['HTTP_USER_AGENT']) ? substr((string) $_SERVER['HTTP_USER_AGENT'], 0, 255) : '';
+            $_SESSION = ['naab_ua' => hash('sha256', $ua), 'naab_created' => time()];
+            if (naab_session_is_active()) {
+                naab_session_regenerate();
             }
             naab_csrf_rotate();
             return false;
@@ -1225,8 +2037,8 @@ final class NaabAuth
             // Keep a valid session so the login form's CSRF token survives.
             $ua = isset($_SERVER['HTTP_USER_AGENT']) ? substr((string) $_SERVER['HTTP_USER_AGENT'], 0, 255) : '';
             $_SESSION = ['naab_ua' => hash('sha256', $ua), 'naab_created' => time()];
-            if (session_status() === PHP_SESSION_ACTIVE) {
-                @session_regenerate_id(true);
+            if (naab_session_is_active()) {
+                naab_session_regenerate();
             }
             naab_csrf_rotate();
             return false;
@@ -1252,7 +2064,11 @@ final class NaabAuth
                 NaabStore::savePasswordHash($newHash, false, $hash);
             }
         }
-        @session_regenerate_id(true);
+        if (!naab_session_regenerate()) {
+            // Continuing on the pre-login ID would defeat fixation protection.
+            $_SESSION = [];
+            return false;
+        }
         $_SESSION['naab_auth'] = true;
         $_SESSION['naab_auth_version'] = NaabStore::authVersion();
         $_SESSION['naab_last'] = time();
@@ -1264,30 +2080,63 @@ final class NaabAuth
     /** Change the administrator password after verifying the current one. */
     public static function changePassword($current, $new)
     {
+        return self::changePasswordDetailed($current, $new) === 'ok';
+    }
+
+    /**
+     * As changePassword(), but distinguishes outcomes. In particular
+     * 'saved_session_failed' means the new password IS in effect (other
+     * sessions are already signed out) and only the session upgrade failed,
+     * so the caller must not report it as a wrong current password.
+     */
+    public static function changePasswordDetailed($current, $new)
+    {
         if (!is_string($current) || !is_string($new) || $new === '' || strlen($current) > 4096 || strlen($new) > 4096) {
-            return false;
+            return 'invalid';
         }
         $hash = NaabStore::passwordHash();
         if (!is_string($hash) || !password_verify($current, $hash)) {
-            return false;
+            return 'wrong_current';
         }
         $newHash = password_hash($new, PASSWORD_DEFAULT);
         if (!is_string($newHash) || !NaabStore::savePasswordHash($newHash, true, $hash)) {
-            return false;
+            return 'save_failed';
         }
-        @session_regenerate_id(true);
+        if (!naab_session_regenerate()) {
+            $_SESSION = [];
+            return 'saved_session_failed';
+        }
         $_SESSION['naab_auth'] = true;
         $_SESSION['naab_auth_version'] = NaabStore::authVersion();
         $_SESSION['naab_last'] = time();
         naab_csrf_rotate();
-        return true;
+        return 'ok';
     }
 
     public static function logout()
     {
+        $wasActive = naab_session_is_active();
+        $params = null;
+        if ($wasActive && function_exists('session_get_cookie_params') && function_exists('session_name')) {
+            $params = @session_get_cookie_params();
+            if (!is_array($params)) {
+                $params = null;
+            }
+        }
         $_SESSION = [];
-        if (session_status() === PHP_SESSION_ACTIVE) {
+        if ($wasActive && function_exists('session_destroy')) {
             @session_destroy();
+        }
+        if ($params !== null && function_exists('setcookie') && function_exists('session_name')) {
+            // Expire the browser cookie too, not only the server session.
+            @setcookie(session_name(), '', [
+                'expires'  => time() - 42000,
+                'path'     => isset($params['path']) ? (string) $params['path'] : '/',
+                'domain'   => isset($params['domain']) ? (string) $params['domain'] : '',
+                'secure'   => !empty($params['secure']),
+                'httponly' => !empty($params['httponly']),
+                'samesite' => isset($params['samesite']) && is_string($params['samesite']) && $params['samesite'] !== '' ? $params['samesite'] : 'Lax',
+            ]);
         }
     }
 }
@@ -1301,11 +2150,45 @@ function naab_run_command(array $command, $timeoutMs = 800, $maxOutput = 4096)
     if (!naab_config('command_probes', false)) {
         return ['ok' => false, 'reason' => 'disabled', 'stdout' => '', 'stderr' => '', 'exit' => null];
     }
-    if (!function_exists('proc_open')) {
-        return ['ok' => false, 'reason' => 'proc_open_unavailable', 'stdout' => '', 'stderr' => '', 'exit' => null];
+    $isWindows = DIRECTORY_SEPARATOR === '\\';
+    // proc_get_status + usleep are required by the post-EOF deadline poll
+    // below: without them proc_close() could block past the deadline on a
+    // child that closed its stdio but never exits. Refuse to spawn instead.
+    $required = ['proc_open', 'proc_close', 'proc_terminate', 'proc_get_status', 'usleep', 'fread', 'fclose', 'feof', 'stream_set_blocking'];
+    if (!$isWindows) {
+        $required[] = 'stream_select';
+    }
+    foreach ($required as $fn) {
+        if (!function_exists($fn)) {
+            return ['ok' => false, 'reason' => 'proc_open_unavailable', 'stdout' => '', 'stderr' => '', 'exit' => null];
+        }
     }
     if (!$command) {
         return ['ok' => false, 'reason' => 'empty_command', 'stdout' => '', 'stderr' => '', 'exit' => null];
+    }
+    // Defence in depth: this helper executes argv directly, so only ever
+    // accept an absolute executable path (both current callers pass fixed
+    // allowlisted paths). A bare name would resolve via PATH/cwd.
+    $argv0 = isset($command[0]) ? $command[0] : null;
+    $argv0IsAbsolute = is_string($argv0) && $argv0 !== ''
+        && ($argv0[0] === '/' || $argv0[0] === '\\' || preg_match('/^[A-Za-z]:[\\\\\/]/', $argv0) === 1);
+    if (!$argv0IsAbsolute) {
+        return ['ok' => false, 'reason' => 'invalid_command', 'stdout' => '', 'stderr' => '', 'exit' => null];
+    }
+
+    // Total budget for every probe spawned during one report, so a hanging
+    // allow-listed binary cannot hold a worker for dozens of timeouts.
+    static $budgetEnd = null;
+    if ($budgetEnd === null) {
+        $budgetEnd = microtime(true) + 5.0;
+    }
+    $remainingMs = (int) round(($budgetEnd - microtime(true)) * 1000);
+    if ($remainingMs <= 0) {
+        return ['ok' => false, 'reason' => 'probe_budget_exhausted', 'stdout' => '', 'stderr' => '', 'exit' => null];
+    }
+    $timeoutMs = (int) min($timeoutMs, $remainingMs);
+    if ($timeoutMs <= 0) {
+        return ['ok' => false, 'reason' => 'probe_budget_exhausted', 'stdout' => '', 'stderr' => '', 'exit' => null];
     }
 
     $descriptors = [
@@ -1314,12 +2197,27 @@ function naab_run_command(array $command, $timeoutMs = 800, $maxOutput = 4096)
         2 => ['pipe', 'w'],
     ];
     $options = ['suppress_errors' => true];
-    if (DIRECTORY_SEPARATOR === '\\') {
+    if ($isWindows) {
         $options['bypass_shell'] = true;
     }
 
+    // Non-writable cwd and a minimal environment: wrapper binaries must not
+    // pick up configuration or hooks from the web process environment/cwd.
+    $cwd = $isWindows ? (naab_getenv('SystemRoot') ?: 'C:\\') : '/';
+    $env = [];
+    foreach (['PATH', 'SystemRoot', 'TEMP', 'TMP', 'TMPDIR', 'HOME', 'USERPROFILE', 'LANG', 'LC_ALL'] as $envName) {
+        $envValue = naab_getenv($envName);
+        if (is_string($envValue) && $envValue !== '') {
+            $env[$envName] = $envValue;
+        }
+    }
+
     $pipes = [];
-    $process = @proc_open($command, $descriptors, $pipes, null, null, $options);
+    try {
+        $process = @proc_open($command, $descriptors, $pipes, $cwd, $env, $options);
+    } catch (Throwable $e) {
+        $process = false;
+    }
     if (!is_resource($process)) {
         return ['ok' => false, 'reason' => 'spawn_failed', 'stdout' => '', 'stderr' => '', 'exit' => null];
     }
@@ -1341,7 +2239,7 @@ function naab_run_command(array $command, $timeoutMs = 800, $maxOutput = 4096)
     while (true) {
         $read = [];
         foreach ([1, 2] as $fd) {
-            if (isset($pipes[$fd]) && is_resource($pipes[$fd]) && !feof($pipes[$fd])) {
+            if (isset($pipes[$fd]) && is_resource($pipes[$fd]) && !@feof($pipes[$fd])) {
                 $read[] = $pipes[$fd];
             }
         }
@@ -1352,11 +2250,26 @@ function naab_run_command(array $command, $timeoutMs = 800, $maxOutput = 4096)
             $timedOut = true;
             break;
         }
-        $write = null;
-        $except = null;
-        $ready = @stream_select($read, $write, $except, 0, 50000);
-        if ($ready === false) {
-            break;
+        if ($isWindows) {
+            // stream_select() on Windows pipes can block far past its
+            // timeout; poll non-blocking reads instead so the deadline
+            // is honoured promptly.
+            if (function_exists('usleep')) {
+                @usleep(10000);
+            }
+        } else {
+            $write = null;
+            $except = null;
+            $ready = @stream_select($read, $write, $except, 0, 50000);
+            if ($ready === false) {
+                if (microtime(true) > $deadline) {
+                    $timedOut = true;
+                }
+                break;
+            }
+            if ($ready === 0) {
+                continue;
+            }
         }
         foreach ($read as $stream) {
             $chunk = @fread($stream, 1024);
@@ -1375,7 +2288,31 @@ function naab_run_command(array $command, $timeoutMs = 800, $maxOutput = 4096)
         }
     }
 
-    $exit = null;
+    $exitFromStatus = null;
+    if (!$timedOut && function_exists('proc_get_status')) {
+        // Both pipes at EOF do not prove the child exited: it may have
+        // closed its stdio and kept running (or daemonised). Poll until
+        // exit or the deadline instead of blocking forever in proc_close().
+        while (true) {
+            $procStatus = @proc_get_status($process);
+            if (!is_array($procStatus) || empty($procStatus['running'])) {
+                if (is_array($procStatus) && isset($procStatus['exitcode']) && is_int($procStatus['exitcode']) && $procStatus['exitcode'] >= 0) {
+                    $exitFromStatus = $procStatus['exitcode'];
+                }
+                break;
+            }
+            if (microtime(true) > $deadline) {
+                $timedOut = true;
+                break;
+            }
+            if (function_exists('usleep')) {
+                @usleep(10000);
+            } else {
+                break;
+            }
+        }
+    }
+
     if ($timedOut) {
         @proc_terminate($process, 9);
     }
@@ -1385,7 +2322,9 @@ function naab_run_command(array $command, $timeoutMs = 800, $maxOutput = 4096)
         }
     }
     $status = @proc_close($process);
-    $exit = is_int($status) ? $status : null;
+    // proc_get_status() may already have reaped the child, in which case
+    // proc_close() reports -1; prefer the observed exit code then.
+    $exit = is_int($status) && $status >= 0 ? $status : ($exitFromStatus !== null ? $exitFromStatus : (is_int($status) ? $status : null));
 
     return [
         'ok'      => !$timedOut && $exit === 0,
@@ -1395,7 +2334,6 @@ function naab_run_command(array $command, $timeoutMs = 800, $maxOutput = 4096)
         'exit'    => $exit,
     ];
 }
-
 /** Extract the first version-looking token from command output. */
 function naab_parse_version_output($output)
 {
@@ -1455,18 +2393,79 @@ final class NaabStore
             return false;
         }
 
-        $docRoot = self::documentRoot();
-        $candidates = self::candidateBases($docRoot);
+        if (defined('NAAB_SYSCHECK_DATA_DIR')) {
+            $pinValue = constant('NAAB_SYSCHECK_DATA_DIR');
+            $pinIsAbsolute = is_string($pinValue) && trim($pinValue) !== ''
+                && ($pinValue[0] === '/' || $pinValue[0] === '\\' || preg_match('/^[A-Za-z]:[\\\\\/]/', $pinValue) === 1);
+            if (!$pinIsAbsolute) {
+                // A defined-but-invalid pin (empty, non-string, relative)
+                // must fail closed, never silently fall through to HOME/tmp
+                // and split the installation across backends.
+                self::$error = 'pinned_invalid';
+                self::$candidates = [[
+                    'path'   => '(invalid NAAB_SYSCHECK_DATA_DIR)',
+                    'kind'   => 'persistent',
+                    'source' => 'configured (NAAB_SYSCHECK_DATA_DIR)',
+                    'result' => 'pinned_invalid',
+                ]];
+                return false;
+            }
+        }
+
+        try {
+            $docRoot = self::documentRoot();
+            $candidates = self::candidateBases($docRoot);
+        } catch (Throwable $e) {
+            // e.g. realpath()/is_dir() disabled by the host: fail closed
+            // with a storage diagnostic instead of propagating an Error.
+            self::$error = 'storage_error';
+            self::$candidates = [];
+            return false;
+        }
         $report = [];
         if (!$candidates) {
             self::$error = 'home_not_found';
             self::$candidates = $report;
             return false;
         }
+        // Without a real document root a web SAPI cannot prove any candidate
+        // is outside the web root, so fail closed instead of guessing from
+        // the script directory (which may be nested inside the real root).
+        if ($docRoot === null && PHP_SAPI !== 'cli' && PHP_SAPI !== 'cli-server') {
+            self::$error = 'document_root_unavailable';
+            foreach ($candidates as $candidate) {
+                $report[] = [
+                    'path'   => $candidate['path'],
+                    'kind'   => $candidate['kind'],
+                    'source' => $candidate['source'],
+                    'result' => 'document_root_unavailable',
+                ];
+            }
+            self::$candidates = $report;
+            return false;
+        }
 
+        $expectedKey = self::installKey();
+        $skippedWithState = false;
         foreach ($candidates as $candidate) {
             $reason = null;
-            $result = self::prepare($candidate['path'], $docRoot, $reason);
+            try {
+                if (!empty($candidate['pinned']) && function_exists('mkdir') && !@is_dir($candidate['path'])) {
+                    // A pinned directory that does not exist yet is created
+                    // (and then validated exactly like any other candidate)
+                    // instead of silently falling through to a home/temp
+                    // location the administrator explicitly did not pin.
+                    @mkdir($candidate['path'], 0700, true);
+                    if (function_exists('clearstatcache')) {
+                        clearstatcache(true, $candidate['path']);
+                    }
+                }
+                $result = self::prepare($candidate['path'], $docRoot, $reason);
+            } catch (Throwable $e) {
+                // e.g. a required filesystem function is disabled.
+                $result = null;
+                $reason = 'storage_error';
+            }
             $report[] = [
                 'path'   => $candidate['path'],
                 'kind'   => $candidate['kind'],
@@ -1474,6 +2473,15 @@ final class NaabStore
                 'result' => $result !== null ? 'selected' : $reason,
             ];
             if ($result !== null) {
+                // If a higher-priority (preferred) backend already holds an
+                // installation but failed preparation this request, silently
+                // falling through to a backend without state would resurrect
+                // unauthenticated first-run setup. Fail closed instead.
+                if ($skippedWithState && !self::stateFileExistsAt($candidate['path'], $expectedKey)) {
+                    self::$error = 'backend_changed';
+                    self::$candidates = $report;
+                    return false;
+                }
                 self::$base = $result['base'];
                 self::$dir = $result['dir'];
                 self::$kind = $candidate['kind'];
@@ -1484,7 +2492,18 @@ final class NaabStore
                 self::$error = null;
                 return true;
             }
+            if (!empty($candidate['pinned'])) {
+                // An explicitly pinned location that cannot be prepared is
+                // fatal: silently using another backend would split the
+                // installation across directories with different passwords.
+                self::$error = $reason;
+                self::$candidates = $report;
+                return false;
+            }
             self::$error = $reason;
+            if (!$skippedWithState && self::stateFileExistsAt($candidate['path'], $expectedKey)) {
+                $skippedWithState = true;
+            }
         }
 
         self::$candidates = $report;
@@ -1514,12 +2533,6 @@ final class NaabStore
     public static function isTemporary()
     {
         return self::kind() === 'temporary';
-    }
-
-    /** Where the selected backend came from, for diagnostics and notices. */
-    public static function source()
-    {
-        return self::init() ? self::$source : null;
     }
 
     public static function error()
@@ -1558,8 +2571,8 @@ final class NaabStore
             'dir'            => $ok ? self::$dir : null,
             'kind'           => $ok ? self::$kind : null,
             'source'         => $ok ? self::$source : null,
-            'mode'           => $ok ? self::fileMode(self::$dir) : null,
-            'outside_root'   => $ok ? !self::isWithin(self::$dir, self::documentRoot()) : null,
+            'mode'           => $ok && DIRECTORY_SEPARATOR !== '\\' ? self::fileMode(self::$dir) : null,
+            'outside_root'   => $ok ? !self::isWithin(self::$dir, self::exclusionRoot(self::documentRoot())) : null,
             'candidates'     => (array) self::$candidates,
         ];
     }
@@ -1585,7 +2598,7 @@ final class NaabStore
         self::$state = null;
 
         $path = self::$dir . DIRECTORY_SEPARATOR . 'state.json';
-        if (!@is_file($path)) {
+        if (!function_exists('is_file') || !@is_file($path)) {
             return null;
         }
         $raw = self::readLocked($path);
@@ -1593,7 +2606,11 @@ final class NaabStore
             self::$error = 'state_unreadable';
             return null;
         }
-        $data = json_decode($raw, true);
+        if (!function_exists('json_decode')) {
+            self::$error = 'state_corrupt';
+            return null;
+        }
+        $data = @json_decode($raw, true);
         if (!is_array($data)) {
             self::$error = 'state_corrupt';
             return null;
@@ -1611,7 +2628,49 @@ final class NaabStore
         if (!self::init()) {
             return false;
         }
-        return @is_file(self::$dir . DIRECTORY_SEPARATOR . 'state.json');
+        return function_exists('is_file') && @is_file(self::$dir . DIRECTORY_SEPARATOR . 'state.json');
+    }
+
+    /** Cheap existence probe for a candidate base without preparing it. */
+    private static function stateFileExistsAt($base, $key)
+    {
+        if (!is_string($base) || $base === '' || !function_exists('is_file')) {
+            return false;
+        }
+        $baseTrimmed = rtrim($base, '/\\');
+        $primary = $baseTrimmed . DIRECTORY_SEPARATOR . '.naab-syscheck' . DIRECTORY_SEPARATOR
+            . $key . DIRECTORY_SEPARATOR . 'state.json';
+        if (@is_file($primary)) {
+            return true;
+        }
+        // Alternate (anti-squatting) layout: key-suffixed container.
+        $alternate = $baseTrimmed . DIRECTORY_SEPARATOR . '.naab-syscheck-' . $key . DIRECTORY_SEPARATOR . 'state.json';
+        return @is_file($alternate);
+    }
+
+    /** Symlink check tolerant of a disabled is_link(). */
+    private static function isLinkPath($path)
+    {
+        if (function_exists('is_link')) {
+            return @is_link($path);
+        }
+        if (function_exists('lstat')) {
+            $st = @lstat($path);
+            return is_array($st) && (($st['mode'] & 0120000) === 0120000);
+        }
+        return false;
+    }
+
+    /** Effective UID from POSIX when observable (avoids a write probe). */
+    private static function expectedUid()
+    {
+        if (function_exists('posix_geteuid')) {
+            $uid = @posix_geteuid();
+            if (is_int($uid)) {
+                return $uid;
+            }
+        }
+        return null;
     }
 
     public static function passwordHash()
@@ -1720,7 +2779,10 @@ final class NaabStore
 
     public static function fileMode($path)
     {
-        if (!@file_exists($path)) {
+        if (!is_string($path) || $path === '' || DIRECTORY_SEPARATOR === '\\') {
+            return null;
+        }
+        if (!function_exists('file_exists') || !function_exists('fileperms') || !@file_exists($path)) {
             return null;
         }
         $perms = @fileperms($path);
@@ -1735,12 +2797,7 @@ final class NaabStore
         if (!self::init()) {
             return false;
         }
-        return !self::isWithin(self::$dir, self::documentRoot());
-    }
-
-    public static function stateFilePath()
-    {
-        return self::dir() !== null ? self::$dir . DIRECTORY_SEPARATOR . 'state.json' : null;
+        return !self::isWithin(self::$dir, self::exclusionRoot(self::documentRoot()));
     }
 
     /* ---------------------------------------------------------------------
@@ -1765,8 +2822,34 @@ final class NaabStore
         if (!is_string($hash) || strlen($hash) < 20) {
             return false;
         }
-        $info = password_get_info($hash);
-        return isset($info['algoName']) && $info['algoName'] !== 'unknown';
+        if (function_exists('password_get_info')) {
+            $info = @password_get_info($hash);
+            return isset($info['algoName']) && $info['algoName'] !== 'unknown';
+        }
+        return (bool) preg_match('/^\$(2y|2a|2b|argon2i|argon2id)\$/', $hash);
+    }
+
+    /**
+     * Deterministic installation key from the canonical script path.
+     * realpath() collapses symlinked/relative spellings of the same file;
+     * on Windows the path is also lower-cased because the filesystem is
+     * case-insensitive, so one deployment cannot split into two installs
+     * (two passwords) through a differently-cased access path.
+     */
+    public static function installKey()
+    {
+        $file = __FILE__;
+        if (function_exists('realpath')) {
+            $real = @realpath($file);
+            if (is_string($real) && $real !== '') {
+                $file = $real;
+            }
+        }
+        $file = str_replace('\\', '/', $file);
+        if (DIRECTORY_SEPARATOR === '\\') {
+            $file = strtolower($file);
+        }
+        return substr(hash('sha256', $file), 0, 16);
     }
 
     /**
@@ -1776,6 +2859,7 @@ final class NaabStore
      */
     private static function prepare($base, $docRoot, &$reason)
     {
+        $excludeRoot = self::exclusionRoot($docRoot);
         $baseReal = @realpath($base);
         if ($baseReal === false || !@is_dir($baseReal)) {
             $reason = 'not_a_directory';
@@ -1785,13 +2869,46 @@ final class NaabStore
             $reason = 'not_writable';
             return null;
         }
-        if (self::isWithin($baseReal, $docRoot)) {
+        if (self::isWithin($baseReal, $excludeRoot)) {
             $reason = 'inside_web_root';
             return null;
         }
 
-        $candidate = rtrim($baseReal, '/\\') . DIRECTORY_SEPARATOR . '.naab-syscheck';
-        if (@is_link($candidate)) {
+        $key = self::installKey();
+        $containerName = '.naab-syscheck';
+        $installIsContainer = false;
+        $primaryContainer = rtrim($baseReal, '/\\') . DIRECTORY_SEPARATOR . '.naab-syscheck';
+        $primaryUnusable = false;
+        if (self::isLinkPath($primaryContainer)) {
+            $primaryUnusable = true;
+        } elseif (function_exists('file_exists') && @file_exists($primaryContainer) && !@is_dir($primaryContainer)) {
+            $primaryUnusable = true;
+        } elseif (@is_dir($primaryContainer)) {
+            $expectedUidEarly = self::expectedUid();
+            if ($expectedUidEarly !== null && !self::sameOwner($primaryContainer, $expectedUidEarly)) {
+                $primaryUnusable = true;
+            } elseif (function_exists('is_writable') && !@is_writable($primaryContainer)) {
+                $primaryUnusable = true;
+            } elseif (!self::permissionsPrivate($primaryContainer, true)) {
+                @chmod($primaryContainer, 0700);
+                clearstatcache(true, $primaryContainer);
+                if (!self::permissionsPrivate($primaryContainer, true)) {
+                    $primaryUnusable = true;
+                }
+            }
+        }
+        if ($primaryUnusable) {
+            // Another local user pre-created the shared container name in a
+            // world-writable base (classic /tmp squatting). Fall back to the
+            // key-suffixed sibling container instead of failing closed
+            // outright. The primary layout is always preferred when usable,
+            // so existing installations never move.
+            $containerName = '.naab-syscheck-' . $key;
+            $installIsContainer = true;
+        }
+
+        $candidate = rtrim($baseReal, '/\\') . DIRECTORY_SEPARATOR . $containerName;
+        if (self::isLinkPath($candidate)) {
             $reason = 'symlink_rejected';
             return null;
         }
@@ -1804,7 +2921,7 @@ final class NaabStore
             // by chmod() below so the result never depends on process umask.
             @mkdir($candidate, 0700);
             clearstatcache(true, $candidate);
-            if (@is_link($candidate)) {
+            if (self::isLinkPath($candidate)) {
                 $reason = 'symlink_rejected';
                 return null;
             }
@@ -1818,7 +2935,7 @@ final class NaabStore
             $reason = 'create_failed';
             return null;
         }
-        if (self::isWithin($real, $docRoot)) {
+        if (self::isWithin($real, $excludeRoot)) {
             $reason = 'inside_web_root';
             return null;
         }
@@ -1826,13 +2943,27 @@ final class NaabStore
             $reason = 'not_writable';
             return null;
         }
-        @chmod($real, 0700);
+        if (self::isLinkPath($candidate)) {
+            $reason = 'symlink_rejected';
+            return null;
+        }
         clearstatcache(true, $real);
+        if (!self::permissionsPrivate($real, true)) {
+            @chmod($real, 0700);
+            clearstatcache(true, $real);
+        }
         if (!self::permissionsPrivate($real, true)) {
             $reason = 'permissions_not_restrictive';
             return null;
         }
-        $probe = self::writeProbe($real);
+        // Skip the create/delete write probe when POSIX already identifies
+        // this process and the directory owner matches it.
+        $expectedUid = self::expectedUid();
+        if ($expectedUid !== null && self::sameOwner($real, $expectedUid)) {
+            $probe = $expectedUid;
+        } else {
+            $probe = self::writeProbe($real);
+        }
         if ($probe === null) {
             $reason = 'not_writable';
             return null;
@@ -1844,16 +2975,15 @@ final class NaabStore
 
         // Deterministic installation key: the deployed file path is stable
         // across requests, workers and restarts, and distinct per deployment.
-        $key = substr(hash('sha256', str_replace('\\', '/', __FILE__)), 0, 16);
-        $dir = rtrim($real, '/\\') . DIRECTORY_SEPARATOR . $key;
-        if (@is_link($dir)) {
+        $dir = $installIsContainer ? $real : rtrim($real, '/\\') . DIRECTORY_SEPARATOR . $key;
+        if (self::isLinkPath($dir)) {
             $reason = 'symlink_rejected';
             return null;
         }
         if (!@file_exists($dir)) {
             @mkdir($dir, 0700);
             clearstatcache(true, $dir);
-            if (@is_link($dir)) {
+            if (self::isLinkPath($dir)) {
                 $reason = 'symlink_rejected';
                 return null;
             }
@@ -1867,17 +2997,29 @@ final class NaabStore
             $reason = 'create_failed';
             return null;
         }
-        if (self::isWithin($dirReal, $docRoot)) {
+        if (self::isWithin($dirReal, $excludeRoot)) {
             $reason = 'inside_web_root';
             return null;
         }
-        @chmod($dirReal, 0700);
+        if (self::isLinkPath($dir)) {
+            $reason = 'symlink_rejected';
+            return null;
+        }
         clearstatcache(true, $dirReal);
+        if (!self::permissionsPrivate($dirReal, true)) {
+            @chmod($dirReal, 0700);
+            clearstatcache(true, $dirReal);
+        }
         if (!self::permissionsPrivate($dirReal, true)) {
             $reason = 'permissions_not_restrictive';
             return null;
         }
-        $probe = self::writeProbe($dirReal);
+        $expectedUid = self::expectedUid();
+        if ($expectedUid !== null && self::sameOwner($dirReal, $expectedUid)) {
+            $probe = $expectedUid;
+        } else {
+            $probe = self::writeProbe($dirReal);
+        }
         if ($probe === null) {
             $reason = 'not_writable';
             return null;
@@ -1924,8 +3066,19 @@ final class NaabStore
             return false;
         }
         $path = self::$dir . DIRECTORY_SEPARATOR . 'state.json';
-        $raw = @file_get_contents($path, false, null, 0, 65536);
-        $state = is_string($raw) ? json_decode($raw, true) : null;
+        if (self::isLinkPath($path)) {
+            self::$error = 'state_symlink_rejected';
+            self::releaseLock($lock);
+            return false;
+        }
+        $raw = false;
+        $state = null;
+        try {
+            $raw = function_exists('file_get_contents') ? @file_get_contents($path, false, null, 0, 65536) : false;
+            $state = is_string($raw) && function_exists('json_decode') ? @json_decode($raw, true) : null;
+        } catch (Throwable $e) {
+            $state = null;
+        }
         if (!is_array($state) || empty($state['password_hash']) || !self::validHash($state['password_hash'])) {
             self::$error = 'state_corrupt';
             self::releaseLock($lock);
@@ -1950,42 +3103,131 @@ final class NaabStore
     private static function writeStateData(array $state)
     {
         $path = self::$dir . DIRECTORY_SEPARATOR . 'state.json';
-        $json = json_encode($state, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-        if ($json === false) {
+        if (!function_exists('json_encode')) {
+            self::$error = 'state_encode_failed';
+            return false;
+        }
+        $json = @json_encode($state, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        if (!is_string($json)) {
             self::$error = 'state_encode_failed';
             return false;
         }
 
         $tmp = self::$dir . DIRECTORY_SEPARATOR . '.state-' . bin2hex(random_bytes(6)) . '.tmp';
-        $ok = @file_put_contents($tmp, $json, LOCK_EX) === strlen($json);
-        if ($ok) {
-            @chmod($tmp, 0600);
-            if (!@rename($tmp, $path)) {
-                // Windows cannot always replace an existing file with rename();
-                // fall back to a locked in-place write. Readers take a shared lock.
-                $ok = @file_put_contents($path, $json, LOCK_EX) === strlen($json);
-                @unlink($tmp);
+        $ok = false;
+        try {
+            if (function_exists('fopen') && function_exists('fwrite')) {
+                $fp = @fopen($tmp, 'x');
+                if (is_resource($fp)) {
+                    $written = @fwrite($fp, $json);
+                    $ok = $written === strlen($json);
+                    if ($ok && function_exists('fflush')) {
+                        @fflush($fp);
+                    }
+                    if ($ok && function_exists('fsync')) {
+                        @fsync($fp);
+                    }
+                    if (function_exists('fclose')) {
+                        @fclose($fp);
+                    }
+                }
             }
-        } else {
+            if (!$ok && function_exists('file_put_contents')) {
+                $ok = @file_put_contents($tmp, $json, LOCK_EX) === strlen($json);
+            }
+        } catch (Throwable $e) {
+            $ok = false;
+        }
+        if ($ok) {
+            if (function_exists('chmod')) {
+                @chmod($tmp, 0600);
+            }
+            $renamed = function_exists('rename') ? @rename($tmp, $path) : false;
+            if (!$renamed) {
+                // Windows cannot always replace an existing file with rename();
+                // fall back to a locked in-place write. Readers take the
+                // shared state lock, so they never observe a torn write.
+                // Refuse to follow a planted symlink at the state path.
+                if (self::isLinkPath($path)) {
+                    self::$error = 'state_symlink_rejected';
+                    $ok = false;
+                } else {
+                    $ok = function_exists('file_put_contents')
+                        ? @file_put_contents($path, $json, LOCK_EX) === strlen($json)
+                        : false;
+                }
+                if (function_exists('unlink')) {
+                    @unlink($tmp);
+                }
+            } else {
+                self::fsyncDir();
+            }
+        } elseif (function_exists('unlink')) {
             @unlink($tmp);
         }
         if ($ok) {
-            @chmod($path, 0600);
+            if (function_exists('chmod')) {
+                @chmod($path, 0600);
+            }
+            if (!self::permissionsPrivate($path, false)) {
+                // A filesystem that cannot represent 0600 (mode bits ignored)
+                // must not silently keep the password hash world-readable
+                // beyond what the verified 0700 directory already enforces.
+                // permissionsPrivate() always passes on Windows (ACLs), and
+                // the directory check in prepare() has already validated the
+                // container, so only a genuinely lax file mode lands here.
+                if (function_exists('chmod')) {
+                    @chmod($path, 0600);
+                    clearstatcache(true, $path);
+                }
+                if (!self::permissionsPrivate($path, false)) {
+                    self::$error = 'state_permissions_not_restrictive';
+                    $ok = false;
+                }
+            }
         } else {
             self::$error = 'state_write_failed';
         }
         return $ok;
     }
 
+    /** Best-effort fsync of the state directory (POSIX, PHP >= 8.1). */
+    private static function fsyncDir()
+    {
+        if (DIRECTORY_SEPARATOR === '\\' || !function_exists('fsync') || !function_exists('fopen')) {
+            return;
+        }
+        try {
+            $fp = @fopen(self::$dir, 'r');
+            if (is_resource($fp)) {
+                @fsync($fp);
+                if (function_exists('fclose')) {
+                    @fclose($fp);
+                }
+            }
+        } catch (Throwable $e) {
+            // Durability hint only; never fail the write for it.
+        }
+    }
+
     private static function readLocked($path)
     {
-        $lock = self::acquireLock('.lock', LOCK_SH);
-        if ($lock) {
-            $raw = @file_get_contents($path, false, null, 0, 65536);
-            self::releaseLock($lock);
-            return $raw;
+        if (self::isLinkPath($path)) {
+            return false;
         }
-        return @file_get_contents($path, false, null, 0, 65536);
+        // Fail closed: never fall back to an unlocked read, which could
+        // observe the torn file of an in-place Windows fallback write.
+        $lock = self::acquireLock('.lock', LOCK_SH);
+        if (!$lock) {
+            return false;
+        }
+        try {
+            $raw = function_exists('file_get_contents') ? @file_get_contents($path, false, null, 0, 65536) : false;
+        } catch (Throwable $e) {
+            $raw = false;
+        }
+        self::releaseLock($lock);
+        return $raw;
     }
 
     private static function acquireLock($name, $mode = LOCK_EX)
@@ -1993,14 +3235,28 @@ final class NaabStore
         if (!self::$ready) {
             return false;
         }
-        $path = self::$dir . DIRECTORY_SEPARATOR . $name;
-        $fp = @fopen($path, 'c');
-        if (!$fp) {
+        if (!function_exists('fopen') || !function_exists('flock')) {
             return false;
         }
-        @chmod($path, 0600);
-        if (!@flock($fp, $mode)) {
-            @fclose($fp);
+        $path = self::$dir . DIRECTORY_SEPARATOR . $name;
+        if (self::isLinkPath($path)) {
+            return false;
+        }
+        try {
+            $fp = @fopen($path, 'c');
+            if (!is_resource($fp)) {
+                return false;
+            }
+            if (function_exists('chmod')) {
+                @chmod($path, 0600);
+            }
+            if (!@flock($fp, $mode)) {
+                if (function_exists('fclose')) {
+                    @fclose($fp);
+                }
+                return false;
+            }
+        } catch (Throwable $e) {
             return false;
         }
         return $fp;
@@ -2009,8 +3265,12 @@ final class NaabStore
     private static function releaseLock($fp)
     {
         if (is_resource($fp)) {
-            @flock($fp, LOCK_UN);
-            @fclose($fp);
+            if (function_exists('flock')) {
+                @flock($fp, LOCK_UN);
+            }
+            if (function_exists('fclose')) {
+                @fclose($fp);
+            }
         }
     }
 
@@ -2022,12 +3282,12 @@ final class NaabStore
     private static function candidateBases($docRoot)
     {
         $list = [];
-        $push = function ($path, $kind, $source, $keepUnresolved = false) use (&$list) {
+        $push = function ($path, $kind, $source, $keepUnresolved = false, $pinned = false) use (&$list) {
             if (!is_string($path) || $path === '') {
                 return;
             }
-            $real = @realpath($path);
-            if ($real === false || !@is_dir($real)) {
+            $real = function_exists('realpath') ? @realpath($path) : false;
+            if ($real === false || !function_exists('is_dir') || !@is_dir($real)) {
                 if (!$keepUnresolved) {
                     return;
                 }
@@ -2040,12 +3300,12 @@ final class NaabStore
                     return;
                 }
             }
-            $list[] = ['path' => $real, 'kind' => $kind, 'source' => $source];
+            $list[] = ['path' => $real, 'kind' => $kind, 'source' => $source, 'pinned' => $pinned];
         };
 
         // 1. Administrator-pinned location (fully validated like any other).
         if (defined('NAAB_SYSCHECK_DATA_DIR')) {
-            $push(constant('NAAB_SYSCHECK_DATA_DIR'), 'persistent', 'configured (NAAB_SYSCHECK_DATA_DIR)', true);
+            $push(constant('NAAB_SYSCHECK_DATA_DIR'), 'persistent', 'configured (NAAB_SYSCHECK_DATA_DIR)', true, true);
         }
 
         // 2. Effective execution user's home directory. Environment variables
@@ -2141,19 +3401,38 @@ final class NaabStore
 
     private static function documentRoot()
     {
-        if (!empty($_SERVER['DOCUMENT_ROOT'])) {
-            $real = @realpath((string) $_SERVER['DOCUMENT_ROOT']);
+        if (!empty($_SERVER['DOCUMENT_ROOT']) && is_string($_SERVER['DOCUMENT_ROOT'])) {
+            $real = function_exists('realpath') ? @realpath($_SERVER['DOCUMENT_ROOT']) : false;
             if ($real !== false) {
                 return $real;
             }
         }
-        if (PHP_SAPI !== 'cli' && !empty($_SERVER['SCRIPT_FILENAME'])) {
-            $real = @realpath(dirname((string) $_SERVER['SCRIPT_FILENAME']));
+        // The script directory is only a document-root proxy for CLI
+        // diagnostics (a trusted local operator), never for a web SAPI:
+        // a nested script would otherwise misclassify its parent as
+        // "outside the web root". Web requests without DOCUMENT_ROOT
+        // fail closed in init().
+        if (PHP_SAPI === 'cli' || PHP_SAPI === 'cli-server') {
+            $script = !empty($_SERVER['SCRIPT_FILENAME']) && is_string($_SERVER['SCRIPT_FILENAME'])
+                ? dirname($_SERVER['SCRIPT_FILENAME'])
+                : '';
+            $target = $script !== '' ? $script : dirname(__FILE__);
+            $real = function_exists('realpath') ? @realpath($target) : false;
             if ($real !== false) {
                 return $real;
             }
         }
         return null;
+    }
+
+    /** Root that candidates must stay outside when no document root is known. */
+    private static function exclusionRoot($docRoot)
+    {
+        if ($docRoot !== null) {
+            return $docRoot;
+        }
+        $real = function_exists('realpath') ? @realpath(dirname(__FILE__)) : false;
+        return $real === false ? null : $real;
     }
 
     private static function isWithin($path, $root)
@@ -2175,11 +3454,16 @@ final class NaabStore
         if (DIRECTORY_SEPARATOR === '\\') {
             return true; // Windows ACLs are not represented by POSIX mode bits.
         }
+        if (!function_exists('fileperms')) {
+            return false; // cannot verify privacy: fail closed
+        }
         $perms = @fileperms($path);
         if ($perms === false) {
             return false;
         }
-        $mode = $perms & 0777;
+        // Include setuid/setgid/sticky bits: a setgid-inherited 02700 is
+        // not the promised 0700, even though its low bits are restrictive.
+        $mode = $perms & 07777;
         $max = $isDir ? 0700 : 0600;
         return ($mode & ~$max) === 0;
     }
@@ -2213,7 +3497,14 @@ final class NaabStore
 
     private static function sameOwner($path, $uid)
     {
-        $owner = @fileowner($path);
+        if (!function_exists('fileowner')) {
+            return false;
+        }
+        try {
+            $owner = @fileowner($path);
+        } catch (Throwable $e) {
+            return false;
+        }
         return $owner !== false && (int) $owner === (int) $uid;
     }
 }
@@ -2301,16 +3592,85 @@ function naab_parse_os_release()
     return $out;
 }
 
+/** Placeholder strings firmware vendors use instead of real DMI values. */
+function naab_dmi_is_placeholder($text)
+{
+    if (!is_string($text)) {
+        return true;
+    }
+    $v = strtolower(trim($text));
+    if ($v === '' || in_array($v, ['n/a', 'none', 'unknown', 'tbd', 'not available', 'oem'], true)) {
+        return true;
+    }
+    foreach (['to be filled by o.e.m', 'not applicable', 'default string', 'system product name', 'system manufacturer', 'not specified', 'to be filled'] as $needle) {
+        if (strpos($v, $needle) !== false) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** True when DMI text names a known virtualization platform. */
+function naab_dmi_is_vm_text($text)
+{
+    return is_string($text) && (bool) preg_match('/(vmware|qemu|kvm|virtualbox|vbox|xen|hyper-v|hyperv|parallels|bochs|cloud-hypervisor|virtual machine)/i', $text);
+}
+
+/** Sanitised DMI value, or null for missing/placeholder firmware text. */
+function naab_dmi_value($raw, $max = 160)
+{
+    $v = naab_safe_text($raw, $max);
+    return ($v === null || naab_dmi_is_placeholder($v)) ? null : $v;
+}
+
+/**
+ * Count processor entries in /proc/cpuinfo by streaming, so core counts on
+ * many-core hosts are not silently truncated by the bounded in-memory read.
+ */
+function naab_count_cpuinfo_processors()
+{
+    if (!function_exists('fopen') || !function_exists('fgets') || !function_exists('feof')) {
+        return null;
+    }
+    try {
+        $fp = @fopen('/proc/cpuinfo', 'rb');
+        if (!is_resource($fp)) {
+            return null;
+        }
+        $count = 0;
+        $bytes = 0;
+        while (!@feof($fp) && $bytes < 8388608 && $count < 8192) {
+            $line = @fgets($fp, 4096);
+            if ($line === false) {
+                break;
+            }
+            $bytes += strlen($line);
+            if (preg_match('/^processor\s*:/i', $line)) {
+                $count++;
+            }
+        }
+        $hitEof = @feof($fp);
+        if (function_exists('fclose')) {
+            @fclose($fp);
+        }
+        // Hitting the byte/count cap without EOF means the exact count is
+        // unknown; returning the cap would present a plausible wrong number.
+        return $count > 0 && $hitEof ? $count : null;
+    } catch (Throwable $e) {
+        return null;
+    }
+}
+
 function naab_detect_container()
 {
     $evidence = [];
     $type = null;
 
-    if (@file_exists('/.dockerenv')) {
+    if (naab_fs_file_exists('/.dockerenv')) {
         $evidence[] = 'docker_marker';
         $type = 'docker';
     }
-    if (@file_exists('/run/.containerenv')) {
+    if (naab_fs_file_exists('/run/.containerenv')) {
         $evidence[] = 'podman_marker';
         $type = $type ? $type : 'podman';
     }
@@ -2318,7 +3678,11 @@ function naab_detect_container()
     if (is_string($containerEnv) && $containerEnv !== '') {
         $evidence[] = 'container_env';
         if ($type === null) {
-            $type = strtolower($containerEnv);
+            // Only known values become the container type; anything else is
+            // reported generically instead of trusting the raw env string.
+            $envType = strtolower(trim($containerEnv));
+            $known = ['docker' => 'docker', 'podman' => 'podman', 'lxc' => 'lxc', 'kubernetes' => 'kubernetes', 'systemd-nspawn' => 'systemd-nspawn', 'containerd' => 'container', 'oci' => 'container'];
+            $type = isset($known[$envType]) ? $known[$envType] : 'container';
         }
     }
     $kubeHost = naab_getenv('KUBERNETES_SERVICE_HOST');
@@ -2362,6 +3726,72 @@ function naab_detect_container()
         'evidence' => array_values(array_unique($evidence)),
         'isolated' => $type !== null,
     ];
+}
+
+/**
+ * Base directory of this process's cgroup-v2 cgroup, resolved from
+ * /proc/self/cgroup ("0::/path"). Reading only the hierarchy root would,
+ * on a systemd host, report the root cgroup's "max"/aggregate instead of
+ * the service slice this process actually runs under. Falls back to the
+ * hierarchy root when no usable sub-cgroup path exists (the common case
+ * inside Docker/Kubernetes cgroup namespaces).
+ */
+function naab_cgroup_v2_base()
+{
+    $raw = naab_read_file('/proc/self/cgroup', 8192);
+    if ($raw !== null) {
+        foreach (preg_split('/\r?\n/', $raw) as $line) {
+            if (preg_match('/^0::(\/.*)$/', trim($line), $m)) {
+                $sub = $m[1];
+                // Reject only a real ".." path segment, not names containing
+                // the substring (a..b is a legal cgroup name).
+                if ($sub !== '' && preg_match('#(^|/)\.\.(/|$)#', $sub) !== 1) {
+                    $candidate = '/sys/fs/cgroup' . $sub;
+                    if (naab_fs_is_dir($candidate)) {
+                        return rtrim($candidate, '/');
+                    }
+                }
+                break;
+            }
+        }
+    }
+    return '/sys/fs/cgroup';
+}
+
+/** Base directory of this process's cgroup-v1 controller cgroup (see above). */
+function naab_cgroup_v1_base($controller)
+{
+    $default = '/sys/fs/cgroup/' . $controller;
+    $raw = naab_read_file('/proc/self/cgroup', 16384);
+    if ($raw !== null) {
+        foreach (preg_split('/\r?\n/', $raw) as $line) {
+            $parts = explode(':', trim($line), 3);
+            if (count($parts) !== 3) {
+                continue;
+            }
+            $controllers = explode(',', $parts[1]);
+            if (!in_array($controller, $controllers, true)) {
+                continue;
+            }
+            $sub = $parts[2];
+            if ($sub !== '' && preg_match('#(^|/)\.\.(/|$)#', $sub) !== 1) {
+                $candidate = $default . $sub;
+                if (naab_fs_is_dir($candidate)) {
+                    return rtrim($candidate, '/');
+                }
+                // Combined-controller mounts (cpu,cpuacct) may exist only
+                // under the joined name, with no single-controller alias.
+                if (count($controllers) > 1) {
+                    $combined = '/sys/fs/cgroup/' . implode(',', $controllers) . $sub;
+                    if (naab_fs_is_dir($combined)) {
+                        return rtrim($combined, '/');
+                    }
+                }
+            }
+            break;
+        }
+    }
+    return $default;
 }
 
 function naab_collect_os()
@@ -2446,15 +3876,21 @@ function naab_collect_os()
     if ($cpuInfo !== null && preg_match('/^flags\s*:.*\bhypervisor\b/mi', $cpuInfo)) {
         $os['virt_evidence'][] = 'cpuinfo_hypervisor_flag';
     }
-    $dmiProduct = naab_read_file('/sys/class/dmi/id/product_name', 512);
-    $dmiVendor  = naab_read_file('/sys/class/dmi/id/sys_vendor', 512);
+    // Bare-metal x86 exposes DMI too, so readability alone is not evidence
+    // of virtualization; only known VM platform names are.
+    $dmiProduct = naab_dmi_value(naab_read_file('/sys/class/dmi/id/product_name', 512));
+    $dmiVendor  = naab_dmi_value(naab_read_file('/sys/class/dmi/id/sys_vendor', 512));
     if ($dmiProduct !== null) {
-        $os['virt_evidence'][] = 'dmi_product_name';
-        $os['dmi_product'] = naab_safe_text($dmiProduct, 160);
+        $os['dmi_product'] = $dmiProduct;
+        if (naab_dmi_is_vm_text($dmiProduct)) {
+            $os['virt_evidence'][] = 'dmi_product_name';
+        }
     }
     if ($dmiVendor !== null) {
-        $os['virt_evidence'][] = 'dmi_sys_vendor';
-        $os['dmi_vendor'] = naab_safe_text($dmiVendor, 160);
+        $os['dmi_vendor'] = $dmiVendor;
+        if (naab_dmi_is_vm_text($dmiVendor)) {
+            $os['virt_evidence'][] = 'dmi_sys_vendor';
+        }
     }
     if ($os['virt_evidence']) {
         $os['virtualization'] = 'virtualized_or_vm_indicators';
@@ -2484,6 +3920,7 @@ function naab_collect_hardware()
         'flags_available' => false,
         'load'            => null,
         'quota_cores'     => null,
+        'quota_unlimited' => false,
         'quota_raw'       => null,
         'host_cpu_visible'=> null,
         'hypervisor'      => null,
@@ -2503,6 +3940,7 @@ function naab_collect_hardware()
         $h['cpu_source'] = '/proc/cpuinfo';
         $processors = preg_split('/\r?\n\r?\n/', trim($cpuInfo));
         $physical = [];
+        $sawCoreId = false;
         $logical = 0;
         $vendor = null;
         $model = null;
@@ -2528,7 +3966,9 @@ function naab_collect_hardware()
                 if (isset($fields['vendor_id'])) {
                     $vendor = $fields['vendor_id'];
                 } elseif (isset($fields['cpu implementer'])) {
-                    $vendor = 'ARM ' . $fields['cpu implementer'];
+                    $impl = strtolower(trim($fields['cpu implementer']));
+                    $implNames = ['0x41' => 'ARM', '0x42' => 'Broadcom', '0x43' => 'Cavium', '0x48' => 'HiSilicon', '0x50' => 'Apple', '0x51' => 'Qualcomm', '0x56' => 'Marvell', '0x61' => 'Intel'];
+                    $vendor = isset($implNames[$impl]) ? $implNames[$impl] : 'ARM ' . $fields['cpu implementer'];
                 } elseif (isset($fields['vendor'])) {
                     $vendor = $fields['vendor'];
                 }
@@ -2556,14 +3996,46 @@ function naab_collect_hardware()
                     }
                 }
             }
+            if (isset($fields['core id'])) {
+                $sawCoreId = true;
+            }
             $socket = isset($fields['physical id']) ? $fields['physical id'] : '0';
             $core   = isset($fields['core id']) ? $fields['core id'] : (isset($fields['processor']) ? $fields['processor'] : (string) $logical);
             $physical[$socket . ':' . $core] = true;
         }
         $h['logical_cores'] = $logical > 0 ? $logical : null;
-        $h['physical_cores'] = $physical ? count($physical) : null;
+        // Without any "core id" topology evidence the processor fallback
+        // above would report physical == logical (counting SMT siblings as
+        // physical cores). That is a guess, so report unknown instead.
+        $h['physical_cores'] = $sawCoreId && $physical ? count($physical) : null;
+        // The bounded read may have truncated a many-core cpuinfo; get the
+        // exact logical count by streaming and drop the partial physical
+        // count rather than presenting an undercount as complete.
+        $streamedLogical = naab_count_cpuinfo_processors();
+        if ($streamedLogical !== null && ($h['logical_cores'] === null || $streamedLogical !== $h['logical_cores'])) {
+            if ($h['logical_cores'] !== null && $streamedLogical > $h['logical_cores']) {
+                // The bounded read truncated cpuinfo: partial samples (core
+                // topology and the sampled max frequency) must not pose as
+                // complete values.
+                $h['physical_cores'] = null;
+                $mhzMax = null;
+            }
+            $h['logical_cores'] = $streamedLogical;
+        }
         $h['cpu_vendor'] = $vendor !== null ? naab_safe_text($vendor, 80) : null;
         $h['cpu_model']  = $model !== null ? naab_safe_text($model, 200) : null;
+        if ($h['cpu_model'] === null) {
+            // ARM64 boards usually expose the machine model only via the
+            // device tree (NUL-terminated string), not in cpuinfo.
+            $dtModel = naab_read_file('/sys/firmware/devicetree/base/model', 256);
+            if ($dtModel !== null) {
+                $dtModel = trim(rtrim($dtModel, "\x00"));
+                if ($dtModel !== '') {
+                    $h['cpu_model'] = naab_safe_text($dtModel, 200);
+                    $h['source'][] = '/sys/firmware/devicetree/base/model';
+                }
+            }
+        }
         if ($mhzMax !== null) {
             $h['cpu_mhz_max'] = round($mhzMax);
         }
@@ -2602,26 +4074,41 @@ function naab_collect_hardware()
         }
     }
 
-    // Container CPU quota (cgroup v2 then v1).
-    $cpuMax = naab_read_file('/sys/fs/cgroup/cpu.max', 128);
+    // Container CPU quota (cgroup v2 then v1). "max" / -1 means unlimited,
+    // which is a known value and must not collapse into Unknown. The
+    // process's own cgroup is resolved first (see naab_cgroup_v2_base()).
+    $cgV2Base = naab_cgroup_v2_base();
+    $cpuMaxPath = $cgV2Base . '/cpu.max';
+    $cpuMax = naab_read_file($cpuMaxPath, 128);
     if ($cpuMax !== null) {
         $parts = preg_split('/\s+/', trim($cpuMax));
-        if (count($parts) >= 2 && strtolower($parts[0]) !== 'max' && is_numeric($parts[0]) && is_numeric($parts[1]) && (float) $parts[1] > 0) {
-            $h['quota_cores'] = round(((float) $parts[0]) / ((float) $parts[1]), 2);
+        if (count($parts) >= 1 && strtolower($parts[0]) === 'max') {
+            $h['quota_unlimited'] = true;
             $h['quota_raw'] = trim($cpuMax);
-            $h['source'][] = '/sys/fs/cgroup/cpu.max';
+            $h['source'][] = $cpuMaxPath;
+        } elseif (count($parts) >= 2 && is_numeric($parts[0]) && is_numeric($parts[1]) && (float) $parts[1] > 0) {
+            // Keep enough precision that a small positive quota never
+            // rounds down to a displayed "0 cores".
+            $h['quota_cores'] = round(((float) $parts[0]) / ((float) $parts[1]), 4);
+            $h['quota_raw'] = trim($cpuMax);
+            $h['source'][] = $cpuMaxPath;
         }
     }
-    if ($h['quota_cores'] === null) {
-        $quota  = naab_read_file('/sys/fs/cgroup/cpu/cpu.cfs_quota_us', 64);
-        $period = naab_read_file('/sys/fs/cgroup/cpu/cpu.cfs_period_us', 64);
-        if ($quota !== null && $period !== null && is_numeric(trim($quota)) && is_numeric(trim($period))) {
+    if ($h['quota_cores'] === null && !$h['quota_unlimited']) {
+        $cgCpuBase = naab_cgroup_v1_base('cpu');
+        $quota  = naab_read_file($cgCpuBase . '/cpu.cfs_quota_us', 64);
+        $period = naab_read_file($cgCpuBase . '/cpu.cfs_period_us', 64);
+        if ($quota !== null && trim($quota) === '-1') {
+            $h['quota_unlimited'] = true;
+            $h['quota_raw'] = trim($quota) . ' / ' . ($period !== null ? trim($period) : '');
+            $h['source'][] = $cgCpuBase;
+        } elseif ($quota !== null && $period !== null && is_numeric(trim($quota)) && is_numeric(trim($period))) {
             $q = (float) trim($quota);
             $p = (float) trim($period);
             if ($q > 0 && $p > 0) {
-                $h['quota_cores'] = round($q / $p, 2);
+                $h['quota_cores'] = round($q / $p, 4);
                 $h['quota_raw'] = trim($quota) . ' / ' . trim($period);
-                $h['source'][] = '/sys/fs/cgroup/cpu';
+                $h['source'][] = $cgCpuBase;
             }
         }
     }
@@ -2629,30 +4116,31 @@ function naab_collect_hardware()
     $h['container'] = naab_detect_container();
 
     // GPU / motherboard / BIOS: only reliable, non-invasive sources.
-    $gpuVendorFile = naab_read_file('/sys/class/drm/card0/device/vendor', 64);
-    $gpuDeviceFile = naab_read_file('/sys/class/drm/card0/device/device', 64);
+    // Several DRM cards may exist; use the first with a readable vendor ID.
+    $gpuVendorFile = null;
+    $gpuDeviceFile = null;
+    foreach (['card0', 'card1', 'card2'] as $card) {
+        $gpuVendorFile = naab_read_file('/sys/class/drm/' . $card . '/device/vendor', 64);
+        if ($gpuVendorFile !== null) {
+            $gpuDeviceFile = naab_read_file('/sys/class/drm/' . $card . '/device/device', 64);
+            break;
+        }
+    }
     if ($gpuVendorFile !== null) {
         $h['gpu_vendor'] = naab_safe_version(trim($gpuVendorFile));
         $h['source'][] = '/sys/class/drm';
-        if ($gpuDeviceFile !== null) {
-            $h['gpu'] = naab_t('ui.pci_device') . ' ' . naab_safe_version(trim($gpuDeviceFile));
-        } else {
-            $h['gpu'] = $h['gpu_vendor'];
+        $gpuDevice = $gpuDeviceFile !== null ? naab_safe_version(trim($gpuDeviceFile)) : null;
+        // A bare PCI hex ID (0x....) is not a model name, and neither is the
+        // vendor hex ID from the vendor file: leave the model unknown rather
+        // than labelling a hex ID as the GPU model.
+        if ($gpuDevice !== null && !preg_match('/^0x[0-9a-f]+$/i', $gpuDevice)) {
+            $h['gpu'] = naab_t('ui.pci_device') . ' ' . $gpuDevice;
         }
     }
 
-    $boardVendor = naab_read_file('/sys/class/dmi/id/board_vendor', 256);
-    $boardName   = naab_read_file('/sys/class/dmi/id/board_name', 256);
-    $bios        = naab_read_file('/sys/class/dmi/id/bios_version', 256);
-    if ($boardVendor !== null) {
-        $h['board_vendor'] = naab_safe_text($boardVendor, 160);
-    }
-    if ($boardName !== null) {
-        $h['board_name'] = naab_safe_text($boardName, 160);
-    }
-    if ($bios !== null) {
-        $h['bios_version'] = naab_safe_text($bios, 160);
-    }
+    $h['board_vendor'] = naab_dmi_value(naab_read_file('/sys/class/dmi/id/board_vendor', 256));
+    $h['board_name'] = naab_dmi_value(naab_read_file('/sys/class/dmi/id/board_name', 256));
+    $h['bios_version'] = naab_dmi_value(naab_read_file('/sys/class/dmi/id/bios_version', 256));
 
     return $h;
 }
@@ -2678,7 +4166,9 @@ function naab_collect_memory()
         'host_visible'   => false,
         'container_type' => null,
         'cgroup_limit'   => null,
+        'cgroup_limit_unlimited' => false,
         'cgroup_current' => null,
+        'cgroup_current_source' => null,
         'cgroup_source'  => null,
         'cgroup_swap'    => null,
         'php_usage'      => function_exists('memory_get_usage') ? memory_get_usage(true) : null,
@@ -2693,7 +4183,9 @@ function naab_collect_memory()
         $values = [];
         foreach (preg_split('/\r?\n/', $memInfo) as $line) {
             if (preg_match('/^([A-Za-z0-9_()]+):\s+(\d+)\s*kB/i', trim($line), $mm)) {
-                $values[$mm[1]] = (int) $mm[2] * 1024;
+                $bytes = (float) $mm[2] * 1024;
+                // Clamp instead of wrapping on 32-bit builds.
+                $values[$mm[1]] = $bytes > (float) PHP_INT_MAX ? PHP_INT_MAX : (int) $bytes;
             }
         }
         if (isset($values['MemTotal'])) {
@@ -2720,35 +4212,60 @@ function naab_collect_memory()
         }
     }
 
-    // cgroup v2
-    $v2max = naab_read_file('/sys/fs/cgroup/memory.max', 64);
-    $v2cur = naab_read_file('/sys/fs/cgroup/memory.current', 64);
-    if ($v2max !== null) {
-        $max = trim($v2max);
-        if (strtolower($max) !== 'max' && ctype_digit($max)) {
-            $m['cgroup_limit'] = (int) $max;
-            $m['cgroup_source'] = '/sys/fs/cgroup/memory.max';
-            $m['container_type'] = 'cgroup_v2';
+    // cgroup v2: "max" is an explicit unlimited limit, and memory.current
+    // is read independently of whether memory.max was readable. The
+    // process's own cgroup is resolved first (see naab_cgroup_v2_base()).
+    $cgV2Base = naab_cgroup_v2_base();
+    $v2maxPath = $cgV2Base . '/memory.max';
+    $v2curPath = $cgV2Base . '/memory.current';
+    $v2max = naab_read_file($v2maxPath, 64);
+    $v2cur = naab_read_file($v2curPath, 64);
+    $sawV2 = false;
+    if ($v2max !== null || $v2cur !== null) {
+        $sawV2 = true;
+        $m['container_type'] = 'cgroup_v2';
+        if ($v2max !== null) {
+            $max = trim($v2max);
+            if (strtolower($max) === 'max') {
+                $m['cgroup_limit_unlimited'] = true;
+                $m['cgroup_source'] = $v2maxPath;
+            } elseif (ctype_digit($max)) {
+                $m['cgroup_limit'] = (int) $max;
+                $m['cgroup_source'] = $v2maxPath;
+            }
         }
         if ($v2cur !== null && ctype_digit(trim($v2cur))) {
             $m['cgroup_current'] = (int) trim($v2cur);
+            $m['cgroup_current_source'] = $v2curPath;
         }
     }
-    // cgroup v1
-    if ($m['cgroup_limit'] === null) {
-        $v1max = naab_read_file('/sys/fs/cgroup/memory/memory.limit_in_bytes', 64);
-        $v1cur = naab_read_file('/sys/fs/cgroup/memory/memory.usage_in_bytes', 64);
+    // cgroup v1 (only when no v2 file was seen, so hybrid mounts keep the
+    // v2 current usage instead of being overwritten by the v1 counter).
+    if (!$sawV2) {
+        $cgMemBase = naab_cgroup_v1_base('memory');
+        $v1maxPath = $cgMemBase . '/memory.limit_in_bytes';
+        $v1curPath = $cgMemBase . '/memory.usage_in_bytes';
+        $v1max = naab_read_file($v1maxPath, 64);
+        $v1cur = naab_read_file($v1curPath, 64);
         if ($v1max !== null && ctype_digit(trim($v1max))) {
+            // Compare as float first: on 32-bit builds (int) saturates at
+            // 2^31-1, which would misclassify the unlimited sentinel.
+            $limitFloat = (float) trim($v1max);
             $limit = (int) trim($v1max);
             // Values at/above ~2^62 mean "unlimited" in cgroup v1.
-            if ($limit > 0 && $limit < 4611686018427387904) {
+            if ($limitFloat > 0 && $limitFloat < 4611686018427387904.0) {
                 $m['cgroup_limit'] = $limit;
-                $m['cgroup_source'] = '/sys/fs/cgroup/memory/memory.limit_in_bytes';
+                $m['cgroup_source'] = $v1maxPath;
+                $m['container_type'] = 'cgroup_v1';
+            } elseif ($limitFloat > 0) {
+                $m['cgroup_limit_unlimited'] = true;
+                $m['cgroup_source'] = $v1maxPath;
                 $m['container_type'] = 'cgroup_v1';
             }
         }
         if ($v1cur !== null && ctype_digit(trim($v1cur))) {
             $m['cgroup_current'] = (int) trim($v1cur);
+            $m['cgroup_current_source'] = $v1curPath;
         }
     }
 
@@ -2772,15 +4289,12 @@ function naab_collect_storage()
         if (!is_string($path) || $path === '') {
             return;
         }
-        if (strpos($path, ';') !== false) {
-            $path = trim(explode(';', $path)[0]);
-        }
-        if ($path === '') {
-            return;
-        }
-        $real = @realpath($path);
+        // No ';' splitting here: that syntax belongs only to
+        // session.save_path, which naab_session_save_path() already
+        // resolves. A generic path containing ';' must stay intact.
+        $real = naab_fs_realpath($path);
         $resolved = $real !== false ? $real : $path;
-        $spacePath = ($kind === 'file' || @is_file($resolved)) ? dirname($resolved) : $resolved;
+        $spacePath = ($kind === 'file' || naab_fs_is_file($resolved)) ? dirname($resolved) : $resolved;
         $mount = naab_mount_info($resolved);
         $totalSpace = function_exists('disk_total_space') ? @disk_total_space($spacePath) : false;
         $freeSpace  = function_exists('disk_free_space') ? @disk_free_space($spacePath) : false;
@@ -2791,9 +4305,9 @@ function naab_collect_storage()
             'kind'     => $kind,
             'total'    => $totalSpace === false ? null : $totalSpace,
             'free'     => $freeSpace === false ? null : $freeSpace,
-            'readable' => @is_readable($path),
-            'writable' => @is_writable($path),
-            'exists'   => @file_exists($path),
+            'readable' => naab_fs_is_readable($path),
+            'writable' => naab_fs_is_writable($path),
+            'exists'   => naab_fs_file_exists($path),
             'mount'    => $mount['mount'],
             'device'   => $mount['device'],
             'fs'       => $mount['fs'],
@@ -2843,10 +4357,17 @@ function naab_collect_storage()
 function naab_collect_network()
 {
     $httpsContext = naab_https_context();
+    // HTTP_HOST is client-supplied: only a syntactically valid host[:port]
+    // (or bracketed IPv6 literal) is reflected into the report.
+    $rawHost = naab_server('HTTP_HOST');
+    $requestHost = null;
+    if (is_string($rawHost) && preg_match('/^(?:[A-Za-z0-9._\-]+|\[[0-9A-Fa-f:]+\])(?::\d{1,5})?$/', trim($rawHost))) {
+        $requestHost = naab_safe_text(trim($rawHost), 253);
+    }
     $n = [
         'server_addr'   => naab_safe_text(naab_server('SERVER_ADDR'), 60),
         'server_name'   => naab_safe_text(naab_server('SERVER_NAME')),
-        'request_host'  => naab_safe_text(naab_server('HTTP_HOST')),
+        'request_host'  => $requestHost,
         'server_port'   => naab_safe_text(naab_server('SERVER_PORT'), 16),
         'protocol'      => naab_safe_text(naab_server('SERVER_PROTOCOL'), 30),
         'scheme'        => null,
@@ -2859,18 +4380,24 @@ function naab_collect_network()
         'client_ip'     => naab_client_ip(),
         'curl'          => null,
         'openssl'       => defined('OPENSSL_VERSION_TEXT') ? naab_safe_version(OPENSSL_VERSION_TEXT) : null,
-        'sockets'       => extension_loaded('sockets'),
+        'sockets'       => naab_extension_loaded('sockets'),
         'ipv4'          => null,
         'ipv6'          => null,
+        'ipv4_interface' => null,
+        'ipv6_interface' => null,
         'source'        => [],
     ];
 
-    if ($n['https_source'] === 'trusted_proxy' && $n['https']) {
+    // Scheme must agree with the HTTPS verdict: when forwarded headers were
+    // present but ignored as untrusted, REQUEST_SCHEME may still claim
+    // https, so report the scheme as unknown instead of contradicting it.
+    if ($n['https']) {
         $n['scheme'] = 'https';
-    } elseif (isset($_SERVER['REQUEST_SCHEME'])) {
-        $n['scheme'] = naab_safe_text($_SERVER['REQUEST_SCHEME'], 20);
-    } else {
-        $n['scheme'] = $n['https'] ? 'https' : 'http';
+    } elseif ($n['https_source'] !== 'untrusted_forwarded_ignored') {
+        $requestScheme = isset($_SERVER['REQUEST_SCHEME']) && is_string($_SERVER['REQUEST_SCHEME'])
+            ? strtolower(trim($_SERVER['REQUEST_SCHEME'])) : '';
+        // No evidence of a scheme must stay unknown, not fabricated "http".
+        $n['scheme'] = in_array($requestScheme, ['http', 'https'], true) ? $requestScheme : null;
     }
 
     if (function_exists('gethostname')) {
@@ -2880,11 +4407,15 @@ function naab_collect_network()
         $n['hostname'] = naab_safe_version(@php_uname('n'));
     }
 
-    if (!empty($n['server_addr']) && filter_var($n['server_addr'], FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
-        $n['ipv4'] = $n['server_addr'];
-    }
-    if (!empty($n['server_addr']) && filter_var($n['server_addr'], FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) {
-        $n['ipv6'] = $n['server_addr'];
+    if (!empty($n['server_addr']) && naab_valid_ip($n['server_addr'])) {
+        $mapped = naab_unmap_ipv4($n['server_addr']);
+        if ($mapped !== null) {
+            $n['ipv4'] = $mapped;
+        } elseif (strpos($n['server_addr'], ':') !== false) {
+            $n['ipv6'] = $n['server_addr'];
+        } else {
+            $n['ipv4'] = $n['server_addr'];
+        }
     }
 
     if (function_exists('curl_version')) {
@@ -2918,7 +4449,7 @@ function naab_collect_network()
                 $hasLoopAddr = false;
                 if (isset($entry['unicast']) && is_array($entry['unicast'])) {
                     foreach ($entry['unicast'] as $unicast) {
-                        if (!isset($unicast['address']) || filter_var($unicast['address'], FILTER_VALIDATE_IP) === false) {
+                        if (!isset($unicast['address']) || !naab_valid_ip($unicast['address'])) {
                             continue;
                         }
                         $address = $unicast['address'];
@@ -2931,9 +4462,13 @@ function naab_collect_network()
                         $addresses[] = $address;
                     }
                 }
-                $mac = isset($entry['mac']) && is_string($entry['mac']) && trim($entry['mac']) !== '00:00:00:00:00:00'
-                    ? naab_safe_text(trim($entry['mac']), 30) : null;
-                $mtu = isset($entry['mtu']) && is_numeric($entry['mtu']) && (int) $entry['mtu'] > 0
+                // MAC addresses are persistent hardware identifiers and are
+                // deliberately not collected or exported (the documented
+                // interface data is names, addresses, state and MTU only).
+                $mac = null;
+                // Windows reports 4294967295 (2^32-1) for loopback MTU; any
+                // value >= 2^31 is a sentinel, not a real interface MTU.
+                $mtu = isset($entry['mtu']) && is_numeric($entry['mtu']) && (int) $entry['mtu'] > 0 && (int) $entry['mtu'] < 2147483648
                     ? (int) $entry['mtu'] : null;
                 $isLoopback = $rawName === 'lo'
                     || stripos($rawName, 'loopback') !== false
@@ -2965,7 +4500,6 @@ function naab_collect_network()
                 continue;
             }
             $state = naab_read_file('/sys/class/net/' . $iface . '/operstate', 64);
-            $mac = naab_read_file('/sys/class/net/' . $iface . '/address', 64);
             $mtu = naab_read_file('/sys/class/net/' . $iface . '/mtu', 32);
             if (!isset($interfaceMap[$iface])) {
                 $interfaceMap[$iface] = [
@@ -2981,11 +4515,11 @@ function naab_collect_network()
             if ($interfaceMap[$iface]['state'] === null && $state !== null) {
                 $interfaceMap[$iface]['state'] = naab_safe_text(trim($state), 20);
             }
-            if ($interfaceMap[$iface]['mac'] === null && $mac !== null && trim($mac) !== '00:00:00:00:00:00') {
-                $interfaceMap[$iface]['mac'] = naab_safe_text(trim($mac), 30);
-            }
             if ($interfaceMap[$iface]['mtu'] === null && $mtu !== null && ctype_digit(trim($mtu))) {
-                $interfaceMap[$iface]['mtu'] = (int) trim($mtu);
+                $mtuValue = (int) trim($mtu);
+                if ($mtuValue > 0 && $mtuValue < 2147483648) {
+                    $interfaceMap[$iface]['mtu'] = $mtuValue;
+                }
             }
         }
     }
@@ -2993,27 +4527,112 @@ function naab_collect_network()
     $n['interfaces'] = array_values($interfaceMap);
 
     // Derive a visible IPv4/IPv6 address from the interface list only when the
-    // web server did not provide SERVER_ADDR. Prefer active, non-loopback links.
+    // web server did not provide SERVER_ADDR. Link-local and loopback
+    // addresses are never presented as the server address; global addresses
+    // win over private/ULA ones, and the chosen interface is recorded.
     if ($n['ipv4'] === null || $n['ipv6'] === null) {
+        $scopeOf = function ($ip) {
+            // Classify the embedded IPv4 of a mapped address by IPv4 rules
+            // (::ffff:127.0.0.1 is loopback, not "global" by its zero prefix).
+            $mappedEarly = naab_unmap_ipv4($ip);
+            if ($mappedEarly !== null) {
+                $ip = $mappedEarly;
+            }
+            $bin = naab_ip_bin($ip);
+            if ($bin === false) {
+                return 'invalid';
+            }
+            if (strlen($bin) === 4) {
+                $b0 = ord($bin[0]);
+                $b1 = ord($bin[1]);
+                $b2 = ord($bin[2]);
+                if ($b0 === 127) {
+                    return 'loopback';
+                }
+                if ($b0 === 169 && $b1 === 254) {
+                    return 'link_local';
+                }
+                if ($b0 === 10 || ($b0 === 172 && $b1 >= 16 && $b1 <= 31) || ($b0 === 192 && $b1 === 168)) {
+                    return 'private';
+                }
+                if ($b0 === 100 && ($b1 & 0xc0) === 0x40) {
+                    return 'shared'; // CGNAT 100.64.0.0/10: not globally routable
+                }
+                if ($b0 === 0 || $b0 >= 224
+                    || ($b0 === 192 && $b1 === 0 && $b2 === 2)
+                    || ($b0 === 198 && $b1 === 51 && $b2 === 100)
+                    || ($b0 === 203 && $b1 === 0 && $b2 === 113)) {
+                    return 'reserved'; // 0/8, documentation ranges, multicast/reserved 224/4
+                }
+                return 'global';
+            }
+            if ($bin === "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01") {
+                return 'loopback';
+            }
+            if ($bin === str_repeat("\x00", 16)) {
+                return 'reserved'; // :: unspecified
+            }
+            $first = ord($bin[0]);
+            $second = ord($bin[1]);
+            if ($first === 0xfe && ($second & 0xc0) === 0x80) {
+                return 'link_local';
+            }
+            if (($first & 0xfe) === 0xfc) {
+                return 'private';
+            }
+            if (($first & 0xff) === 0xff) {
+                return 'reserved'; // multicast ff00::/8
+            }
+            if ($first === 0x20 && $second === 0x01 && ord($bin[2]) === 0x0d && ord($bin[3]) === 0xb8) {
+                return 'reserved'; // documentation 2001:db8::/32
+            }
+            return 'global';
+        };
         $passes = [
-            function ($iface) { return empty($iface['loopback']) && $iface['state'] === 'up'; },
-            function ($iface) { return empty($iface['loopback']); },
-            function ($iface) { return true; },
+            function ($iface, $scope) { return empty($iface['loopback']) && $iface['state'] === 'up' && $scope === 'global'; },
+            function ($iface, $scope) { return empty($iface['loopback']) && $scope === 'global'; },
+            function ($iface, $scope) { return empty($iface['loopback']) && $iface['state'] === 'up' && $scope === 'private'; },
+            function ($iface, $scope) { return empty($iface['loopback']) && $scope === 'private'; },
+            // CGNAT-only hosts have no global/private address at all; their
+            // shared address is still the honest last-resort server address.
+            function ($iface, $scope) { return empty($iface['loopback']) && $iface['state'] === 'up' && $scope === 'shared'; },
+            function ($iface, $scope) { return empty($iface['loopback']) && $scope === 'shared'; },
         ];
         foreach ($passes as $match) {
             foreach ($n['interfaces'] as $iface) {
-                if (!$match($iface)) {
-                    continue;
-                }
                 foreach ($iface['addresses'] as $address) {
                     $ip = explode('/', $address, 2)[0];
-                    if ($n['ipv4'] === null && filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
-                        $n['ipv4'] = $ip;
+                    if (!naab_valid_ip($ip)) {
+                        continue;
                     }
-                    if ($n['ipv6'] === null && filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) {
-                        $n['ipv6'] = $ip;
+                    $scope = $scopeOf($ip);
+                    if ($scope === 'loopback' || $scope === 'link_local' || $scope === 'invalid' || $scope === 'reserved') {
+                        continue;
+                    }
+                    if (!$match($iface, $scope)) {
+                        continue;
+                    }
+                    $mapped = naab_unmap_ipv4($ip);
+                    if ($mapped !== null) {
+                        if ($n['ipv4'] === null) {
+                            $n['ipv4'] = $mapped;
+                            $n['ipv4_interface'] = $iface['name'];
+                        }
+                    } elseif (strpos($ip, ':') !== false) {
+                        if ($n['ipv6'] === null) {
+                            $n['ipv6'] = $ip;
+                            $n['ipv6_interface'] = $iface['name'];
+                        }
+                    } else {
+                        if ($n['ipv4'] === null) {
+                            $n['ipv4'] = $ip;
+                            $n['ipv4_interface'] = $iface['name'];
+                        }
                     }
                 }
+            }
+            if ($n['ipv4'] !== null && $n['ipv6'] !== null) {
+                break;
             }
         }
     }
@@ -3023,7 +4642,11 @@ function naab_collect_network()
         $n['source'][] = '/etc/resolv.conf';
         foreach (preg_split('/\r?\n/', $resolv) as $line) {
             if (preg_match('/^\s*nameserver\s+(\S+)/i', $line, $m)) {
-                if (filter_var($m[1], FILTER_VALIDATE_IP) !== false) {
+                // Link-local resolvers may carry a zone id (fe80::1%eth0),
+                // which filter_var rejects; validate the bare address and
+                // keep the resolver token as written.
+                $addrBase = strpos($m[1], '%') !== false ? substr($m[1], 0, strpos($m[1], '%')) : $m[1];
+                if (naab_valid_ip($addrBase)) {
                     $n['dns'][] = $m[1];
                 }
                 if (count($n['dns']) >= 5) {
@@ -3051,7 +4674,6 @@ function naab_dictionary()
         'app.name' => 'NaaB SysCheck',
         'app.tagline' => 'Professional server & hosting environment diagnostics',
         'ui.dashboard' => 'Dashboard',
-        'ui.overview' => 'Overview',
         'ui.nav' => 'Sections',
         'ui.sign_in' => 'Sign in',
         'ui.login' => 'Sign in to the dashboard',
@@ -3071,11 +4693,10 @@ function naab_dictionary()
         'ui.collapse_all' => 'Collapse all details',
         'ui.expand_sections' => 'Expand all sections',
         'ui.collapse_sections' => 'Collapse all sections',
-        'ui.good' => 'Good',
         'ui.warning' => 'Warning',
         'ui.critical' => 'Critical',
-        'ui.info' => 'Information',
         'ui.unknown' => 'Unknown',
+        'ui.collector_errors' => 'Collector errors',
         'ui.total_checks' => 'Total checks',
         'ui.unique_checks' => 'Unique checks',
         'ui.actionable_findings' => 'Actionable findings',
@@ -3087,22 +4708,16 @@ function naab_dictionary()
         'ui.warning_checks' => 'Warnings',
         'ui.critical_checks' => 'Critical checks',
         'ui.unknown_checks' => 'Unknown checks',
-        'ui.summary' => 'Diagnostic summary',
         'ui.snapshot' => 'Snapshot',
         'ui.snapshot_note' => 'This information reflects the server only at the moment of this request. It is not continuous monitoring.',
         'ui.generated_at' => 'Report generated at',
         'ui.source' => 'Source',
-        'ui.recommendation' => 'Recommendation',
         'ui.details' => 'Details',
         'ui.status' => 'Status',
         'ui.value' => 'Value',
-        'ui.close' => 'Close',
         'ui.issues_only' => 'Only items needing attention',
         'ui.no_results' => 'No diagnostics match this search.',
-        'ui.setup_title' => 'Initial configuration required',
-        'ui.setup_body' => 'No password has been configured. Until a secure password hash is set in the file, no diagnostic information is exposed.',
-        'ui.setup_cmd' => 'Generate a password hash with the command below and place it in password_hash:',
-        'ui.setup_cli' => 'You can also run the built-in helper from the command line:',
+        'ui.results' => 'results',
         'ui.login_error' => 'Incorrect password.',
         'ui.login_missing' => 'Enter the password.',
         'ui.login_locked' => 'Too many failed attempts. Sign-in is temporarily locked.',
@@ -3111,7 +4726,6 @@ function naab_dictionary()
         'ui.session_error' => 'A secure session could not be started, so sign-in is not possible. Check the PHP session configuration.',
         'ui.ip_denied' => 'Access from this IP address is not allowed.',
         'ui.access_denied' => 'Access denied.',
-        'ui.print_note' => 'Diagnostic report — a point-in-time snapshot, not continuous monitoring',
         'ui.footer' => 'NaaB SysCheck — server environment inspection. Delete the file when you are done.',
         'ui.hidden_path' => '••• (path hidden)',
         'ui.redacted' => '••• (redacted)',
@@ -3127,19 +4741,15 @@ function naab_dictionary()
         'ui.not_applicable' => 'Not applicable',
         'ui.not_configured' => 'Not configured',
         'ui.not_supported' => 'Not supported',
-        'ui.not_observed' => 'Not observable',
-        'ui.binary_present' => 'Binary present',
         'ui.restricted' => 'Restricted',
         'ui.pci_device' => 'PCI device',
         'ui.logout_confirm' => 'Sign out?',
         'ui.skip' => 'Skip to main content',
-        'ui.menu' => 'Menu',
         'ui.environment' => 'Environment',
         'ui.report' => 'Report',
         'ui.settings' => 'Settings',
         'ui.show_password' => 'Show',
         'ui.hide_password' => 'Hide',
-        'ui.back_dashboard' => 'Back to dashboard',
 
         /* ---- first-run setup ------------------------------------------- */
         'setup.welcome' => 'Welcome to NaaB SysCheck',
@@ -3196,6 +4806,7 @@ function naab_dictionary()
         'settings.security' => 'Password',
         'settings.security_desc' => 'Change this installation’s password. Minimum 12 characters.',
         'settings.current_password' => 'Current password',
+        'settings.stepup_hint' => 'Required only when enabling version probes or full paths, or when changing the IP allowlist or trusted proxies.',
         'settings.new_password' => 'New password',
         'settings.change_password' => 'Change password',
         'settings.password_changed' => 'Password changed.',
@@ -3205,6 +4816,10 @@ function naab_dictionary()
         'settings.err_save' => 'Settings could not be saved. Check the private storage permissions.',
         'settings.err_ip' => 'These IP values are not valid:',
         'settings.err_timeout' => 'The session timeout must be between 300 and 86400 seconds.',
+        'settings.err_lockout' => 'These settings would block your current IP address (as resolved with the proposed trusted proxies) and lock you out. Adjust the allowlist or trusted proxies first.',
+        'settings.err_locked' => 'Too many failed password attempts. Wait a few minutes and try again.',
+        'settings.err_password_changed_relogin' => 'The password was changed, but this session could not be upgraded. Please sign in with the new password.',
+        'settings.err_reauth' => 'Enter your current password correctly to change security-sensitive settings.',
         'settings.storage' => 'Private storage',
         'settings.storage_desc' => 'Your password hash and settings live in a directory outside the web root.',
         'settings.storage_path' => 'Data directory',
@@ -3299,16 +4914,6 @@ function naab_dictionary()
         'group.php_inventory' => 'Environment inventory',
         'group.ext_summary' => 'Extension summary',
         'group.ext_meta' => 'Library versions',
-        'group.ini_table' => 'PHP directives',
-        'group.sw_languages' => 'Programming languages',
-        'group.sw_web_servers' => 'Web servers',
-        'group.sw_databases' => 'Database software',
-        'group.sw_cache' => 'Cache software',
-        'group.sw_dev_tools' => 'Development tools',
-        'group.sw_utilities' => 'Server utilities',
-        'group.sw_media' => 'Media tools',
-        'group.sw_containers' => 'Containers & virtualization',
-        'group.sw_system' => 'System management',
         'group.sw_policy' => 'Command execution policy',
         'group.db_drivers' => 'Available drivers',
         'group.db_pdo' => 'PDO',
@@ -3497,7 +5102,6 @@ function naab_dictionary()
         'php.include_path' => 'Include path',
         'php.timezone' => 'PHP timezone',
         'php.current_time' => 'PHP current time',
-        'php.binary' => 'PHP binary',
         'php.memory_limit' => 'memory_limit',
         'php.upload_max' => 'upload_max_filesize',
         'php.post_max' => 'post_max_size',
@@ -3663,6 +5267,7 @@ function naab_dictionary()
         'sec.selinux_present' => 'Present',
         'sec.apparmor_enabled' => 'Enabled',
         'sec.apparmor_disabled' => 'Disabled',
+        'sec.apparmor_present' => 'Present',
 
         'perm.item' => 'Item',
         'perm.path' => 'Path',
@@ -3698,6 +5303,8 @@ function naab_dictionary()
         'time.chrony_running' => 'Running and synchronized',
         'time.chrony_not_synced' => 'Running; not synchronized',
         'time.chrony_installed_not_queried' => 'Installed; run state not queried',
+        'time.chrony_state_unknown' => 'Tracking output unreadable; synchronization unknown',
+        'time.chrony_query_failed' => 'Installed; state query failed',
         'time.timesyncd_configured_no_marker' => 'Configured; synchronization marker absent',
         'time.timesyncd_synced' => 'Configured and synchronized',
         'time.timesyncd_unsynced' => 'Configured; not synchronized',
@@ -3708,6 +5315,8 @@ function naab_dictionary()
         'time.reason.timesyncd_marker_synced' => 'The systemd-timesyncd marker contains 1.',
         'time.reason.timesyncd_marker_unsynced' => 'The systemd-timesyncd marker does not contain 1.',
         'time.reason.chrony_state_not_queried' => 'Chrony is installed but probing is disabled or did not run; synchronization is unknown.',
+        'time.reason.chrony_tracking_unreadable' => 'chronyc tracking output contained no Leap status; synchronization is unknown.',
+        'time.reason.chrony_query_failed' => 'chronyc tracking could not be run; synchronization is unknown.',
 
         'adv.ini_loaded' => 'Loaded INI file',
         'adv.ini_scanned' => 'Scanned INI files',
@@ -3743,7 +5352,6 @@ function naab_dictionary()
         'details.modules' => 'Modules',
 
         /* ---- descriptions ---------------------------------------------- */
-        'desc.cpu_cores_visible' => 'Logical processors visible to this execution environment; may be fewer than the host physical cores.',
         'desc.cpu_cores_guest' => 'Logical CPUs visible to this guest/container. This is not the complete physical host topology.',
         'desc.host_ram_not_visible' => 'Host physical memory is not readable from this environment. No value is shown so it is not confused with a container limit.',
         'desc.disk_quota_note' => 'Filesystem capacity is not necessarily the hosting account storage quota.',
@@ -3809,7 +5417,7 @@ function naab_dictionary()
         'ini.desc.display_startup_errors' => 'Shows startup errors; it should be off in production even when display_errors is off.',
         'ini.desc.log_errors' => 'Logs errors to the server log.',
         'ini.desc.error_reporting' => 'Error reporting level.',
-        'ini.desc.short_open_tag' => 'Support for the short <? open tag; a compatibility and coding-style preference, not a security vulnerability by itself.',
+        'ini.desc.short_open_tag' => 'Support for short open tags; a compatibility and coding-style preference, not a security vulnerability by itself.',
         'ini.desc.file_uploads' => 'Allows HTTP file uploads.',
         'ini.desc.allow_url_fopen' => 'Allows URLs to be opened as files.',
         'ini.desc.allow_url_include' => 'Allows including remote URLs; highly dangerous.',
@@ -3879,30 +5487,23 @@ function naab_dictionary()
         'note.env_redaction' => 'Environment variables are not dumped; sensitive values are redacted.',
         'note.rlimits' => 'Soft/hard process limits come from posix_getrlimit().',
         'note.advanced_limits' => 'This section is for advanced troubleshooting; sensitive values are redacted.',
-        'note.overview_snapshot_short' => 'Point-in-time snapshot',
         'ui.item' => 'Item',
         'ini.overridden' => 'Locally overridden',
-        'setup.step_config' => 'Place the generated hash in $NAAB_SYSCHECK_CONFIG under the password_hash key (keep the single quotes).',
-        'setup.step_optional' => 'Optionally configure allowed_ips, trusted_proxies and command_probes.',
-        'setup.step_delete' => 'Delete the file from the server when you have finished inspecting.',
-        'setup.no_diagnostics' => 'Until a password is configured, no diagnostic, environment or system information is displayed.',
         'note.collector_errors' => 'One or more collectors encountered an error. The remaining sections are still shown.',
-        'desc.https_proxy' => 'HTTPS status is read from request variables and, only behind a trusted proxy, from forwarded headers.',
         'desc.cookie_secure_http' => 'This request is plain HTTP, so Secure is not required for this session. Enable session.cookie_secure when the site is served over HTTPS.',
         'desc.powered_by' => 'The X-Powered-By header discloses the PHP version; disabling expose_php is recommended.',
         'php_eol_soon' => 'Security support ends soon.',
         'php_eol_passed' => 'Security support for this version has ended.',
         'php_supported' => 'This PHP branch is receiving security updates.',
         'php_security_only' => 'This PHP branch receives security fixes only and no longer has full support.',
-        'php_lifecycle_not_in_reference' => 'This version is not in the internal lifecycle reference; support status is unknown. Update the reference table.',
         'cgroup_limit_without_usage' => 'The container limit was read but current usage is unavailable.',
-        'ini_usage_note' => '“Master” is the global value; “Current” is the effective value for this request.',
 
         /* ---- accuracy corrections -------------------------------------- */
         'ini.type' => 'Type',
         'sw.state' => 'State',
         'group.permissions_risk' => 'Writable sensitive paths',
         'details.mount_point' => 'Mount point',
+        'details.interface' => 'Interface',
         'date.timezone' => 'date.timezone',
         'opcache.enable' => 'opcache.enable',
         'opcache.enable_cli' => 'opcache.enable_cli',
@@ -3920,6 +5521,7 @@ function naab_dictionary()
         'session.gc_probability' => 'session.gc_probability',
         'session.save_handler' => 'session.save_handler',
         'session.save_path' => 'session.save_path',
+        'session.use_cookies' => 'session.use_cookies',
         'session.use_only_cookies' => 'session.use_only_cookies',
         'session.use_strict_mode' => 'session.use_strict_mode',
         'session.use_trans_sid' => 'session.use_trans_sid',
@@ -3930,7 +5532,6 @@ function naab_dictionary()
         'ini.type.size_mb' => 'Size (MB)',
         'ini.type.duration' => 'Duration (seconds)',
         'ini.type.count' => 'Count',
-        'ini.type.integer' => 'Integer',
         'ini.type.boolean' => 'Boolean',
         'ini.type.enum' => 'Enum',
         'ini.type.string' => 'String',
@@ -3988,6 +5589,8 @@ function naab_dictionary()
         'sw.probe_reason' => 'Probe outcome',
         'sw.skipped_notice' => 'Software probes were not executed',
         'sw.reason.not_found' => 'No executable found in the allowlisted paths.',
+        'sw.reason.available' => 'Command execution is available; no probe was run for this entry.',
+        'sw.reason.probe_budget_exhausted' => 'The total command-probe time budget for this report was exhausted before this probe could run.',
         'sw.reason.probes_disabled' => 'Version probing is intentionally disabled.',
         'sw.reason.proc_open_unavailable' => 'proc_open is not available in this PHP build.',
         'sw.reason.proc_open_disabled' => 'proc_open is disabled by disable_functions.',
@@ -3996,9 +5599,10 @@ function naab_dictionary()
         'sw.reason.exit_code' => 'The command exited with a non-zero status; no version was read.',
         'sw.reason.version_not_identified' => 'The command ran but its output identifies only a utility/protocol version, not the product version.',
         'sw.reason.version_not_parsed' => 'The command ran but no version could be found in its output.',
-        'sw.reason.exec_failed' => 'The command could not be executed.',
         'sw.reason.spawn_failed' => 'Process could not be started.',
-        'sw.reason.exit_nonzero' => 'The command exited with an error.',
+        'sw.reason.invalid_command' => 'The command path was not an absolute executable path; nothing was executed.',
+        'sw.reason.disabled' => 'Command execution is disabled.',
+        'sw.reason.empty_command' => 'No command was specified.',
         'sw.reason.ok' => 'The command completed successfully.',
         'desc.sw_probe_state' => 'Each state reflects binary presence, whether probing is enabled, and the actual execution result.',
         'desc.sw_lifecycle_eol' => 'The version was detected, but its branch no longer receives upstream security support. Detection success is not a support guarantee.',
@@ -4061,7 +5665,6 @@ function naab_dictionary()
         'desc.cpu_frequency_source' => 'Highest frequency sampled from /proc/cpuinfo at report time; not a guaranteed nominal frequency.',
         'desc.host_cores_unavailable' => 'The complete physical host CPU topology cannot be established from inside a VM or container.',
         'desc.int_size' => 'PHP_INT_SIZE is the integer size in bytes; the bit count is PHP_INT_SIZE × 8.',
-        'desc.ext_loaded_count' => 'Count returned by get_loaded_extensions().',
         'desc.php_current_binary' => 'Executable of the current PHP process; under FPM this is php-fpm, not the PHP CLI.',
         'desc.php_cli_binary' => 'The PHP CLI binary was found at a fixed path; it was not executed.',
         'desc.php_cli_binary_unavailable' => 'No PHP CLI binary was found in the fixed paths; no value is invented.',
@@ -4071,7 +5674,6 @@ function naab_dictionary()
         'php.binary_cgi' => 'PHP CGI executable',
         'php.binary_current' => 'Current PHP executable',
         'desc.cpu_time_cumulative' => 'Cumulative worker process CPU time (user + system) from getrusage(); not the duration of this HTTP request.',
-        'desc.process_label_source' => 'Read from /proc/self/attr/current; it is a specific security mechanism label only when it comes from that mechanism.',
         'desc.process_label_unclassified' => 'Raw process security attribute; it is not interpreted as an SELinux or AppArmor label.',
         'desc.process_label_unavailable' => 'The process security attribute could not be read.',
         'desc.process_label_scope' => 'SELinux and AppArmor are reported separately and only from readable kernel interfaces.',
@@ -4115,14 +5717,14 @@ function naab_dictionary()
 function naab_lifecycle_registry()
 {
     return [
-        'as_of' => '2026-11-29',
+        'as_of' => '2026-12-10',
         'products' => [
             'php' => [
                 'source' => 'https://www.php.net/supported-versions.php',
                 'label'  => 'PHP',
                 'branches' => [
                     '5.6' => ['active_end' => '2017-12-31', 'eol' => '2018-12-31'],
-                    '7.0' => ['active_end' => '2018-12-03', 'eol' => '2019-01-10'],
+                    '7.0' => ['active_end' => '2017-12-03', 'eol' => '2019-01-10'],
                     '7.1' => ['active_end' => '2018-12-01', 'eol' => '2019-12-01'],
                     '7.2' => ['active_end' => '2019-11-30', 'eol' => '2020-11-30'],
                     '7.3' => ['active_end' => '2020-12-06', 'eol' => '2021-12-06'],
@@ -4133,21 +5735,24 @@ function naab_lifecycle_registry()
                     '8.3' => ['active_end' => '2025-12-31', 'eol' => '2027-12-31'],
                     '8.4' => ['active_end' => '2026-12-31', 'eol' => '2028-12-31'],
                     '8.5' => ['active_end' => '2027-12-31', 'eol' => '2029-12-31'],
+                    '8.6' => ['active_end' => '2028-12-31', 'eol' => '2030-12-31'],
                 ],
             ],
             'python' => [
                 'source' => 'https://devguide.python.org/versions/',
                 'label'  => 'Python',
                 'branches' => [
+                    '2.7'  => ['active_end' => '2020-04-01', 'eol' => '2020-04-01'],
                     '3.6'  => ['active_end' => '2021-12-23', 'eol' => '2021-12-23'],
                     '3.7'  => ['active_end' => '2023-06-27', 'eol' => '2023-06-27'],
                     '3.8'  => ['active_end' => '2024-10-07', 'eol' => '2024-10-07'],
                     '3.9'  => ['active_end' => '2025-10-31', 'eol' => '2025-10-31'],
-                    '3.10' => ['active_end' => '2026-10-04', 'eol' => '2026-10-04'],
+                    '3.10' => ['active_end' => '2026-10-01', 'eol' => '2026-10-01'],
                     '3.11' => ['active_end' => '2027-10-31', 'eol' => '2027-10-31'],
                     '3.12' => ['active_end' => '2028-10-31', 'eol' => '2028-10-31'],
                     '3.13' => ['active_end' => '2029-10-31', 'eol' => '2029-10-31'],
                     '3.14' => ['active_end' => '2030-10-31', 'eol' => '2030-10-31'],
+                    '3.15' => ['active_end' => '2031-10-31', 'eol' => '2031-10-31'],
                 ],
             ],
             'node' => [
@@ -4158,9 +5763,14 @@ function naab_lifecycle_registry()
                     '14' => ['active_end' => '2021-04-30', 'eol' => '2023-04-30'],
                     '16' => ['active_end' => '2022-04-30', 'eol' => '2023-09-11'],
                     '18' => ['active_end' => '2023-10-18', 'eol' => '2025-04-30'],
+                    '19' => ['active_end' => '2023-04-01', 'eol' => '2023-06-01'],
                     '20' => ['active_end' => '2024-10-22', 'eol' => '2026-04-30'],
+                    '21' => ['active_end' => '2024-04-01', 'eol' => '2024-06-01'],
                     '22' => ['active_end' => '2025-10-21', 'eol' => '2027-04-30'],
+                    '23' => ['active_end' => '2025-04-01', 'eol' => '2025-06-01'],
                     '24' => ['active_end' => '2026-10-20', 'eol' => '2028-04-30'],
+                    '25' => ['active_end' => '2026-04-01', 'eol' => '2026-06-01'],
+                    '26' => ['active_end' => '2027-10-20', 'eol' => '2029-04-30'],
                 ],
             ],
         ],
@@ -4174,9 +5784,9 @@ function naab_lifecycle_branch($product, $version)
         return null;
     }
     if ($product === 'node') {
-        return preg_match('/^(\d+)/', $version, $m) ? $m[1] : null;
+        return preg_match('/^v?(\d+)/', $version, $m) ? $m[1] : null;
     }
-    return preg_match('/^(\d+\.\d+)/', $version, $m) ? $m[1] : null;
+    return preg_match('/^v?(\d+\.\d+)/', $version, $m) ? $m[1] : null;
 }
 
 /**
@@ -4273,12 +5883,14 @@ function naab_collect_web()
     $software = strtolower((string) $web['software']);
     $sapi = strtolower((string) PHP_SAPI);
 
-    if (strpos($software, 'apache') !== false || strpos($sapi, 'apache') !== false) {
+    // LiteSpeed banners also contain "Apache" for compatibility, so the
+    // more specific product token must win over the generic Apache check.
+    if (strpos($software, 'litespeed') !== false || strpos($software, 'openlitespeed') !== false || strpos($sapi, 'litespeed') !== false) {
+        $web['type'] = 'LiteSpeed';
+    } elseif (strpos($software, 'apache') !== false || strpos($sapi, 'apache') !== false) {
         $web['type'] = 'Apache';
     } elseif (strpos($software, 'nginx') !== false) {
         $web['type'] = 'Nginx';
-    } elseif (strpos($software, 'litespeed') !== false || strpos($software, 'openlitespeed') !== false) {
-        $web['type'] = 'LiteSpeed';
     } elseif (strpos($software, 'microsoft-iis') !== false || strpos($software, 'iis') !== false || strpos($sapi, 'isapi') !== false) {
         $web['type'] = 'IIS';
     } elseif (strpos($software, 'caddy') !== false) {
@@ -4303,8 +5915,13 @@ function naab_collect_web()
         }
     }
     // Apache MPM is visible as a module file name on Debian/RHEL layouts.
-    foreach (['/etc/apache2/mods-enabled', '/etc/httpd/mods-enabled', '/etc/apache2/mods-available'] as $mpmDir) {
-        $entries = naab_list_dir($mpmDir, 80);
+    // Only an enabled module on an Apache host counts; merely-available
+    // packages (or Apache files on an Nginx host) prove nothing.
+    $mpmDirs = $web['type'] === 'Apache'
+        ? ['/etc/apache2/mods-enabled', '/etc/httpd/mods-enabled']
+        : [];
+    foreach ($mpmDirs as $mpmDir) {
+        $entries = naab_list_dir($mpmDir, 500);
         if ($entries === null) {
             continue;
         }
@@ -4384,7 +6001,7 @@ function naab_collect_php_runtime()
         $winCli = (DIRECTORY_SEPARATOR === '\\' && defined('PHP_BINDIR')) ? PHP_BINDIR . DIRECTORY_SEPARATOR . 'php.exe' : null;
         $posixCli = defined('PHP_BINDIR') ? PHP_BINDIR . '/php' : null;
         foreach ([$winCli, $posixCli, '/usr/bin/php', '/usr/local/bin/php'] as $candidate) {
-            if (is_string($candidate) && $candidate !== '' && @is_file($candidate)) {
+            if (naab_fs_is_file($candidate)) {
                 $cliCandidate = $candidate;
                 break;
             }
@@ -4392,6 +6009,12 @@ function naab_collect_php_runtime()
     }
     $uploadTmp = naab_upload_tmp_info();
     list($processUser) = naab_process_user();
+    // ini_get('error_reporting') is '' when no ini entry exists, although
+    // PHP applies a compiled default; the runtime mask is the truth.
+    $errorReportingRuntime = naab_error_reporting_runtime();
+    $disabledFunctions = $ini('disable_functions');
+    $loadedExtList = function_exists('get_loaded_extensions') ? @get_loaded_extensions(false) : null;
+    $zendExtList = function_exists('get_loaded_extensions') ? @get_loaded_extensions(true) : null;
 
     return [
         'version'            => PHP_VERSION,
@@ -4419,8 +6042,10 @@ function naab_collect_php_runtime()
         'max_file_uploads'   => $ini('max_file_uploads'),
         'output_buffering'   => $ini('output_buffering'),
         'zlib_compression'   => $ini('zlib.output_compression'),
-        'error_reporting'    => $ini('error_reporting'),
-        'error_reporting_text' => naab_error_reporting_text((int) $ini('error_reporting')),
+        'error_reporting'    => $errorReportingRuntime !== null ? (string) $errorReportingRuntime : $ini('error_reporting'),
+        'error_reporting_text' => $errorReportingRuntime !== null
+            ? naab_error_reporting_text($errorReportingRuntime)
+            : naab_error_reporting_text($ini('error_reporting')),
         'log_errors'         => $ini('log_errors'),
         'display_errors'     => $ini('display_errors'),
         'display_startup'    => $ini('display_startup_errors'),
@@ -4428,12 +6053,13 @@ function naab_collect_php_runtime()
         'short_open_tag'     => $ini('short_open_tag'),
         'allow_url_fopen'    => $ini('allow_url_fopen'),
         'allow_url_include'  => $ini('allow_url_include'),
-        'disabled_functions' => $ini('disable_functions'),
+        'disabled_functions' => $disabledFunctions,
+        'disabled_functions_unavailable' => !function_exists('ini_get'),
         'open_basedir'       => $ini('open_basedir'),
         'realpath_size'      => $ini('realpath_cache_size'),
         'realpath_ttl'       => $ini('realpath_cache_ttl'),
         'session_enabled'    => function_exists('session_start'),
-        'opcache_available'  => extension_loaded('Zend OPcache') || function_exists('opcache_get_status'),
+        'opcache_available'  => naab_extension_loaded('Zend OPcache') || function_exists('opcache_get_status'),
         'pid'                => function_exists('getmypid') ? @getmypid() : null,
         'current_user'       => function_exists('get_current_user') ? (($cu = @get_current_user()) !== false && $cu !== '' ? $cu : null) : null,
         'process_user'       => $processUser,
@@ -4450,8 +6076,8 @@ function naab_collect_php_runtime()
         'php_binary'         => $binary,
         'php_binary_role'    => $binaryRole,
         'php_cli_binary'     => $cliCandidate,
-        'loaded_extensions'  => function_exists('get_loaded_extensions') ? count(get_loaded_extensions()) : 0,
-        'zend_extensions'    => function_exists('get_loaded_extensions') ? count(get_loaded_extensions(true)) : 0,
+        'loaded_extensions'  => is_array($loadedExtList) ? count($loadedExtList) : null,
+        'zend_extensions'    => is_array($zendExtList) ? count($zendExtList) : null,
         'ini_all_available'  => function_exists('ini_get_all'),
     ];
 }
@@ -4470,69 +6096,6 @@ function naab_extension_categories()
         'extcat.archive'     => ['zlib', 'zip', 'phar', 'bz2'],
         'extcat.system'      => ['pcntl', 'posix', 'sysvmsg', 'sysvsem', 'sysvshm', 'shmop', 'ffi'],
     ];
-}
-
-function naab_extension_meta()
-{
-    $meta = [
-        'openssl' => defined('OPENSSL_VERSION_TEXT') ? naab_safe_version(OPENSSL_VERSION_TEXT) : null,
-        'intl'    => defined('INTL_ICU_VERSION') ? 'ICU ' . naab_safe_version(INTL_ICU_VERSION) : null,
-        'libxml'  => defined('LIBXML_DOTTED_VERSION') ? naab_safe_version(LIBXML_DOTTED_VERSION) : null,
-        'sodium'  => defined('SODIUM_LIBRARY_VERSION') ? naab_safe_version(SODIUM_LIBRARY_VERSION) : null,
-        'zip'     => class_exists('ZipArchive') && defined('ZipArchive::LIBZIP_VERSION') ? naab_safe_version(ZipArchive::LIBZIP_VERSION) : null,
-    ];
-
-    if (function_exists('curl_version')) {
-        $cv = @curl_version();
-        if (is_array($cv)) {
-            $bits = [];
-            if (isset($cv['version'])) {
-                $bits[] = 'cURL ' . naab_safe_version($cv['version']);
-            }
-            if (isset($cv['ssl_version'])) {
-                $bits[] = naab_safe_version($cv['ssl_version']);
-            }
-            $meta['curl'] = $bits ? implode(' / ', $bits) : null;
-        }
-    }
-    if (function_exists('gd_info')) {
-        $gd = @gd_info();
-        if (is_array($gd)) {
-            $formats = [];
-            foreach (['GIF Read Support', 'GIF Create Support', 'JPEG Support', 'PNG Support', 'WebP Support', 'AVIF Support', 'BMP Support'] as $key) {
-                if (!empty($gd[$key])) {
-                    $formats[] = str_replace([' Read Support', ' Create Support', ' Support'], '', $key);
-                }
-            }
-            $meta['gd'] = isset($gd['GD Version']) ? naab_safe_version($gd['GD Version']) : null;
-            if ($formats) {
-                $suffix = implode(', ', array_unique($formats));
-                $meta['gd'] = $meta['gd'] !== null ? ($meta['gd'] . ' / ' . $suffix) : $suffix;
-            }
-        }
-    }
-    if (class_exists('Imagick') && method_exists('Imagick', 'getVersion')) {
-        $iv = @Imagick::getVersion();
-        if (is_array($iv) && isset($iv['versionString'])) {
-            $meta['imagick'] = naab_safe_version($iv['versionString']);
-        }
-    }
-    if (class_exists('PDO') && method_exists('PDO', 'getAvailableDrivers')) {
-        $drivers = @PDO::getAvailableDrivers();
-        if (is_array($drivers)) {
-            $meta['pdo'] = $drivers ? implode(', ', $drivers) : null;
-        }
-    }
-    if (class_exists('SQLite3') && method_exists('SQLite3', 'version')) {
-        $sv = @SQLite3::version();
-        if (is_array($sv) && isset($sv['versionString'])) {
-            $meta['sqlite3'] = naab_safe_version($sv['versionString']);
-        }
-    }
-    if (class_exists('mysqli') && function_exists('mysqli_get_client_info')) {
-        $meta['mysqli'] = naab_safe_version(@mysqli_get_client_info());
-    }
-    return $meta;
 }
 
 /**
@@ -4555,13 +6118,22 @@ function naab_extension_identity($name)
 
 function naab_collect_extensions()
 {
-    $regular = function_exists('get_loaded_extensions') ? get_loaded_extensions(false) : [];
-    $zend = function_exists('get_loaded_extensions') ? get_loaded_extensions(true) : [];
+    // When the listing function itself is unavailable/disabled, totals must
+    // stay null (Unknown) instead of collapsing to a fabricated zero.
+    $extAvailable = function_exists('get_loaded_extensions');
+    $regular = $extAvailable ? @get_loaded_extensions(false) : null;
+    $zend = $extAvailable ? @get_loaded_extensions(true) : null;
+    if (!is_array($regular)) {
+        $regular = null;
+    }
+    if (!is_array($zend)) {
+        $zend = null;
+    }
     $categories = naab_extension_categories();
     $modules = [];
 
-    foreach ([['names' => $regular, 'source' => 'get_loaded_extensions()', 'zend' => false],
-              ['names' => $zend, 'source' => 'get_loaded_extensions(true)', 'zend' => true]] as $set) {
+    foreach ([['names' => $regular === null ? [] : $regular, 'source' => 'get_loaded_extensions()', 'zend' => false],
+              ['names' => $zend === null ? [] : $zend, 'source' => 'get_loaded_extensions(true)', 'zend' => true]] as $set) {
         foreach ($set['names'] as $name) {
             $identity = naab_extension_identity($name);
             if (!isset($modules[$identity])) {
@@ -4641,7 +6213,7 @@ function naab_collect_extensions()
             'detected_names' => $module['names'],
             'sources'     => $module['sources'],
             'version'     => $version,
-            'version_kind' => 'php_extension',
+            'version_kind' => $version !== null ? 'php_extension' : null,
             'type'        => $module['zend'] ? 'zend' : 'php',
             'functions'   => $module['functions'],
             'category'    => $category,
@@ -4663,11 +6235,12 @@ function naab_collect_extensions()
     return [
         'list'   => $list,
         'counts' => $counts,
-        'total'  => count($list),
-        'php_count' => count($list) - $zendModules,
-        'zend_count' => $zendModules,
-        'raw_regular_count' => count($regular),
-        'raw_zend_count'    => count($zend),
+        'available' => $extAvailable && $regular !== null && $zend !== null,
+        'total'  => ($extAvailable && $regular !== null && $zend !== null) ? count($list) : null,
+        'php_count' => ($extAvailable && $regular !== null && $zend !== null) ? count($list) - $zendModules : null,
+        'zend_count' => ($extAvailable && $regular !== null && $zend !== null) ? $zendModules : null,
+        'raw_regular_count' => $regular !== null ? count($regular) : null,
+        'raw_zend_count'    => $zend !== null ? count($zend) : null,
     ];
 }
 
@@ -4692,7 +6265,10 @@ function naab_collect_php_config()
         foreach ($names as $name) {
             $v = naab_safe_ini_get($name);
             if ($v !== false) {
-                $config['directives'][$name] = ['global' => $v, 'local' => $v, 'access' => null];
+                // ini_get() yields only the local value; copying it into
+                // "global" would fabricate Master == Current and hide real
+                // per-directory/per-pool overrides. Master stays unknown.
+                $config['directives'][$name] = ['global' => null, 'local' => $v, 'access' => null];
             }
         }
         $config['source'] = 'ini_get()';
@@ -4719,44 +6295,44 @@ function naab_collect_database()
 
     $db['items'] = [
         'mysqli' => [
-            'loaded'  => extension_loaded('mysqli'),
+            'loaded'  => naab_extension_loaded('mysqli'),
             'version' => function_exists('mysqli_get_client_info') ? naab_safe_version(@mysqli_get_client_info()) : null,
         ],
         'pdo' => [
-            'loaded'  => extension_loaded('pdo'),
+            'loaded'  => naab_extension_loaded('pdo'),
             'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('pdo')) : null,
         ],
-        'pdo_mysql' => ['loaded' => extension_loaded('pdo_mysql')],
+        'pdo_mysql' => ['loaded' => naab_extension_loaded('pdo_mysql'), 'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('pdo_mysql')) : null],
         'pgsql' => [
-            'loaded'  => extension_loaded('pgsql'),
+            'loaded'  => naab_extension_loaded('pgsql'),
             'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('pgsql')) : null,
         ],
-        'pdo_pgsql' => ['loaded' => extension_loaded('pdo_pgsql')],
+        'pdo_pgsql' => ['loaded' => naab_extension_loaded('pdo_pgsql'), 'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('pdo_pgsql')) : null],
         'sqlite3' => [
-            'loaded'  => extension_loaded('sqlite3'),
+            'loaded'  => naab_extension_loaded('sqlite3'),
             'version' => (class_exists('SQLite3') && method_exists('SQLite3', 'version')) ? (($sv = @SQLite3::version()) && isset($sv['versionString']) ? naab_safe_version($sv['versionString']) : null) : null,
         ],
-        'pdo_sqlite' => ['loaded' => extension_loaded('pdo_sqlite')],
+        'pdo_sqlite' => ['loaded' => naab_extension_loaded('pdo_sqlite'), 'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('pdo_sqlite')) : null],
         'sqlsrv' => [
-            'loaded'  => extension_loaded('sqlsrv'),
+            'loaded'  => naab_extension_loaded('sqlsrv'),
             'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('sqlsrv')) : null,
         ],
-        'pdo_sqlsrv' => ['loaded' => extension_loaded('pdo_sqlsrv')],
+        'pdo_sqlsrv' => ['loaded' => naab_extension_loaded('pdo_sqlsrv'), 'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('pdo_sqlsrv')) : null],
         'oci8' => [
-            'loaded'  => extension_loaded('oci8'),
+            'loaded'  => naab_extension_loaded('oci8'),
             'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('oci8')) : null,
         ],
         'mongodb' => [
-            'loaded'  => extension_loaded('mongodb'),
+            'loaded'  => naab_extension_loaded('mongodb'),
             'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('mongodb')) : null,
         ],
-        'interbase' => ['loaded' => extension_loaded('interbase')],
-        'pdo_firebird' => ['loaded' => extension_loaded('pdo_firebird')],
+        'interbase' => ['loaded' => naab_extension_loaded('interbase'), 'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('interbase')) : null],
+        'pdo_firebird' => ['loaded' => naab_extension_loaded('pdo_firebird'), 'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('pdo_firebird')) : null],
         'odbc' => [
-            'loaded'  => extension_loaded('odbc'),
+            'loaded'  => naab_extension_loaded('odbc'),
             'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('odbc')) : null,
         ],
-        'pdo_odbc' => ['loaded' => extension_loaded('pdo_odbc')],
+        'pdo_odbc' => ['loaded' => naab_extension_loaded('pdo_odbc'), 'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('pdo_odbc')) : null],
     ];
 
     // Link each driver to the PDO driver list where PDO has an equivalent.
@@ -4780,7 +6356,9 @@ function naab_software_definitions()
     // Keep the allowlist explicit; never resolve binaries from user input.
     return [
         'php_cli' => [
-            'paths' => ['/usr/bin/php', '/usr/local/bin/php', '/usr/local/php/bin/php', 'C:\\php\\php.exe', 'C:\\xampp\\php\\php.exe'],
+            // Versioned names cover Debian/Ubuntu installs that ship only
+            // php8.x (no unversioned php) from the distro packages.
+            'paths' => ['/usr/bin/php', '/usr/local/bin/php', '/usr/local/php/bin/php', '/usr/bin/php8.5', '/usr/bin/php8.4', '/usr/bin/php8.3', '/usr/bin/php8.2', '/usr/bin/php8.1', '/usr/bin/php8.0', '/usr/bin/php7.4', 'C:\\php\\php.exe', 'C:\\xampp\\php\\php.exe'],
             'args'  => ['-v'],
         ],
         'python3' => ['paths' => ['/usr/bin/python3', '/usr/local/bin/python3', 'C:\\Python311\\python.exe'], 'args' => ['--version']],
@@ -4804,7 +6382,10 @@ function naab_software_definitions()
         'podman'  => ['paths' => ['/usr/bin/podman', '/usr/local/bin/podman'], 'args' => ['--version']],
         'lxc'     => ['paths' => ['/usr/bin/lxc-info', '/usr/local/bin/lxc-info'], 'args' => ['--version']],
         'systemctl' => ['paths' => ['/usr/bin/systemctl', '/bin/systemctl'], 'args' => ['--version']],
-        'crontab' => ['paths' => ['/usr/bin/crontab', '/usr/bin/cron'], 'args' => ['--version']],
+        // Never probe /usr/bin/cron itself: the daemon ignores --version
+        // semantics on some distros and would actually start, violating the
+        // read-only contract. The crontab client is the safe probe target.
+        'crontab' => ['paths' => ['/usr/bin/crontab'], 'args' => ['--version']],
         'apt'     => ['paths' => ['/usr/bin/apt', '/usr/bin/apt-get'], 'args' => ['--version']],
         'dnf'     => ['paths' => ['/usr/bin/dnf'], 'args' => ['--version']],
         'yum'     => ['paths' => ['/usr/bin/yum'], 'args' => ['--version']],
@@ -4818,7 +6399,10 @@ function naab_software_definitions()
         'nginx'   => ['paths' => ['/usr/sbin/nginx', '/usr/bin/nginx'], 'args' => ['-v']],
         'apache'  => ['paths' => ['/usr/sbin/apache2', '/usr/sbin/httpd', '/usr/bin/httpd'], 'args' => ['-v']],
         'litespeed' => ['paths' => ['/usr/local/lsws/bin/lshttpd', '/usr/local/lsws/bin/openlitespeed'], 'args' => ['-v']],
-        'php_fpm' => ['paths' => ['/usr/sbin/php-fpm', '/usr/local/sbin/php-fpm'], 'args' => ['-v']],
+        // Debian/Ubuntu's php*-fpm packages ship only the versioned binary
+        // (e.g. /usr/sbin/php-fpm8.3); without these the inventory would
+        // report php-fpm missing while it is serving the request.
+        'php_fpm' => ['paths' => ['/usr/sbin/php-fpm', '/usr/local/sbin/php-fpm', '/usr/sbin/php-fpm8.5', '/usr/sbin/php-fpm8.4', '/usr/sbin/php-fpm8.3', '/usr/sbin/php-fpm8.2', '/usr/sbin/php-fpm8.1', '/usr/sbin/php-fpm8.0', '/usr/sbin/php-fpm7.4'], 'args' => ['-v']],
     ];
 }
 
@@ -4918,6 +6502,14 @@ function naab_parse_software_output($key, $stdout, $stderr = '')
             $out['version_kind'] = 'server_version';
             return $out;
         }
+        // Slashless form printed by some editions, e.g.
+        // "LiteSpeed Web Server Enterprise 5.0.4".
+        if (preg_match('/LiteSpeed(?: Web Server)?(?: Enterprise| Community)?\s+([0-9][0-9A-Za-z.\-_]*)/i', $text, $m)) {
+            $out['version'] = naab_safe_version($m[1]);
+            $out['product'] = 'LiteSpeed';
+            $out['version_kind'] = 'server_version';
+            return $out;
+        }
     }
 
     $out['version'] = naab_parse_version_output($text);
@@ -4934,14 +6526,20 @@ function naab_collect_software()
         'items' => [],
         'probes_enabled' => (bool) naab_config('command_probes', false),
         'probe_available' => $procAvailable,
-        'probe_reason' => $procAvailable ? 'available' : (function_exists('proc_open') ? 'proc_open_disabled' : 'proc_open_unavailable'),
+        // A function in disable_functions also makes function_exists()
+        // return false, so membership in the parsed list must be tested
+        // before concluding proc_open is unavailable in this build.
+        'probe_reason' => $procAvailable ? 'available' : (in_array('proc_open', $disabledList, true) ? 'proc_open_disabled' : 'proc_open_unavailable'),
         'disabled_functions' => $disabled !== '' ? $disabled : null,
     ];
 
     foreach (naab_software_definitions() as $key => $def) {
         $found = null;
         foreach ($def['paths'] as $candidate) {
-            if (@is_file($candidate)) {
+            // Presence alone is not executability (Windows extension checks
+            // are not meaningful, so only POSIX requires is_executable()).
+            if (naab_fs_is_file($candidate)
+                && (DIRECTORY_SEPARATOR === '\\' || !function_exists('is_executable') || naab_fs_is_executable($candidate))) {
                 $found = $candidate;
                 break;
             }
@@ -4996,12 +6594,14 @@ function naab_collect_software()
     if ($serverSoftware !== '') {
         $lower = strtolower($serverSoftware);
         $key = null;
-        if (strpos($lower, 'apache') !== false) {
+        // Same precedence as the web collector: LiteSpeed banners contain
+        // "Apache", so the specific token must win.
+        if (strpos($lower, 'litespeed') !== false || strpos($lower, 'openlitespeed') !== false) {
+            $key = 'litespeed';
+        } elseif (strpos($lower, 'apache') !== false) {
             $key = 'apache';
         } elseif (strpos($lower, 'nginx') !== false) {
             $key = 'nginx';
-        } elseif (strpos($lower, 'litespeed') !== false) {
-            $key = 'litespeed';
         }
         if ($key !== null) {
             $metadataVersion = null;
@@ -5040,6 +6640,7 @@ function naab_collect_cache()
 {
     $cache = [
         'opcache' => null,
+        'opcache_loaded' => naab_extension_loaded('Zend OPcache'),
         'apcu' => null,
         'realpath' => null,
         'source' => [],
@@ -5085,8 +6686,12 @@ function naab_collect_cache()
 
     if (function_exists('realpath_cache_get') && function_exists('realpath_cache_size')) {
         $entries = @realpath_cache_get();
+        // Enabled means a non-zero capacity: realpath_cache_size=0 disables
+        // the cache even though the functions still exist (and the *used*
+        // size reported by realpath_cache_size() is 0 for an empty cache).
+        $capacity = naab_parse_bytes(naab_safe_ini_get('realpath_cache_size'));
         $cache['realpath'] = [
-            'enabled' => true,
+            'enabled' => $capacity === null ? true : $capacity > 0,
             'size'    => (int) @realpath_cache_size(),
             'entries' => is_array($entries) ? count($entries) : null,
         ];
@@ -5116,7 +6721,7 @@ function naab_collect_security()
     ];
 
     $selinuxPath = '/sys/fs/selinux/enforce';
-    if (@is_file($selinuxPath)) {
+    if (naab_fs_is_file($selinuxPath)) {
         $value = naab_read_file($selinuxPath, 8);
         if ($value !== null) {
             $trimmed = trim($value);
@@ -5126,10 +6731,11 @@ function naab_collect_security()
     }
 
     $apparmorPath = '/sys/module/apparmor/parameters/enabled';
-    if (@is_file($apparmorPath)) {
+    if (naab_fs_is_file($apparmorPath)) {
         $value = naab_read_file($apparmorPath, 8);
         if ($value !== null) {
-            $s['apparmor'] = strtoupper(trim($value)) === 'Y' ? 'enabled' : 'disabled';
+            $flag = strtoupper(trim($value));
+            $s['apparmor'] = $flag === 'Y' ? 'enabled' : ($flag === 'N' ? 'disabled' : 'present');
             $s['source'][] = $apparmorPath;
         }
     }
@@ -5145,8 +6751,13 @@ function naab_collect_security()
         $s['process_label_source'] = '/proc/self/attr/current';
     }
 
-    $s['shadow_readable'] = @is_readable('/etc/shadow');
-    $s['passwd_readable'] = @is_readable('/etc/passwd');
+    // Only meaningful where these files/concepts exist (POSIX). On Windows
+    // both are simply absent, which must read Unknown, never a definite
+    // "No" — let alone a Good for an unreadable shadow file.
+    if (DIRECTORY_SEPARATOR !== '\\') {
+        $s['shadow_readable'] = naab_fs_is_file('/etc/shadow') ? naab_fs_is_readable('/etc/shadow') : null;
+        $s['passwd_readable'] = naab_fs_is_file('/etc/passwd') ? naab_fs_is_readable('/etc/passwd') : null;
+    }
 
     return $s;
 }
@@ -5173,29 +6784,34 @@ function naab_collect_permissions()
             $out[$key] = ['available' => false, 'effective_user' => $processUser];
             continue;
         }
-        $exists = @file_exists($path);
+        $exists = naab_fs_file_exists($path);
         list($owner, $group) = naab_file_owner_group($path);
-        $readable = @is_readable($path);
-        $writable = @is_writable($path);
-        $isDir = $exists ? @is_dir($path) : null;
-        $access = 'none';
-        if ($readable && $writable) {
+        $readable = naab_fs_is_readable($path);
+        $writable = naab_fs_is_writable($path);
+        $isDir = $exists ? naab_fs_is_dir($path) : null;
+        if (!$exists) {
+            // A configured path that does not exist has unknown access,
+            // not a definite "none".
+            $access = 'unknown';
+        } elseif ($readable && $writable) {
             $access = 'read_write';
         } elseif ($readable) {
             $access = 'read';
         } elseif ($writable) {
             $access = 'write';
+        } else {
+            $access = 'none';
         }
         $sensitive = in_array($key, ['script', 'script_dir', 'doc_root'], true);
         $out[$key] = [
             'available' => true,
             'path'      => $path,
-            'real'      => @realpath($path) ?: null,
+            'real'      => naab_fs_realpath($path) ?: null,
             'exists'    => $exists,
             'type'      => $isDir === null ? null : ($isDir ? 'dir' : 'file'),
             'readable'  => $readable,
             'writable'  => $writable,
-            'executable' => @is_executable($path),
+            'executable' => naab_fs_is_executable($path),
             'owner'     => $owner,
             'group'     => $group,
             'mode'      => naab_file_mode($path),
@@ -5231,23 +6847,32 @@ function naab_collect_datetime()
 
     $chronyBin = null;
     foreach (['/usr/bin/chronyc', '/usr/local/bin/chronyc', '/sbin/chronyc'] as $candidate) {
-        if (@is_file($candidate)) {
+        if (naab_fs_is_file($candidate)
+            && (DIRECTORY_SEPARATOR === '\\' || !function_exists('is_executable') || naab_fs_is_executable($candidate))) {
             $chronyBin = $candidate;
             break;
         }
     }
     $chronyTracking = null;
     $chronySynced = null;
+    $chronyQueryFailed = false;
     if ($chronyBin !== null && naab_config('command_probes', false)) {
         // Fixed binary, fixed arguments, short timeout. No shell, no input.
         $tracking = naab_run_command([$chronyBin, 'tracking'], 700, 2048);
         if ($tracking['ok'] && trim($tracking['stdout']) !== '') {
             $chronyTracking = naab_safe_text(trim($tracking['stdout']), 600);
             $chronySynced = naab_parse_chrony_tracking($chronyTracking);
+        } else {
+            $chronyQueryFailed = true;
         }
     }
-    $timesyncdMarker = naab_read_file('/run/systemd/timesync/synchronized', 8);
-    $markerSynced = is_string($timesyncdMarker) ? trim($timesyncdMarker) === '1' : null;
+    // systemd-timesyncd touches this file (empty) on each successful
+    // synchronization; its mere presence is the synchronized signal, the
+    // content carries no '1'. Deriving "not synchronized" from empty
+    // content inverts the verdict for the normal case.
+    $markerExists = naab_fs_is_file('/run/systemd/timesync/synchronized');
+    $timesyncdMarker = $markerExists ? naab_read_file('/run/systemd/timesync/synchronized', 8) : null;
+    $markerSynced = $markerExists ? true : null;
 
     $syncProvider = null;
     $syncValue = null;
@@ -5260,17 +6885,25 @@ function naab_collect_datetime()
         $syncProvider = 'systemd-timesyncd';
         $syncValue = $markerSynced;
         $syncReason = $markerSynced ? 'timesyncd_marker_synced' : 'timesyncd_marker_unsynced';
-    } elseif ($chronyBin !== null || @is_file('/etc/chrony.conf') || @is_file('/etc/chrony/chrony.conf')) {
+    } elseif ($chronyTracking !== null) {
+        // The probe ran and returned output, but no Leap-status line could
+        // be parsed: the sync state is unknown, not "not synchronized".
+        $syncProvider = 'chrony';
+        $syncReason = 'chrony_tracking_unreadable';
+    } elseif ($chronyQueryFailed) {
+        $syncReason = 'chrony_query_failed';
+    } elseif ($chronyBin !== null || naab_fs_is_file('/etc/chrony.conf') || naab_fs_is_file('/etc/chrony/chrony.conf')) {
         $syncReason = 'chrony_state_not_queried';
     }
 
     $ntp = [
-        'timesyncd_conf' => @is_file('/etc/systemd/timesyncd.conf'),
-        'chrony_conf'    => @is_file('/etc/chrony.conf') || @is_file('/etc/chrony/chrony.conf'),
+        'timesyncd_conf' => naab_fs_is_file('/etc/systemd/timesyncd.conf'),
+        'chrony_conf'    => naab_fs_is_file('/etc/chrony.conf') || naab_fs_is_file('/etc/chrony/chrony.conf'),
         'chrony_binary'  => $chronyBin,
         'chrony_tracking' => $chronyTracking,
         'chrony_synced'  => $chronySynced,
-        'ntp_conf'       => @is_file('/etc/ntp.conf'),
+        'chrony_query_failed' => $chronyQueryFailed,
+        'ntp_conf'       => naab_fs_is_file('/etc/ntp.conf'),
         'synchronized'   => $timesyncdMarker,
         'marker_synced'  => $markerSynced,
         'provider'       => $syncProvider,
@@ -5301,7 +6934,7 @@ function naab_collect_advanced()
             $env[$name] = naab_redact_value($name, naab_truncate($value, 300));
         }
     }
-    $envTotal = 0;
+    $envTotal = null;
     if (function_exists('getenv')) {
         $all = @getenv();
         if (is_array($all)) {
@@ -5314,7 +6947,7 @@ function naab_collect_advanced()
     foreach ($serverAllow as $name) {
         if (isset($_SERVER[$name])) {
             $value = (string) $_SERVER[$name];
-            if (in_array($name, ['DOCUMENT_ROOT', 'SCRIPT_FILENAME'], true)) {
+            if (in_array($name, ['DOCUMENT_ROOT', 'SCRIPT_FILENAME', 'SCRIPT_NAME'], true)) {
                 $value = naab_mask_path($value);
             }
             if ($name === 'QUERY_STRING') {
@@ -5353,19 +6986,37 @@ function naab_collect_advanced()
         }
     }
 
+    $definedFunctions = null;
+    if (function_exists('get_defined_functions')) {
+        $allFunctions = @get_defined_functions();
+        if (is_array($allFunctions) && isset($allFunctions['internal']) && is_array($allFunctions['internal'])) {
+            $definedFunctions = count($allFunctions['internal']);
+        }
+    }
+    $declaredClasses = null;
+    if (function_exists('get_declared_classes')) {
+        $classes = @get_declared_classes();
+        $declaredClasses = is_array($classes) ? count($classes) : null;
+    }
+    $includedFiles = null;
+    if (function_exists('get_included_files')) {
+        $files = @get_included_files();
+        $includedFiles = is_array($files) ? count($files) : null;
+    }
+
     return [
         'env' => $env,
         'env_total' => $envTotal,
         'server' => $server,
-        'server_total' => count($_SERVER),
+        'server_total' => is_array($_SERVER) ? count($_SERVER) : null,
         'rlimits' => $rlimits,
         'constants' => $constValues,
         'php_user' => function_exists('get_current_user') ? @get_current_user() : null,
         'uid' => function_exists('posix_geteuid') ? @posix_geteuid() : null,
         'gid' => function_exists('posix_getegid') ? @posix_getegid() : null,
-        'defined_functions' => function_exists('get_defined_functions') ? count(get_defined_functions()['internal']) : null,
-        'declared_classes' => function_exists('get_declared_classes') ? count(get_declared_classes()) : null,
-        'included_files' => function_exists('get_included_files') ? count(get_included_files()) : null,
+        'defined_functions' => $definedFunctions,
+        'declared_classes' => $declaredClasses,
+        'included_files' => $includedFiles,
         'server_api' => PHP_SAPI,
         'ini_loaded' => function_exists('php_ini_loaded_file') ? (php_ini_loaded_file() ?: null) : null,
         'ini_scanned' => function_exists('php_ini_scanned_files') ? (php_ini_scanned_files() ?: null) : null,
@@ -5457,23 +7108,92 @@ function naab_build_report()
 {
     $ctx = naab_collect_all();
     $sections = [];
-    $sections[] = naab_build_overview($ctx);
-    $sections[] = naab_build_hardware($ctx);
-    $sections[] = naab_build_os($ctx);
-    $sections[] = naab_build_memory($ctx);
-    $sections[] = naab_build_storage($ctx);
-    $sections[] = naab_build_network($ctx);
-    $sections[] = naab_build_web($ctx);
-    $sections[] = naab_build_php_runtime($ctx);
-    $sections[] = naab_build_extensions($ctx);
-    $sections[] = naab_build_php_config($ctx);
-    $sections[] = naab_build_software($ctx);
-    $sections[] = naab_build_database($ctx);
-    $sections[] = naab_build_cache($ctx);
-    $sections[] = naab_build_security($ctx);
-    $sections[] = naab_build_permissions($ctx);
-    $sections[] = naab_build_datetime($ctx);
-    $sections[] = naab_build_advanced($ctx);
+    // Builders are isolated like collectors: one builder failure degrades
+    // to an unavailable section instead of breaking the whole report.
+    $build = function ($fn, $id, $label, $icon) use (&$ctx, &$sections) {
+        try {
+            $sections[] = $fn($ctx);
+        } catch (Throwable $e) {
+            $ctx['errors'][] = ['collector' => $id, 'error' => 'builder_failed'];
+            $sections[] = naab_unavailable_section($id, $label, $icon);
+        }
+    };
+    $build('naab_build_overview', 'overview', 'section.overview', 'grid');
+    $build('naab_build_hardware', 'hardware', 'section.hardware', 'cpu');
+    $build('naab_build_os', 'os', 'section.os', 'server');
+    $build('naab_build_memory', 'memory', 'section.memory', 'memory');
+    $build('naab_build_storage', 'storage', 'section.storage', 'disk');
+    $build('naab_build_network', 'network', 'section.network', 'network');
+    $build('naab_build_web', 'web', 'section.web', 'globe');
+    $build('naab_build_php_runtime', 'php_runtime', 'section.php_runtime', 'code');
+    $build('naab_build_extensions', 'php_extensions', 'section.php_extensions', 'puzzle');
+    $build('naab_build_php_config', 'php_config', 'section.php_config', 'sliders');
+    $build('naab_build_software', 'software', 'section.software', 'package');
+    $build('naab_build_database', 'database', 'section.database', 'database');
+    $build('naab_build_cache', 'cache', 'section.cache', 'bolt');
+    $build('naab_build_security', 'security', 'section.security', 'shield');
+    $build('naab_build_permissions', 'permissions', 'section.permissions', 'lock');
+    $build('naab_build_datetime', 'datetime', 'section.datetime', 'clock');
+    $build('naab_build_advanced', 'advanced', 'section.advanced', 'terminal');
+
+    // A reference must always point at an existing primary check. When the
+    // target section degraded (collector/builder failure) the reference
+    // would dangle, so the item is promoted to a primary check instead.
+    $primaryIds = [];
+    foreach ($sections as $section) {
+        foreach ($section['groups'] as $group) {
+            if (empty($group['items'])) {
+                continue;
+            }
+            foreach ($group['items'] as $item) {
+                $isCounted = !array_key_exists('counted', $item) || $item['counted'];
+                if ($isCounted && isset($item['id']) && (string) $item['id'] !== '') {
+                    $primaryIds[(string) $item['id']] = true;
+                }
+            }
+        }
+    }
+    // Only the FIRST referrer to a missing target is promoted (e.g. both
+    // net.https and sec.ref.https reference web.https; promoting both would
+    // count one finding twice). Later referrers are rewritten to reference
+    // the promoted item instead, and promoted IDs join the primary set.
+    $promotedTargets = [];
+    foreach ($sections as &$section) {
+        foreach ($section['groups'] as &$group) {
+            if (empty($group['items'])) {
+                continue;
+            }
+            foreach ($group['items'] as &$item) {
+                if (empty($item['reference'])) {
+                    continue;
+                }
+                $target = (string) $item['reference'];
+                if (isset($promotedTargets[$target])) {
+                    $item['reference'] = $promotedTargets[$target];
+                    continue;
+                }
+                if (isset($primaryIds[$target])) {
+                    continue;
+                }
+                $ownId = isset($item['id']) ? (string) $item['id'] : '';
+                if ($ownId !== '' && isset($primaryIds[$ownId])) {
+                    // Own ID is already a primary (builder collision): never
+                    // promote, and never leave the dangling reference either.
+                    unset($item['reference']);
+                    continue;
+                }
+                unset($item['reference']);
+                $item['counted'] = true;
+                if ($ownId !== '') {
+                    $primaryIds[$ownId] = true;
+                    $promotedTargets[$target] = $ownId;
+                }
+            }
+            unset($item);
+        }
+        unset($group);
+    }
+    unset($section);
 
     $report = [
         'app'          => 'NaaB SysCheck',
@@ -5513,6 +7233,10 @@ function naab_summarize_sections(array $sections)
     //  - status totals count unique primary checks (references are excluded);
     //  - unique_findings counts distinct warning/critical checks.
     // Presentation-only metadata is never counted.
+    // The FIRST counted emission of an ID wins: a later duplicate ID (only
+    // possible from a builder bug) is emitted but never double-counted, so
+    // `total` always equals the number of distinct primary check IDs that
+    // carry an ID, and `unique_checks` repeats that count.
     $summary = [
         'good' => 0, 'warning' => 0, 'critical' => 0, 'unknown' => 0, 'info' => 0,
         'total' => 0, 'unique_checks' => 0, 'unique_findings' => 0,
@@ -5520,6 +7244,7 @@ function naab_summarize_sections(array $sections)
     ];
     $seenChecks = [];
     $seenFindings = [];
+    $countedIds = [];
 
     foreach ($sections as $section) {
         foreach ($section['groups'] as $group) {
@@ -5533,13 +7258,19 @@ function naab_summarize_sections(array $sections)
                     $summary['referenced_items']++;
                     continue;
                 }
+                $id = isset($item['id']) ? (string) $item['id'] : '';
+                if ($id !== '') {
+                    if (isset($countedIds[$id])) {
+                        continue;
+                    }
+                    $countedIds[$id] = true;
+                }
                 $status = isset($item['status']) ? $item['status'] : NStatus::UNKNOWN;
                 if (!isset($summary[$status])) {
                     $status = NStatus::UNKNOWN;
                 }
                 $summary[$status]++;
                 $summary['total']++;
-                $id = isset($item['id']) ? (string) $item['id'] : '';
                 if ($id !== '') {
                     $seenChecks[$id] = true;
                     if (($status === NStatus::WARNING || $status === NStatus::CRITICAL) && !isset($seenFindings[$id])) {
@@ -5552,16 +7283,6 @@ function naab_summarize_sections(array $sections)
     $summary['unique_checks'] = count($seenChecks);
     $summary['unique_findings'] = count($seenFindings);
     return $summary;
-}
-
-function naab_php_lifecycle()
-{
-    $registry = naab_lifecycle_registry();
-    return [
-        'as_of' => $registry['as_of'],
-        'branches' => $registry['products']['php']['branches'],
-        'source' => $registry['products']['php']['source'],
-    ];
 }
 
 function naab_php_version_assessment($version, $onDate = null)
@@ -5670,6 +7391,9 @@ function naab_build_overview(array $ctx)
         naab_item('overview.php_version', $php['version'], $phpAssessment['status'], [
             'desc' => $phpAssessment['note'],
             'rec'  => isset($phpAssessment['eol']) ? 'rec.php_eol|' . $phpAssessment['eol'] : null,
+            // Same measurement as php.version in the PHP runtime section;
+            // counted there, referenced here so one EOL counts once.
+            'reference' => 'php.version',
         ]),
         naab_item('overview.php_sapi', $php['sapi'], NStatus::INFO),
         naab_item('overview.web_server', $web['type'] !== null ? $web['type'] : $web['software'], NStatus::INFO),
@@ -5694,7 +7418,7 @@ function naab_build_overview(array $ctx)
         naab_item('overview.kernel', $os['kernel_name'] !== null ? trim($os['kernel_name'] . ' ' . (string) $os['kernel_release']) : null, NStatus::INFO),
         naab_item('overview.container', naab_environment_label($os['container']), NStatus::INFO),
         naab_item('overview.virtualization', $os['virtualization'] !== null ? naab_t('ui.detected') : naab_t('env.none_virt'), NStatus::INFO, ['desc' => 'desc.virtualization_evidence']),
-        naab_item('overview.cpu_quota', $hw['quota_cores'] !== null ? $hw['quota_cores'] . ' ' . naab_t('unit.cores') : null, NStatus::INFO, ['desc' => 'desc.cpu_quota', 'source' => $hw['quota_raw']]),
+        naab_item('overview.cpu_quota', $hw['quota_cores'] !== null ? $hw['quota_cores'] . ' ' . naab_t('unit.cores') : (!empty($hw['quota_unlimited']) ? naab_t('ui.unlimited') : null), NStatus::INFO, ['desc' => 'desc.cpu_quota', 'source' => $hw['quota_raw']]),
         naab_item('overview.php_memory_limit', $php['memory_limit'], NStatus::INFO),
         naab_item('overview.disk_filesystem', $appMount ? naab_filesystem_type($appMount['real']) : null, NStatus::INFO, ['source' => '/proc/mounts']),
     ]);
@@ -5742,7 +7466,7 @@ function naab_build_hardware(array $ctx)
         naab_item('hw.cores_physical', $hw['physical_cores'] !== null ? (string) $hw['physical_cores'] : null, NStatus::INFO, ['desc' => 'desc.cores_physical']),
         naab_item('hw.cores_logical', $hw['logical_cores'] !== null ? (string) $hw['logical_cores'] : null, NStatus::INFO, ['desc' => 'desc.cores_logical']),
         naab_item('hw.cpu_frequency', $hw['cpu_mhz_max'] !== null ? $hw['cpu_mhz_max'] . ' MHz' : null, NStatus::INFO, ['desc' => 'desc.cpu_frequency_source', 'source' => $hw['cpu_mhz_max'] !== null ? '/proc/cpuinfo' : null]),
-        naab_item('hw.cpu_threads', $hw['logical_cores'] !== null ? (string) $hw['logical_cores'] : null, NStatus::INFO, ['desc' => 'desc.cpu_threads']),
+        naab_item('hw.cpu_threads', $hw['logical_cores'] !== null ? (string) $hw['logical_cores'] : null, NStatus::INFO, ['desc' => 'desc.cpu_threads', 'reference' => 'hw.cores_logical']),
         naab_item('hw.host_cores', null, NStatus::UNKNOWN, ['desc' => 'desc.host_cores_unavailable', 'availability' => 'not_available']),
     ];
     if ($hw['flags']) {
@@ -5759,7 +7483,7 @@ function naab_build_hardware(array $ctx)
 
     $loadItems = [
         naab_item('hw.load_average', $hw['load'] !== null ? implode(' / ', $hw['load']) : null, NStatus::INFO, ['desc' => 'desc.load_average', 'source' => $hw['load'] !== null ? 'sys_getloadavg()' : null]),
-        naab_item('hw.cpu_quota', $hw['quota_cores'] !== null ? $hw['quota_cores'] . ' ' . naab_t('unit.cores') : null, NStatus::INFO, ['desc' => 'desc.cpu_quota', 'source' => $hw['quota_raw']]),
+        naab_item('hw.cpu_quota', $hw['quota_cores'] !== null ? $hw['quota_cores'] . ' ' . naab_t('unit.cores') : (!empty($hw['quota_unlimited']) ? naab_t('ui.unlimited') : null), NStatus::INFO, ['desc' => 'desc.cpu_quota', 'source' => $hw['quota_raw']]),
         naab_item('hw.cpu_available', $hw['logical_cores'] !== null ? (string) $hw['logical_cores'] : null, NStatus::INFO, ['desc' => 'desc.cpu_available']),
     ];
     $groups[] = naab_group('group.cpu_limits', $loadItems, 'note.cpu_container');
@@ -5817,7 +7541,7 @@ function naab_build_os(array $ctx)
         naab_item('os.kernel_name', $os['kernel_name'], NStatus::INFO),
         naab_item('os.kernel_release', $os['kernel_release'], NStatus::INFO),
         naab_item('os.kernel_version', $os['kernel_version'], NStatus::INFO),
-        naab_item('os.system_type', $os['architecture'], NStatus::INFO),
+        naab_item('os.system_type', $os['architecture'], NStatus::INFO, ['reference' => 'os.architecture']),
     ]);
 
     $groups[] = naab_group('group.os_time', [
@@ -5895,8 +7619,8 @@ function naab_build_memory(array $ctx)
         $cgroupPercent = round(($m['cgroup_current'] / $m['cgroup_limit']) * 100, 1);
     }
     $groups[] = naab_group('group.memory_cgroup', [
-        naab_item('mem.cgroup_limit', naab_fmt_bytes($m['cgroup_limit']), NStatus::INFO, ['source' => $m['cgroup_source']]),
-        naab_item('mem.cgroup_current', naab_fmt_bytes($m['cgroup_current']), NStatus::INFO, ['source' => $m['cgroup_source']]),
+        naab_item('mem.cgroup_limit', !empty($m['cgroup_limit_unlimited']) ? naab_t('ui.unlimited') : naab_fmt_bytes($m['cgroup_limit']), NStatus::INFO, ['source' => $m['cgroup_source']]),
+        naab_item('mem.cgroup_current', naab_fmt_bytes($m['cgroup_current']), NStatus::INFO, ['source' => isset($m['cgroup_current_source']) && $m['cgroup_current_source'] !== null ? $m['cgroup_current_source'] : $m['cgroup_source']]),
         naab_item('mem.cgroup_usage', $cgroupPercent !== null ? $cgroupPercent . '%' : null, NStatus::INFO, ['progress' => naab_progress($cgroupPercent)]),
     ], 'note.cgroup_memory');
 
@@ -5955,7 +7679,7 @@ function naab_build_storage(array $ctx)
     foreach ($storage['paths'] as $p) {
         $labelKey = isset($labelMap[$p['key']]) ? $labelMap[$p['key']] : $p['key'];
         $value = naab_fmt_bytes($p['total']) !== null
-            ? naab_fmt_bytes($p['total']) . ' — ' . naab_fmt_bytes($p['free']) . ' ' . naab_t('storage.free_short')
+            ? naab_fmt_bytes($p['total']) . (naab_fmt_bytes($p['free']) !== null ? ' — ' . naab_fmt_bytes($p['free']) . ' ' . naab_t('storage.free_short') : '')
             : naab_t('ui.not_available');
         $sharedWith = isset($p['same_filesystem_as']) && $p['same_filesystem_as'] !== null
             ? (isset($labelMap[$p['same_filesystem_as']]) ? naab_t($labelMap[$p['same_filesystem_as']]) : $p['same_filesystem_as'])
@@ -5987,7 +7711,7 @@ function naab_build_storage(array $ctx)
     $groups[] = naab_group('group.storage_status', [
         naab_item('storage.readable', $primary && $primary['readable'] ? naab_t('ui.yes') : ($primary ? naab_t('ui.no') : null), $primary && $primary['readable'] ? NStatus::GOOD : NStatus::WARNING),
         naab_item('storage.writable', $primary && $primary['writable'] ? naab_t('ui.yes') : ($primary ? naab_t('ui.no') : null), $primary && $primary['writable'] ? NStatus::GOOD : NStatus::WARNING, ['desc' => 'desc.storage_writable']),
-        naab_item('storage.session_storage', isset($byKey['session_path']) ? ($byKey['session_path']['writable'] ? naab_t('ui.available') : naab_t('ui.not_available')) : null, NStatus::INFO),
+        naab_item('storage.session_storage', isset($byKey['session_path']) ? ($byKey['session_path']['writable'] ? naab_t('ui.available') : naab_t('ui.not_available')) : null, isset($byKey['session_path']) && !$byKey['session_path']['writable'] ? NStatus::WARNING : NStatus::INFO),
     ], 'note.storage_quota');
 
     return naab_section('storage', 'section.storage', 'disk', $groups, ['note.no_temp_write']);
@@ -6018,8 +7742,8 @@ function naab_build_network(array $ctx)
             'id' => 'net.https', 'reference' => 'web.https',
             'desc' => $n['https'] ? 'desc.https_active' : 'desc.https_request_http',
         ]),
-        naab_item('net.ipv4', $n['ipv4'], NStatus::INFO),
-        naab_item('net.ipv6', $n['ipv6'], NStatus::INFO),
+        naab_item('net.ipv4', $n['ipv4'], NStatus::INFO, ['details' => !empty($n['ipv4_interface']) ? [['label' => 'details.interface', 'value' => $n['ipv4_interface']]] : []]),
+        naab_item('net.ipv6', $n['ipv6'], NStatus::INFO, ['details' => !empty($n['ipv6_interface']) ? [['label' => 'details.interface', 'value' => $n['ipv6_interface']]] : []]),
     ]);
 
     $groups[] = naab_group('group.network_client', [
@@ -6040,9 +7764,7 @@ function naab_build_network(array $ctx)
         if (!empty($iface['loopback'])) {
             $bits[] = naab_t('net.loopback');
         }
-        if ($iface['mac'] !== null) {
-            $bits[] = $iface['mac'];
-        }
+        // MAC addresses are not displayed or exported (see collector).
         if ($iface['mtu'] !== null) {
             $bits[] = 'MTU ' . $iface['mtu'];
         }
@@ -6055,13 +7777,14 @@ function naab_build_network(array $ctx)
         if ($safeId === '') {
             $safeId = substr(hash('sha256', $rawId), 0, 12);
         }
-        $fullId = 'net.iface.' . $safeId;
-        if (isset($seenIfaceIds[$fullId])) {
-            $seenIfaceIds[$fullId]++;
-            $fullId .= '.' . $seenIfaceIds[$fullId];
-        } else {
-            $seenIfaceIds[$fullId] = 1;
+        $baseId = 'net.iface.' . $safeId;
+        $fullId = $baseId;
+        $suffix = 1;
+        while (isset($seenIfaceIds[$fullId])) {
+            $suffix++;
+            $fullId = $baseId . '.' . $suffix;
         }
+        $seenIfaceIds[$fullId] = true;
         $ifaceItems[] = naab_item($iface['name'], $bits ? implode(' · ', $bits) : null, NStatus::INFO, [
             'id' => $fullId,
             'desc' => $desc,
@@ -6164,6 +7887,12 @@ function naab_ini_get($ctx, $name, $which = 'local')
         }
         return $entry['local'];
     }
+    if ($which === 'master') {
+        // ini_get() yields only the local value. Returning it as the master
+        // value would fabricate Master == Current for every directive the
+        // collector did not supply; master stays unknown instead.
+        return null;
+    }
     $v = naab_safe_ini_get($name);
     return $v === false ? null : $v;
 }
@@ -6188,7 +7917,7 @@ function naab_ini_specs()
             'desc' => 'ini.desc.max_input_vars',
         ],
         'post_max_size' => [
-            'type' => 'bytes_min', 'unit' => 'bytes', 'min' => 8388608, 'recommended' => '8M+',
+            'type' => 'bytes_min', 'unit' => 'bytes', 'min' => 8388608, 'zero_unlimited' => true, 'recommended' => '8M+',
             'desc' => 'ini.desc.post_max_size',
         ],
         'upload_max_filesize' => [
@@ -6385,12 +8114,12 @@ function naab_ini_categories()
             'ignore_repeated_errors', 'ignore_repeated_source',
         ],
         'ini.group.files' => [
-            'file_uploads', 'upload_tmp_dir', 'allow_url_fopen', 'allow_url_include',
+            'file_uploads', 'upload_tmp_dir', 'sys_temp_dir', 'allow_url_fopen', 'allow_url_include',
             'open_basedir', 'include_path', 'default_mimetype',
         ],
         'ini.group.session' => [
             'session.auto_start', 'session.use_strict_mode', 'session.use_trans_sid',
-            'session.use_only_cookies', 'session.cookie_secure', 'session.cookie_httponly',
+            'session.use_only_cookies', 'session.use_cookies', 'session.cookie_secure', 'session.cookie_httponly',
             'session.cookie_samesite', 'session.gc_maxlifetime', 'session.gc_probability',
             'session.gc_divisor', 'session.save_handler', 'session.save_path',
         ],
@@ -6463,16 +8192,20 @@ function naab_ini_format_value($name, $value, $unit = null)
         if ($seconds < 0) {
             return naab_t('ui.unlimited') . ' (-1)';
         }
+        $specsForZero = naab_ini_specs();
+        if ($seconds === 0 && isset($specsForZero[$name]['zero_unlimited'])) {
+            return naab_t('ui.unlimited') . ' (0)';
+        }
         $display = number_format($seconds, 0, '.', ',') . ' ' . naab_t('unit.seconds');
         if ($seconds >= 60) {
             $hours = intdiv($seconds, 3600);
             $minutes = intdiv($seconds % 3600, 60);
             $parts = [];
             if ($hours > 0) {
-                $parts[] = $hours . ' ' . naab_t('unit.hours');
+                $parts[] = $hours . ' ' . ($hours === 1 ? naab_t('unit.hour') : naab_t('unit.hours'));
             }
             if ($minutes > 0) {
-                $parts[] = $minutes . ' ' . naab_t('unit.minutes');
+                $parts[] = $minutes . ' ' . ($minutes === 1 ? naab_t('unit.minute') : naab_t('unit.minutes'));
             }
             if ($parts) {
                 $display .= ' (' . implode(' ', $parts) . ')';
@@ -6502,6 +8235,10 @@ function naab_ini_format_value($name, $value, $unit = null)
         if ($bytes < 0) {
             return naab_t('ui.unlimited') . ' (' . $raw . ')';
         }
+        $specsForZero = naab_ini_specs();
+        if ($bytes === 0 && isset($specsForZero[$name]['zero_unlimited'])) {
+            return naab_t('ui.unlimited') . ' (0)';
+        }
         if ($bytes >= 1024 || preg_match('/[KMGTP]B?$/i', $raw)) {
             return $raw . ' (' . naab_fmt_bytes($bytes) . ')';
         }
@@ -6521,7 +8258,7 @@ function naab_ini_format_value($name, $value, $unit = null)
         return is_numeric($raw) ? $raw . '%' : $raw;
     }
     if ($unit === 'minutes') {
-        return is_numeric($raw) ? number_format((float) $raw, 0, '.', ',') . ' ' . naab_t('unit.minutes') : $raw;
+        return is_numeric($raw) ? number_format((float) $raw, 0, '.', ',') . ' ' . ((float) $raw === 1.0 ? naab_t('unit.minute') : naab_t('unit.minutes')) : $raw;
     }
     if ($unit === 'milliseconds') {
         return is_numeric($raw) ? number_format((float) $raw, 0, '.', ',') . ' ms' : $raw;
@@ -6560,7 +8297,7 @@ function naab_ini_status(array $spec, $current, array $ctx = [])
         if ($bytes === null) {
             return NStatus::UNKNOWN;
         }
-        if ($bytes < 0) {
+        if ($bytes < 0 || ($bytes === 0 && !empty($spec['zero_unlimited']))) {
             return NStatus::INFO;
         }
         return $bytes >= $spec['min'] ? NStatus::GOOD : NStatus::WARNING;
@@ -6650,20 +8387,25 @@ function naab_build_php_runtime(array $ctx)
         naab_item('php.debug_build', naab_fmt_bool($p['debug_build']), NStatus::INFO),
     ]);
 
-    $groups[] = naab_group('group.php_config_files', [
+    $configFileItems = [
         naab_item('php.ini_file', naab_mask_path($p['ini_file']), NStatus::INFO),
         naab_item('php.ini_scanned', $p['ini_scanned'] !== null ? naab_mask_path($p['ini_scanned']) : null, NStatus::INFO, ['desc' => 'desc.ini_scanned']),
         naab_item('php.include_path', $p['include_path'] !== null ? naab_mask_path($p['include_path']) : null, NStatus::INFO),
         naab_item('php.timezone', $p['timezone'], NStatus::INFO),
         naab_item('php.current_time', date('Y-m-d H:i:s'), NStatus::INFO, ['desc' => 'desc.server_now']),
         naab_item($binaryLabel, $p['php_binary'] !== null ? naab_mask_path($p['php_binary']) : null, NStatus::INFO, ['id' => 'php.current_binary', 'desc' => 'desc.php_current_binary', 'source' => 'PHP_BINARY']),
-        naab_item('php.binary_cli', $p['php_cli_binary'] !== null ? naab_mask_path($p['php_cli_binary']) : naab_t('ui.not_detected'), NStatus::INFO, [
+    ];
+    // Only list the CLI binary separately when it differs from the current
+    // process binary; under CLI the two rows would be exact duplicates.
+    if ($p['php_cli_binary'] !== $p['php_binary']) {
+        $configFileItems[] = naab_item('php.binary_cli', $p['php_cli_binary'] !== null ? naab_mask_path($p['php_cli_binary']) : naab_t('ui.not_detected'), NStatus::INFO, [
             'id' => 'php.binary_cli',
             'desc' => $p['php_cli_binary'] !== null ? 'desc.php_cli_binary' : 'desc.php_cli_binary_unavailable',
             'source' => 'PHP_BINDIR / fixed paths',
             'availability' => $p['php_cli_binary'] !== null ? 'available' : 'not_detected',
-        ]),
-    ]);
+        ]);
+    }
+    $groups[] = naab_group('group.php_config_files', $configFileItems);
 
     $memLimitRaw = trim((string) $p['memory_limit']);
     $memLimitDisplay = $memLimitRaw === '-1' ? (naab_t('ui.unlimited') . ' (-1)') : naab_ini_display_value('memory_limit', $p['memory_limit']);
@@ -6685,18 +8427,18 @@ function naab_build_php_runtime(array $ctx)
         naab_item('php.short_open_tag', naab_fmt_bool(naab_ini_bool($p['short_open_tag'])), NStatus::INFO),
         naab_item('php.allow_url_fopen', naab_fmt_bool(naab_ini_bool($p['allow_url_fopen'])), NStatus::INFO),
         naab_item('php.allow_url_include', naab_fmt_bool(naab_ini_bool($p['allow_url_include'])), NStatus::INFO),
-        naab_item('php.disabled_functions', $p['disabled_functions'] !== null && trim((string) $p['disabled_functions']) !== '' ? naab_truncate($p['disabled_functions'], 300) : naab_t('ui.none'), NStatus::INFO),
+        naab_item('php.disabled_functions', !empty($p['disabled_functions_unavailable']) ? null : ($p['disabled_functions'] !== null && trim((string) $p['disabled_functions']) !== '' ? naab_truncate($p['disabled_functions'], 300) : naab_t('ui.none')), NStatus::INFO),
         naab_item('php.open_basedir', $p['open_basedir'] !== null && trim((string) $p['open_basedir']) !== '' ? naab_mask_path($p['open_basedir']) : naab_t('ui.not_configured'), NStatus::INFO, [
             'desc' => 'ini.desc.open_basedir',
             'availability' => $p['open_basedir'] !== null && trim((string) $p['open_basedir']) !== '' ? 'available' : 'not_configured',
         ]),
         naab_item('php.error_reporting', $p['error_reporting_text'], NStatus::INFO, [
             'desc' => 'ini.desc.error_reporting',
-            'details' => [['label' => 'ini.raw_value', 'value' => (string) $p['error_reporting']]],
+            'details' => [['label' => 'ini.raw_value', 'value' => $p['error_reporting'] !== null ? (string) $p['error_reporting'] : null]],
             'source' => 'error_reporting()',
         ]),
         naab_item('php.log_errors', naab_fmt_bool(naab_ini_bool($p['log_errors'])), NStatus::INFO),
-        naab_item('php.display_errors', naab_fmt_bool(naab_ini_bool($p['display_errors'])), NStatus::INFO),
+        naab_item('php.display_errors', in_array(strtolower(trim((string) $p['display_errors'])), ['stdout', 'stderr'], true) ? strtolower(trim((string) $p['display_errors'])) : naab_fmt_bool(naab_ini_bool($p['display_errors'])), NStatus::INFO),
         naab_item('php.session_support', $p['session_enabled'] ? naab_t('ui.available') : naab_t('ui.not_available'), $p['session_enabled'] ? NStatus::GOOD : NStatus::WARNING, ['availability' => $p['session_enabled'] ? 'available' : 'not_available']),
         naab_item('php.opcache_available', $p['opcache_available'] ? naab_t('ui.available') : naab_t('ui.not_available'), $p['opcache_available'] ? NStatus::GOOD : NStatus::INFO, ['availability' => $p['opcache_available'] ? 'available' : 'not_available']),
     ]);
@@ -6739,9 +8481,9 @@ function naab_build_php_runtime(array $ctx)
         $uploadDetails[] = ['label' => 'details.writable', 'value' => $p['upload_tmp_writable'] ? naab_t('ui.yes') : naab_t('ui.no')];
     }
     $groups[] = naab_group('group.php_inventory', [
-        naab_item('php.loaded_extensions', (string) $p['loaded_extensions'], NStatus::INFO, ['desc' => 'desc.ext_loaded', 'source' => 'get_loaded_extensions()']),
-        naab_item('php.zend_extensions', (string) $p['zend_extensions'], NStatus::INFO, ['desc' => 'desc.ext_zend', 'source' => 'get_loaded_extensions(true)']),
-        naab_item('php.php_binary', $p['php_binary'] !== null ? naab_mask_path($p['php_binary']) : null, NStatus::INFO, ['desc' => 'desc.php_current_binary']),
+        naab_item('php.loaded_extensions', $p['loaded_extensions'] !== null ? (string) $p['loaded_extensions'] : null, NStatus::INFO, ['desc' => 'desc.ext_loaded', 'source' => 'get_loaded_extensions()']),
+        naab_item('php.zend_extensions', $p['zend_extensions'] !== null ? (string) $p['zend_extensions'] : null, NStatus::INFO, ['desc' => 'desc.ext_zend', 'source' => 'get_loaded_extensions(true)']),
+        naab_item('php.php_binary', $p['php_binary'] !== null ? naab_mask_path($p['php_binary']) : null, NStatus::INFO, ['desc' => 'desc.php_current_binary', 'reference' => 'php.current_binary']),
         naab_item('php.sys_temp', $p['sys_temp'] !== null ? naab_mask_path($p['sys_temp']) : null, NStatus::INFO),
         naab_item('php.upload_tmp', $uploadDisplay, NStatus::INFO, ['desc' => 'ini.desc.upload_tmp_dir', 'availability' => $uploadAvailability, 'details' => $uploadDetails]),
     ]);
@@ -6763,13 +8505,15 @@ function naab_build_extensions(array $ctx)
     $phpCount = isset($ext['php_count']) ? $ext['php_count'] : null;
     $zend = isset($ext['zend_count']) ? $ext['zend_count'] : null;
 
+    $extTotal = isset($ext['total']) ? $ext['total'] : null;
     $groups[] = naab_group('group.ext_summary', [
-        naab_item('ext.total', (string) $ext['total'], NStatus::INFO, [
+        naab_item('ext.total', $extTotal !== null ? (string) $extTotal : null, NStatus::INFO, [
             'desc' => 'desc.ext_total',
+            'availability' => $extTotal !== null ? 'available' : 'unknown',
             'source' => 'canonical module identities',
             'details' => [
-                ['label' => 'ext.raw_php_count', 'value' => (string) $ext['raw_regular_count']],
-                ['label' => 'ext.raw_zend_count', 'value' => (string) $ext['raw_zend_count']],
+                ['label' => 'ext.raw_php_count', 'value' => isset($ext['raw_regular_count']) && $ext['raw_regular_count'] !== null ? (string) $ext['raw_regular_count'] : naab_t('ui.unknown')],
+                ['label' => 'ext.raw_zend_count', 'value' => isset($ext['raw_zend_count']) && $ext['raw_zend_count'] !== null ? (string) $ext['raw_zend_count'] : naab_t('ui.unknown')],
             ],
         ]),
         naab_item('ext.loaded_php', $phpCount !== null ? (string) $phpCount : null, NStatus::INFO, ['desc' => 'desc.ext_loaded', 'source' => 'canonical PHP modules']),
@@ -6860,6 +8604,39 @@ function naab_build_extensions(array $ctx)
  * Configuration and Security both consume this result so the effective value
  * and status cannot disagree. The raw master/local values are preserved.
  */
+/** Semantic (not textual) equality of two raw INI values. */
+function naab_ini_values_equal($a, $b, $unit = null, $type = null)
+{
+    $a = trim((string) $a);
+    $b = trim((string) $b);
+    if ($a === $b) {
+        return true;
+    }
+    if ($type === 'bool' || $type === 'context_bool' || $type === 'preference_bool') {
+        $ba = naab_ini_bool($a);
+        $bb = naab_ini_bool($b);
+        return $ba !== null && $bb !== null && $ba === $bb;
+    }
+    if ($unit === 'bytes') {
+        $pa = naab_parse_bytes($a);
+        $pb = naab_parse_bytes($b);
+        if ($pa !== null && $pb !== null) {
+            return $pa === $pb;
+        }
+    }
+    if ($unit === 'megabytes') {
+        $na = naab_ini_numeric($a, 'megabytes');
+        $nb = naab_ini_numeric($b, 'megabytes');
+        if ($na !== null && $nb !== null) {
+            return $na === $nb;
+        }
+    }
+    if (is_numeric($a) && is_numeric($b)) {
+        return (float) $a === (float) $b;
+    }
+    return false;
+}
+
 function naab_ini_assess(array $ctx, $name)
 {
     $specs = naab_ini_specs();
@@ -6890,20 +8667,37 @@ function naab_ini_assess(array $ctx, $name)
         ];
     }
 
+    $errorReportingMask = null;
     if ($type === 'bool' || $type === 'context_bool' || $type === 'preference_bool') {
-        $bool = naab_ini_bool($localRaw);
-        $currentDisplay = naab_fmt_bool($bool === null ? false : $bool);
-        $masterBool = naab_ini_bool($masterRaw);
-        $masterDisplay = naab_fmt_bool($masterBool === null ? false : $masterBool);
+        // display_errors is tri-state in PHP: Off / On (stdout) / stderr.
+        // Rendering stderr|stdout as "Off" would invert the truth.
+        $boolDisplay = function ($raw) {
+            $token = strtolower(trim((string) $raw));
+            if ($token === 'stdout' || $token === 'stderr') {
+                return $token;
+            }
+            $b = naab_ini_bool($raw);
+            // An unparseable token (php -d display_errors=banana) is stored
+            // verbatim by PHP: show Unknown, never a fabricated Off.
+            return $b === null ? naab_t('ui.unknown') : naab_fmt_bool($b);
+        };
+        $currentDisplay = $boolDisplay($localRaw);
+        $masterDisplay = $boolDisplay($masterRaw);
         if ($type === 'context_bool' && isset($spec['context']) && $spec['context'] === 'cookie_secure') {
             $desc = naab_is_https() ? 'ini.desc.session_cookie_secure' : 'desc.cookie_secure_http';
         }
         $details[] = ['label' => 'ini.effective_value', 'value' => $currentDisplay];
         $details[] = ['label' => 'ini.explicitly_configured', 'value' => $configured ? naab_t('ui.yes') : naab_t('ui.no')];
     } elseif ($name === 'error_reporting') {
-        $currentDisplay = naab_error_reporting_text((int) $localRaw);
-        $masterDisplay = naab_error_reporting_text((int) $masterRaw);
-        $details[] = ['label' => 'ini.raw_value', 'value' => (string) (int) $localRaw];
+        // ini values can be empty when no ini entry exists, although PHP
+        // applies a compiled default; the runtime mask is the effective
+        // current value in that case (never cast '' to a fabricated 0).
+        $runtimeMask = naab_error_reporting_runtime();
+        $errorReportingMask = is_numeric($localRaw) ? (int) $localRaw : $runtimeMask;
+        $masterMask = is_numeric($masterRaw) ? (int) $masterRaw : $runtimeMask;
+        $currentDisplay = naab_error_reporting_text($errorReportingMask);
+        $masterDisplay = naab_error_reporting_text($masterMask);
+        $details[] = ['label' => 'ini.raw_value', 'value' => $errorReportingMask !== null ? (string) $errorReportingMask : naab_t('ui.unknown')];
         $rec = null;
     } elseif ($name === 'upload_tmp_dir' && $localRaw === '') {
         $upload = naab_upload_tmp_info();
@@ -6943,27 +8737,40 @@ function naab_ini_assess(array $ctx, $name)
         $details[] = ['label' => 'ini.explicitly_configured', 'value' => $configured ? naab_t('ui.yes') : naab_t('ui.no')];
     }
 
+    if ($master === null) {
+        // No master value is observable (ini_get_all() unavailable): the
+        // Master column must read Unknown in every branch above, never a
+        // copy of the current value or a fabricated Off.
+        $masterDisplay = naab_t('ui.unknown');
+    }
+
     if ($currentDisplay !== null && $localRaw !== '' && naab_ini_is_path($name)) {
         $currentDisplay = naab_mask_path($currentDisplay);
     }
     if ($masterDisplay !== null && $masterRaw !== '' && naab_ini_is_path($name)) {
         $masterDisplay = naab_mask_path($masterDisplay);
     }
-    if ($type === 'bool' || $type === 'context_bool' || $type === 'preference_bool') {
-        $localBoolEff = naab_ini_bool($localRaw);
-        $masterBoolEff = $master === null ? null : naab_ini_bool($masterRaw);
-        $runtimeOverride = $exists && $master !== null && $localBoolEff !== null && $masterBoolEff !== null
-            ? ($localBoolEff !== $masterBoolEff)
-            : ($exists && $master !== null && $localRaw !== $masterRaw);
-    } else {
-        $runtimeOverride = $exists && $master !== null && $localRaw !== $masterRaw;
-    }
-    $details[] = ['label' => 'ini.runtime_override', 'value' => $runtimeOverride ? naab_t('ui.yes') : naab_t('ui.no')];
+    $runtimeOverride = $exists && $master !== null && !naab_ini_values_equal($localRaw, $masterRaw, $unit, $type);
+    $details[] = ['label' => 'ini.runtime_override', 'value' => $master === null ? naab_t('ui.unknown') : ($runtimeOverride ? naab_t('ui.yes') : naab_t('ui.no'))];
 
     $status = naab_ini_status($spec, $localRaw, $ctx);
     if ($localRaw === '' && ($type === 'bool' || $type === 'context_bool' || $type === 'preference_bool')) {
         // An empty boolean directive still has a definite effective value (Off).
         $status = naab_ini_status($spec, '0', $ctx);
+    }
+    if ($name === 'display_errors') {
+        $token = strtolower($localRaw);
+        if ($token === 'stdout') {
+            // stdout means errors are shown to the client, like On.
+            $status = isset($spec['severity']) ? $spec['severity'] : NStatus::WARNING;
+        } elseif ($token === 'stderr') {
+            // Errors go to the server log stream, not to the client.
+            $status = NStatus::INFO;
+        }
+    }
+    if ($name === 'session.cookie_samesite' && strtolower($localRaw) === 'none') {
+        // SameSite=None is valid (and required cross-site) only with Secure.
+        $status = naab_is_https() ? NStatus::GOOD : NStatus::WARNING;
     }
     if ($name === 'open_basedir' || $name === 'session.save_path') {
         $status = NStatus::INFO;
@@ -6979,7 +8786,9 @@ function naab_ini_assess(array $ctx, $name)
         'name' => $name, 'spec' => $spec, 'status' => $status,
         'availability' => $availability, 'display' => $currentDisplay,
         'master_display' => $masterDisplay, 'rec' => $rec, 'details' => $details,
-        'raw' => $localRaw === '' ? null : (naab_ini_is_path($name) ? naab_mask_path($localRaw) : $localRaw), 'configured' => $configured, 'overridden' => $runtimeOverride,
+        'raw' => ($name === 'error_reporting' && $errorReportingMask !== null)
+            ? (string) $errorReportingMask
+            : ($localRaw === '' ? null : (naab_ini_is_path($name) ? naab_mask_path($localRaw) : $localRaw)), 'configured' => $configured, 'overridden' => $runtimeOverride,
         'desc' => $desc, 'unit' => $unit, 'recommended' => $recommended, 'type' => $type,
     ];
 }
@@ -7097,13 +8906,19 @@ function naab_build_software(array $ctx)
                 $state = naab_t('sw.state_security_only') . ' (' . $lifecycle['eol'] . ')';
                 $status = NStatus::INFO;
                 $availability = 'detected';
-            } elseif ($ran && $entry['version'] !== null) {
-                $state = naab_t('sw.state_version');
-                $status = NStatus::GOOD;
-                $availability = 'detected';
             } elseif ($metadata) {
+                // A version filled from SERVER_SOFTWARE after a failed or
+                // absent probe is metadata, never a successful version read.
                 $state = naab_t('sw.state_metadata');
                 $status = NStatus::INFO;
+                $availability = 'detected';
+            } elseif ($lifecycle !== null && $lifecycle['stage'] === 'unknown') {
+                $state = naab_t('sw.state_version');
+                $status = NStatus::INFO;
+                $availability = 'detected';
+            } elseif ($ran && $versionSource === 'command' && $entry['version'] !== null) {
+                $state = naab_t('sw.state_version');
+                $status = NStatus::GOOD;
                 $availability = 'detected';
             } elseif ($entry['version'] !== null) {
                 $state = naab_t('sw.state_version_metadata');
@@ -7271,8 +9086,15 @@ function naab_build_cache(array $ctx)
     $c = $ctx['cache'];
     $groups = [];
     $o = $c['opcache'];
+    // Older/synthetic contexts may not carry opcache_loaded; a status array
+    // can only exist when the extension was loaded to produce it.
+    $opcacheLoaded = isset($c['opcache_loaded']) ? !empty($c['opcache_loaded']) : $o !== null;
 
-    if ($o !== null && !empty($o['enabled']) && empty($o['restricted'])) {
+    if (!$opcacheLoaded) {
+        $groups[] = naab_group('group.opcache', [
+            naab_item('cache.opcache_available', naab_t('ui.not_available'), NStatus::INFO, ['desc' => 'desc.opcache_unavailable', 'availability' => 'not_available']),
+        ]);
+    } elseif ($o !== null && !empty($o['enabled']) && empty($o['restricted'])) {
         $groups[] = naab_group('group.opcache', [
             naab_item('cache.opcache_enabled', naab_t('ui.on'), NStatus::GOOD, ['source' => 'opcache_get_status(false)']),
             naab_item('cache.opcache_hit_rate', $o['hit_rate'] !== null ? $o['hit_rate'] . '%' : null, NStatus::INFO),
@@ -7300,9 +9122,10 @@ function naab_build_cache(array $ctx)
         ]);
     }
 
+    $apcuAvailable = !empty($c['apcu']['available']);
     $groups[] = naab_group('group.apcu', [
-        naab_item('cache.apcu_enabled', $c['apcu']['enabled'] ? naab_t('ui.on') : naab_t('ui.off'), NStatus::INFO),
-        naab_item('cache.apcu_version', $c['apcu']['version'], NStatus::INFO),
+        naab_item('cache.apcu_enabled', !$apcuAvailable ? naab_t('ui.not_available') : ($c['apcu']['enabled'] ? naab_t('ui.on') : naab_t('ui.off')), NStatus::INFO, ['availability' => $apcuAvailable ? 'available' : 'not_available']),
+        naab_item('cache.apcu_version', $apcuAvailable ? $c['apcu']['version'] : null, NStatus::INFO, ['availability' => $apcuAvailable ? 'available' : 'not_available']),
     ]);
 
     $groups[] = naab_group('group.realpath', [
@@ -7384,9 +9207,13 @@ function naab_build_security(array $ctx)
         'desc'      => $isHttps ? 'desc.https_active' : 'desc.https_request_http',
         'details'   => [['label' => 'sec.https_source', 'value' => naab_t('sec.https_source_' . $httpsSource, $httpsSource)]],
     ]);
-    $webItems[] = naab_item('sec.powered_by', isset($ctx['web']['headers']['x-powered-by']) ? $ctx['web']['headers']['x-powered-by'] : naab_t('ui.none'), isset($ctx['web']['headers']['x-powered-by']) ? NStatus::WARNING : NStatus::GOOD, [
+    // Mirror the Web section exactly: absence from the PHP response is
+    // "not observable" (UNKNOWN), never a proven GOOD.
+    $poweredBy = isset($ctx['web']['headers']['x-powered-by']) ? $ctx['web']['headers']['x-powered-by'] : null;
+    $webItems[] = naab_item('sec.powered_by', $poweredBy !== null ? $poweredBy : naab_t('ui.not_observable'), $poweredBy !== null ? NStatus::WARNING : NStatus::UNKNOWN, [
         'id' => 'sec.powered_by', 'desc' => 'desc.powered_by',
-        'reference' => isset($ctx['web']['headers']['x-powered-by']) ? 'web.h_powered_by' : null,
+        'reference' => 'web.h_powered_by',
+        'availability' => $poweredBy !== null ? 'available' : 'not_observable',
     ]);
     $groups[] = naab_group('group.web_security', $webItems, 'note.header_visibility');
 
@@ -7403,7 +9230,7 @@ function naab_build_security(array $ctx)
         ]),
         naab_item('sec.shadow_readable', $security['shadow_readable'] === null ? null : ($security['shadow_readable'] ? naab_t('ui.yes') : naab_t('ui.no')), $security['shadow_readable'] ? NStatus::WARNING : NStatus::GOOD, ['desc' => 'desc.shadow']),
         naab_item('sec.passwd_readable', $security['passwd_readable'] === null ? null : ($security['passwd_readable'] ? naab_t('ui.yes') : naab_t('ui.no')), NStatus::INFO, ['desc' => 'desc.passwd_readable']),
-        naab_item('sec.process_label', $security['process_label'] !== null ? $security['process_label'] : naab_t('ui.not_observable'), NStatus::INFO, [
+        naab_item('sec.process_label', $security['process_label'] !== null ? $security['process_label'] : naab_t('ui.not_observable'), $security['process_label'] !== null ? NStatus::INFO : NStatus::UNKNOWN, [
             'desc' => $security['process_label'] !== null ? 'desc.process_label_unclassified' : 'desc.process_label_unavailable',
             'source' => '/proc/self/attr/current',
             'availability' => $security['process_label'] !== null ? 'available' : 'not_observable',
@@ -7481,7 +9308,11 @@ function naab_build_permissions(array $ctx)
             continue;
         }
         $risk = !empty($p['risk']);
-        $status = $risk ? NStatus::WARNING : ($p['readable'] ? NStatus::GOOD : NStatus::WARNING);
+        // Directories PHP must write to (uploads, sessions, temp) are not
+        // healthy when merely readable; files only need to be readable.
+        $writeRequired = in_array($key, ['upload_tmp', 'session_path', 'sys_temp'], true);
+        $status = $risk ? NStatus::WARNING
+            : (($p['readable'] && (!$writeRequired || $p['writable'])) ? NStatus::GOOD : NStatus::WARNING);
         $details = [];
         $details[] = ['label' => 'details.mount_point', 'value' => isset($p['mount']['mount']) && $p['mount']['mount'] !== null ? naab_mask_path($p['mount']['mount']) : naab_t('ui.unknown')];
         if ($key === 'upload_tmp') {
@@ -7574,8 +9405,19 @@ function naab_build_datetime(array $ctx)
     }
 
     if ($ntp['chrony_tracking'] !== null) {
-        $chronyValue = $ntp['chrony_synced'] === true ? naab_t('time.chrony_running') : naab_t('time.chrony_not_synced');
-        $chronyStatus = $ntp['chrony_synced'] === true ? NStatus::GOOD : NStatus::INFO;
+        if ($ntp['chrony_synced'] === true) {
+            $chronyValue = naab_t('time.chrony_running');
+            $chronyStatus = NStatus::GOOD;
+        } elseif ($ntp['chrony_synced'] === false) {
+            $chronyValue = naab_t('time.chrony_not_synced');
+            $chronyStatus = NStatus::INFO;
+        } else {
+            $chronyValue = naab_t('time.chrony_state_unknown');
+            $chronyStatus = NStatus::UNKNOWN;
+        }
+    } elseif (!empty($ntp['chrony_query_failed'])) {
+        $chronyValue = naab_t('time.chrony_query_failed');
+        $chronyStatus = NStatus::UNKNOWN;
     } elseif ($ntp['chrony_binary'] !== null || $ntp['chrony_conf']) {
         $chronyValue = naab_t('time.chrony_installed_not_queried');
         $chronyStatus = NStatus::INFO;
@@ -7625,24 +9467,29 @@ function naab_build_advanced(array $ctx)
         naab_item('adv.uid', $a['uid'], NStatus::INFO),
         naab_item('adv.gid', $a['gid'], NStatus::INFO),
         naab_item('adv.internal_functions', $a['defined_functions'] !== null ? (string) $a['defined_functions'] : null, NStatus::INFO),
-        naab_item('adv.declared_classes', (string) $a['declared_classes'], NStatus::INFO),
-        naab_item('adv.included_files', (string) $a['included_files'], NStatus::INFO),
+        naab_item('adv.declared_classes', $a['declared_classes'] !== null ? (string) $a['declared_classes'] : null, NStatus::INFO),
+        naab_item('adv.included_files', $a['included_files'] !== null ? (string) $a['included_files'] : null, NStatus::INFO),
     ]);
 
     $envItems = [];
     foreach ($a['env'] as $name => $value) {
-        $isPath = in_array($name, ['HOME', 'PATH', 'TMPDIR', 'TEMP', 'SHELL'], true);
+        $isPath = in_array($name, ['HOME', 'PATH', 'TMPDIR', 'TEMP', 'SHELL'], true)
+            // TZ is normally a zone name (safe to show), but a TZ holding an
+            // absolute tzfile path is a filesystem path like any other.
+            || ($name === 'TZ' && is_string($value) && $value !== '' && $value[0] === '/');
         $display = $isPath ? naab_mask_path($value) : $value;
         $envItems[] = naab_item($name, $display, NStatus::INFO, ['desc' => 'desc.env_allowlist']);
     }
-    $envItems[] = naab_item('adv.env_total', (string) $a['env_total'], NStatus::INFO, ['desc' => 'desc.env_count_only']);
+    $envItems[] = naab_item('adv.env_total', $a['env_total'] !== null ? (string) $a['env_total'] : null, NStatus::INFO, ['desc' => 'desc.env_count_only']);
     $groups[] = naab_group('group.adv_env', $envItems, 'note.env_redaction');
 
     $serverItems = [];
     foreach ($a['server'] as $name => $value) {
-        $serverItems[] = naab_item($name, $value, NStatus::INFO);
+        // QUERY_STRING is deliberately never exported; show it as unknown
+        // rather than a fabricated empty value.
+        $serverItems[] = naab_item($name, ($name === 'QUERY_STRING' && $value === '') ? null : $value, NStatus::INFO);
     }
-    $serverItems[] = naab_item('adv.server_total', (string) $a['server_total'], NStatus::INFO, ['desc' => 'desc.server_allowlist']);
+    $serverItems[] = naab_item('adv.server_total', isset($a['server_total']) && $a['server_total'] !== null ? (string) $a['server_total'] : null, NStatus::INFO, ['desc' => 'desc.server_allowlist']);
     $groups[] = naab_group('group.adv_server', $serverItems);
 
     if (is_array($a['rlimits'])) {
@@ -7651,7 +9498,7 @@ function naab_build_advanced(array $ctx)
             if (!is_scalar($value)) {
                 continue;
             }
-            $limitItems[] = naab_item($name, (string) $value, NStatus::INFO);
+            $limitItems[] = naab_item($name, ($value === -1 || $value === '-1') ? naab_t('ui.unlimited') . ' (-1)' : (string) $value, NStatus::INFO);
         }
         if ($limitItems) {
             $groups[] = naab_group('group.adv_rlimits', $limitItems, 'note.rlimits');
@@ -7689,7 +9536,7 @@ function naab_css()
   color-scheme:dark;
   --font:"Segoe UI",Tahoma,Roboto,"Helvetica Neue",Arial,sans-serif;
   --bg:#10141c;--bg-2:#151b26;--card:#1b2330;--elev:#222d3b;--line:#303b4a;--line-soft:#27313f;
-  --text:#edf1f7;--muted:#a1acbd;--dim:#7f8b9d;
+  --text:#edf1f7;--muted:#a1acbd;--dim:#8fa0b5;
   --accent:#648ff0;--accent-2:#46b8c5;--accent-soft:rgba(100,143,240,.13);--accent-line:rgba(100,143,240,.35);
   --good:#35b982;--good-bg:rgba(53,185,130,.12);--good-line:rgba(53,185,130,.32);
   --warn:#e9ac4b;--warn-bg:rgba(233,172,75,.12);--warn-line:rgba(233,172,75,.32);
@@ -7698,7 +9545,7 @@ function naab_css()
   --unk:#93a1b5;--unk-bg:rgba(147,161,181,.10);--unk-line:rgba(147,161,181,.25);
   --radius:14px;--shadow:0 1px 2px rgba(0,0,0,.25),0 16px 40px -30px rgba(0,0,0,.8);
 }
-html{-webkit-text-size-adjust:100%;scroll-behavior:smooth}
+html{-webkit-text-size-adjust:100%;scroll-behavior:smooth;scroll-padding-top:132px}
 body{margin:0;background:var(--bg);color:var(--text);font-family:var(--font);font-size:14.5px;line-height:1.55}
 h1,h2,h3,h4{margin:0;line-height:1.3;font-weight:650}
 a{color:var(--accent)}
@@ -7711,7 +9558,7 @@ button{font:inherit;color:inherit}
 .icon{width:17px;height:17px;flex:none;display:inline-block;vertical-align:-3px}
 /* ---------- top bar ---------- */
 .topbar{position:sticky;top:0;z-index:50;background:rgba(16,20,28,.92);backdrop-filter:blur(12px);border-bottom:1px solid var(--line)}
-.topbar-in{max-width:1560px;margin:0 auto;display:flex;align-items:center;gap:12px;padding:9px 20px;min-height:64px;flex-wrap:wrap}
+.topbar-in{box-sizing:border-box;max-width:1560px;margin:0 auto;display:flex;align-items:center;gap:12px;padding:9px 20px;min-height:64px;flex-wrap:wrap}
 .brand{display:flex;align-items:center;gap:10px;min-width:0}
 .brand-mark{width:38px;height:38px;border-radius:11px;background:linear-gradient(145deg,#1d2a42,#121927);display:grid;place-items:center;box-shadow:inset 0 1px 0 rgba(255,255,255,.08),0 4px 12px -6px rgba(0,0,0,.6);border:1px solid rgba(100,143,240,.32);flex:none}
 .brand-mark .naab-logo{width:24px;height:18px;display:block}
@@ -7722,14 +9569,14 @@ button{font:inherit;color:inherit}
 .btn{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);background:var(--card);border-radius:9px;padding:6px 10px;font-size:12.5px;font-weight:600;color:#dbe3ee;cursor:pointer;text-decoration:none;transition:background .15s,border-color .15s,transform .1s;white-space:nowrap}
 .btn:hover{background:var(--elev);border-color:#3d4b5e}
 .btn:active{transform:translateY(1px)}
-.btn-primary{background:#547ee0;border-color:#547ee0;color:#fff}
-.btn-primary:hover{background:#4a72cf;border-color:#4a72cf}
+.btn-primary{background:#4168c8;border-color:#4168c8;color:#fff}
+.btn-primary:hover{background:#3a5fb8;border-color:#3a5fb8}
 .btn-quiet{border-color:transparent;background:transparent;color:var(--muted)}
 .btn-quiet:hover{background:var(--elev);color:var(--text)}
 /* ---------- shell ---------- */
 .shell{max-width:1560px;margin:0 auto;display:grid;grid-template-columns:264px minmax(0,1fr);gap:18px;padding:18px 20px 42px;align-items:start}
 .shell>*{min-width:0}
-.sidebar{position:sticky;top:82px;max-height:calc(100vh - 100px);overflow:auto;background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:12px;box-shadow:var(--shadow);scrollbar-width:thin}
+.sidebar{position:sticky;top:73px;max-height:calc(100vh - 91px);overflow:auto;background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:12px;box-shadow:var(--shadow);scrollbar-width:thin}
 .side-title{font-size:10.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--dim);font-weight:700;padding:4px 8px 8px}
 .nav{display:flex;flex-direction:column;gap:2px}
 .nav a{display:flex;align-items:center;gap:9px;padding:7px 9px;border-radius:9px;color:#c3ccda;text-decoration:none;font-size:13px;font-weight:500;transition:background .12s,color .12s}
@@ -7747,7 +9594,7 @@ button{font:inherit;color:inherit}
 /* ---------- hero ---------- */
 .hero{position:relative;overflow:hidden;border-radius:16px;padding:22px 24px 20px;background:linear-gradient(135deg,#1a2436 0%,#161e2c 55%,#192231 100%);color:var(--text);border:1px solid #34445a;box-shadow:var(--shadow)}
 .hero:before{content:"";position:absolute;inset-inline-start:0;top:0;bottom:0;width:3px;background:linear-gradient(180deg,var(--accent),var(--accent-2));opacity:.85}
-.hero h1{font-size:23px;font-weight:700;letter-spacing:.2px;display:flex;align-items:center;gap:9px}
+.hero h1,.hero-h1{font-size:23px;font-weight:700;letter-spacing:.2px;display:flex;align-items:center;gap:9px}
 .hero-meta{margin-top:6px;font-size:12.5px;color:var(--muted);display:flex;gap:14px;flex-wrap:wrap}
 .hero-meta span{display:inline-flex;align-items:center;gap:5px}
 .hero-meta .icon{width:14px;height:14px}
@@ -7759,10 +9606,12 @@ button{font:inherit;color:inherit}
 .stat i{width:6px;height:6px;border-radius:50%;background:#8090a5;font-style:normal}
 .stat.good i{background:var(--good)}.stat.warning i{background:var(--warn)}.stat.critical i{background:var(--crit)}.stat.unknown i{background:#8090a5}
 /* ---------- toolbar ---------- */
-.toolbar{position:sticky;top:64px;z-index:30;display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 2px;margin-top:14px;background:rgba(16,20,28,.94);backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
+.toolbar{position:sticky;top:65px;z-index:30;display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 2px;margin-top:14px;background:rgba(16,20,28,.94);backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
+.search:focus-within{outline:2px solid var(--accent);outline-offset:2px}
 .search{flex:1 1 240px;display:flex;align-items:center;gap:8px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:7px 11px;min-width:190px}
 .search .icon{color:#8a99ad}
 .search input{border:0;outline:0;flex:1;font:inherit;font-size:13.5px;background:transparent;color:var(--text);min-width:0}
+.search input::placeholder{color:#8a99ad}
 .toggle{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:#c3ccda;background:var(--card);border:1px solid var(--line);border-radius:9px;padding:7px 10px;cursor:pointer;user-select:none}
 .toggle input{margin:0;accent-color:var(--accent)}
 .result-count{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
@@ -7772,6 +9621,7 @@ button{font:inherit;color:inherit}
 .sec-heading{margin:0;font-size:inherit;font-weight:inherit;line-height:inherit}
 .section-toggle{width:100%;display:flex;align-items:center;gap:11px;padding:14px 18px;border:0;background:transparent;text-align:start;cursor:pointer;color:inherit;transition:background .15s}
 .section-toggle:hover{background:rgba(100,143,240,.06)}
+.section-toggle:focus-visible{outline-offset:-2px}
 .sec-icon{width:34px;height:34px;border-radius:10px;background:var(--accent-soft);color:#a9c1ff;display:grid;place-items:center;flex:none;border:1px solid var(--accent-line)}
 .sec-icon .icon{width:18px;height:18px}
 .sec-title{font-size:15.5px;font-weight:700;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
@@ -7781,6 +9631,7 @@ button{font:inherit;color:inherit}
 .section-toggle[aria-expanded="true"] .sec-chevron{transform:rotate(180deg);color:var(--text)}
 .has-js .section.is-collapsed .section-head{border-bottom-color:transparent}
 .has-js .section.is-collapsed .section-body{display:none}
+html:not(.has-js) .section-toggle,html:not(.has-js) #toggle-sections,html:not(.has-js) #expand-all,html:not(.has-js) .js-only{display:none}
 .print-head .section-head-static{display:flex;align-items:center;gap:11px;padding:12px 16px}
 .count-pill{font-size:11px;font-weight:700;border-radius:999px;padding:2px 8px;border:1px solid var(--line);color:var(--muted);background:var(--bg-2);white-space:nowrap}
 .count-pill.critical{color:#ffb3b8;background:var(--crit-bg);border-color:var(--crit-line)}
@@ -7796,7 +9647,7 @@ button{font:inherit;color:inherit}
 .metric-progress progress{width:100%;height:5px}
 .group{padding:13px 18px 6px}
 .group+.group{border-top:1px dashed var(--line-soft)}
-.group h3{font-size:11px;text-transform:uppercase;letter-spacing:.1em;color:var(--dim);margin:2px 0 6px;font-weight:700}
+.group h3,.group h2{font-size:11px;text-transform:uppercase;letter-spacing:.1em;color:var(--dim);margin:2px 0 6px;font-weight:700}
 .group-note{font-size:11.5px;color:var(--muted);margin:2px 0 8px;display:flex;gap:6px;align-items:flex-start}
 .group-note .icon{width:13px;height:13px;margin-top:2px;color:var(--dim)}
 /* ---------- key/value tables ---------- */
@@ -7809,7 +9660,7 @@ table.kv td{color:#dfe6f0}
 .vline{display:flex;align-items:flex-start;gap:7px;flex-wrap:wrap}
 .val{font-variant-numeric:tabular-nums;word-break:break-word;unicode-bidi:plaintext;font-weight:500}
 .v-null{color:var(--dim);font-weight:400}
-.copy{border:1px solid transparent;background:transparent;color:#7f8fa5;padding:1px;border-radius:6px;cursor:pointer;display:inline-flex;line-height:1}
+.copy{border:1px solid transparent;background:transparent;color:#7f8fa5;padding:1px;border-radius:6px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;min-width:24px;min-height:24px;line-height:1}
 .copy:hover{color:#bcd0ff;background:var(--accent-soft);border-color:var(--accent-line)}
 .copy .icon{width:13px;height:13px}
 .copy.ok{color:var(--good)}
@@ -7831,7 +9682,7 @@ progress::-moz-progress-bar{background:#5b84e8;border-radius:999px}
 .badge.unknown{color:#c0cad8;background:var(--unk-bg);border-color:var(--unk-line)}
 /* ---------- details ---------- */
 details.det{margin-top:5px}
-details.det>summary{display:inline-flex;align-items:center;gap:5px;cursor:pointer;font-size:11.6px;color:#a9c1ff;font-weight:600;list-style:none}
+details.det>summary{display:inline-flex;align-items:center;gap:5px;cursor:pointer;font-size:11.6px;color:#a9c1ff;font-weight:600;list-style:none;padding:5px 2px}
 details.det>summary::-webkit-details-marker{display:none}
 details.det>summary .icon{width:12px;height:12px;transition:transform .15s}
 details.det[open]>summary .icon{transform:rotate(180deg)}
@@ -7882,8 +9733,8 @@ table.grid details.det{margin-top:4px;max-width:380px}
 .field textarea[dir="ltr"],.field input[type=number]{direction:ltr;text-align:start}
 .field select{appearance:none;background-image:none}
 .field select option{background:#141b26;color:var(--text)}
-.field input::placeholder,.field textarea::placeholder{color:#6f7c8e}
-.field input:focus,.field select:focus,.field textarea:focus{outline:0;border-color:var(--accent);box-shadow:0 0 0 3px rgba(100,143,240,.16)}
+.field input::placeholder,.field textarea::placeholder{color:#8a99ad}
+.field input:focus,.field select:focus,.field textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(100,143,240,.16)}
 .pw-wrap{position:relative;display:flex;align-items:center}
 .pw-wrap input{padding-inline-end:64px}
 .pw-toggle{position:absolute;inset-inline-end:6px;border:1px solid transparent;background:transparent;color:var(--muted);font-size:11.5px;font-weight:700;border-radius:7px;padding:5px 8px;cursor:pointer}
@@ -7951,18 +9802,24 @@ table.grid details.det{margin-top:4px;max-width:380px}
   .nav-dot{display:none}
   .side-foot{display:none}
   .hero{border-radius:14px;padding:18px}
-  .hero h1{font-size:20px}
-  .toolbar{top:60px}
+  .hero h1,.hero-h1{font-size:20px}
+  .toolbar{top:65px}
+  /* Compact the topbar from this tier up: with labelled buttons it wraps
+     to two rows (~105px) and would cover the sticky toolbar at top:65px. */
+  .brand-sub{display:none}
+  .top-actions{gap:6px}
+  .btn{padding:8px}
+  .btn .lbl{display:none}
 }
 @media (max-width:860px){
   .stats{grid-template-columns:repeat(3,minmax(0,1fr))}
   .metric-grid{grid-template-columns:repeat(2,minmax(0,1fr));padding:12px 14px 2px}
   .stat b{font-size:19px}
   .topbar-in{padding:8px 12px;gap:8px;min-height:58px}
-  .brand-sub{display:none}
+  .toolbar{top:59px}
+  html{scroll-padding-top:124px}
   .top-actions{gap:4px}
   .btn{padding:6px 8px;font-size:12px}
-  .btn .lbl{display:none}
   table.kv th{width:38%}
   .section-toggle{padding:12px 14px}
   .group{padding:11px 14px 4px}
@@ -7977,7 +9834,7 @@ table.grid details.det{margin-top:4px;max-width:380px}
   .stats{grid-template-columns:repeat(2,minmax(0,1fr))}
   .stat:last-child{grid-column:span 2}
   .hero{padding:15px}
-  .hero h1{font-size:18px}
+  .hero h1,.hero-h1{font-size:18px}
   .hero-meta{font-size:11.5px;gap:9px}
   .section{margin-top:12px;border-radius:13px}
   table.kv,table.kv tbody,table.kv tr,table.kv th,table.kv td{display:block;width:100%}
@@ -7985,23 +9842,44 @@ table.grid details.det{margin-top:4px;max-width:380px}
   table.kv td{padding-top:3px;border-bottom:1px solid var(--line-soft)}
   table.kv tr{padding:7px 0}
   .toolbar{position:static}
-  .section{scroll-margin-top:80px}
+  html{scroll-padding-top:106px}
+  .section{scroll-margin-top:106px}
   .auth-card{padding:20px}
   .storage-list{grid-template-columns:1fr;gap:0}
   .storage-list dd{margin-bottom:7px}
 }
 @media (max-width:345px){.stats{grid-template-columns:1fr}.stat:last-child{grid-column:auto}.metric-grid{grid-template-columns:1fr}}
 @media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}*{transition:none!important;animation:none!important}}
+/* ---------- Windows forced colors (High Contrast) ---------- */
+@media (forced-colors:active){
+  .field input:focus,.field select:focus,.field textarea:focus{outline:2px solid Highlight;outline-offset:1px}
+  .search:focus-within{outline:2px solid Highlight}
+  .strength-track i{background:Highlight}
+  progress::-webkit-progress-value{background:Highlight}
+  .badge::before{background:currentColor;forced-color-adjust:none}
+}
 /* ---------- print ---------- */
 @media print{
+  @page{margin:12mm}
   :root{color-scheme:light;--bg:#fff;--bg-2:#fff;--card:#fff;--elev:#fff;--line:#c9d4e3;--line-soft:#e2e8f0;--text:#111;--muted:#444;--dim:#555;--shadow:none}
   html,body{background:#fff!important;color:#111!important;font-size:11px}
-  .topbar,.sidebar,.toolbar,.no-print,.page-foot,.skip,.sec-chevron{display:none!important}
+  .topbar,.sidebar,.toolbar,.no-print,.page-foot,.skip,.sec-chevron,#no-results,.btn{display:none!important}
   .section-body{display:block!important}
+  /* Defensive rescue: even if a print engine mishandles the beforeprint
+     expansion, filtered-out rows/sections still print in full. */
+  section.section,[data-group]{display:block!important}
+  tr.row{display:table-row!important}
+  details>*{display:block!important}
   .shell{display:block;max-width:none;padding:0}
-  .section,.hero{break-inside:avoid;box-shadow:none;border:1px solid #c9d4e3;margin-top:8px;background:#fff!important;color:#111!important}
+  /* Sections/groups are far taller than a page: breaking inside them is
+     required (avoiding it strands heading-only pages and doubles the
+     page count). Keep only small units unbroken. */
+  .section{box-shadow:none;border:1px solid #c9d4e3;margin-top:8px;background:#fff!important;color:#111!important}
+  .hero{break-inside:avoid;box-shadow:none;border:1px solid #c9d4e3;margin-top:8px;background:#fff!important;color:#111!important}
+  .section-head,.group h3,.group h2{break-after:avoid}
+  table tr,.metric,.stat{break-inside:avoid}
   .hero:before{display:none}
-  .hero-meta,.hero-note,.hero h1{color:#111!important}
+  .hero-meta,.hero-note,.hero h1,.hero-h1{color:#111!important}
   .stats{margin-top:8px}
   .stat{background:#fff!important;border:1px solid #c9d4e3}
   .stat b,.stat span{color:#000!important}
@@ -8015,13 +9893,15 @@ table.grid details.det{margin-top:4px;max-width:380px}
   details>summary{display:none}
   details>.det-body{display:block!important;background:#fff!important;color:#111!important}
   .table-wrap{overflow:visible}
-  .group{break-inside:avoid}
   .section-head,.notes,.det-body,table.grid thead th{background:#fff!important;color:#111!important}
+  .det-row b,.alert,.note-box,.layout-noscript{color:#111!important;background:#fff!important;border-color:#999!important}
+  .field input,.field select,.field textarea{background:#fff!important;color:#111!important}
   .metric{background:#fff!important;border-color:#ccc!important}
   .metric-label,.metric-value{color:#111!important}
   table.grid td,table.kv td,table.kv th{border-color:#ddd!important;color:#111!important}
   .sec-icon,.count-pill{border-color:#ccc!important;background:#fff!important;color:#111!important}
   .badge{color:#111!important;background:#fff!important;border-color:#999!important}
+  .rec,.overridden{color:#111!important;background:#fff!important;border-color:#999!important}
 }
 CSS;
 }
@@ -8062,6 +9942,8 @@ function naab_recommendation_text($rec)
 
 function naab_icon($name, $class = 'icon')
 {
+    static $icons = [];
+    if ($icons === []) {
     $icons = [
         'grid' => '<rect x="3" y="3" width="7" height="7" rx="1.6"/><rect x="14" y="3" width="7" height="7" rx="1.6"/><rect x="3" y="14" width="7" height="7" rx="1.6"/><rect x="14" y="14" width="7" height="7" rx="1.6"/>',
         'cpu' => '<rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/><path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/>',
@@ -8093,7 +9975,9 @@ function naab_icon($name, $class = 'icon')
         'x' => '<path d="M18 6L6 18M6 6l12 12"/>',
         'filter' => '<path d="M3 5h18l-7 8v6l-4 2v-8L3 5z"/>',
         'key' => '<circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M17 3h4v4"/>',
+        'puzzle' => '<path d="M4 4h7v7H4zM13 4h7v4h-4v4h-3zM13 10h7v10h-7zM4 13h7v7H4z"/>',
     ];
+    }
     $body = isset($icons[$name]) ? $icons[$name] : $icons['info'];
     return '<svg class="' . naab_e($class) . '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">' . $body . '</svg>';
 }
@@ -8209,7 +10093,7 @@ function naab_render_item_row(array $item, $print = false)
     } else {
         $html .= '<span class="val">' . naab_e($item['value']) . '</span>';
         if (!$print) {
-            $html .= '<button type="button" class="copy js-copy" data-copy="' . naab_e($item['value']) . '" data-fail="' . naab_e(naab_label('ui.copy_failed')) . '" aria-label="' . naab_e(naab_label('ui.copy')) . ': ' . naab_e(naab_label($item['label'])) . '" title="' . naab_e(naab_label('ui.copy')) . '">' . naab_icon('copy') . '</button>';
+            $html .= '<button type="button" class="copy js-copy" data-copy="' . naab_e($item['value']) . '" data-fail="' . naab_e(naab_label('ui.copy_failed')) . '" data-copied="' . naab_e(naab_label('ui.copied')) . '" aria-label="' . naab_e(naab_label('ui.copy')) . ': ' . naab_e(naab_label($item['label'])) . '" title="' . naab_e(naab_label('ui.copy')) . '">' . naab_icon('copy') . '</button>';
         }
     }
     $html .= '</div>';
@@ -8309,9 +10193,9 @@ function naab_section_counts(array $section)
             if (array_key_exists('counted', $entry) && !$entry['counted']) {
                 continue;
             }
-            $s = isset($entry['status']) ? $entry['status'] : NStatus::INFO;
+            $s = isset($entry['status']) ? $entry['status'] : NStatus::UNKNOWN;
             if (!isset($counts[$s])) {
-                $s = NStatus::INFO;
+                $s = NStatus::UNKNOWN;
             }
             $counts[$s]++;
             $counts['total']++;
@@ -8436,7 +10320,7 @@ function naab_render_actions($csrf)
     $html .= '<form class="inline" method="post" action="' . naab_e($self . '?action=refresh') . '">' . naab_hidden_fields($csrf, 'refresh');
     $html .= '<button class="btn" type="submit" title="' . naab_e(naab_label('ui.refresh')) . '" aria-label="' . naab_e(naab_label('ui.refresh')) . '">' . naab_icon('refresh') . '<span class="lbl">' . naab_e(naab_label('ui.refresh')) . '</span></button></form>';
 
-    $html .= '<button class="btn" type="button" id="copy-report" data-copied="' . naab_e(naab_label('ui.copied')) . '" title="' . naab_e(naab_label('ui.copy_report')) . '" aria-label="' . naab_e(naab_label('ui.copy_report')) . '">' . naab_icon('copy') . '<span class="lbl">' . naab_e(naab_label('ui.copy_report')) . '</span></button>';
+    $html .= '<button class="btn" type="button" id="copy-report" data-copied="' . naab_e(naab_label('ui.copied')) . '" data-failed="' . naab_e(naab_label('ui.copy_failed')) . '" title="' . naab_e(naab_label('ui.copy_report')) . '" aria-label="' . naab_e(naab_label('ui.copy_report')) . '">' . naab_icon('copy') . '<span class="lbl">' . naab_e(naab_label('ui.copy_report')) . '</span></button>';
 
     $html .= '<form class="inline" method="post" action="' . naab_e($self . '?action=export') . '">' . naab_hidden_fields($csrf, 'export');
     $html .= '<button class="btn" type="submit" title="' . naab_e(naab_label('ui.export_json')) . '" aria-label="' . naab_e(naab_label('ui.export_json')) . '">' . naab_icon('download') . '<span class="lbl">' . naab_e(naab_label('ui.export_json')) . '</span></button></form>';
@@ -8475,7 +10359,17 @@ function naab_render_dashboard(array $report, $csrf, $nonce, $print = false)
             $counts = naab_section_counts($section);
             $dot = naab_nav_dot($counts);
             $html .= '<a href="#sec-' . naab_e($section['id']) . '">' . naab_icon($section['icon']) . '<span>' . naab_e(naab_label($section['label'])) . '</span>';
-            $html .= $dot !== '' ? '<span class="nav-dot ' . $dot . '" aria-hidden="true"></span>' : '';
+            if ($dot !== '') {
+                $html .= '<span class="nav-dot ' . $dot . '" aria-hidden="true"></span>';
+                $srParts = [];
+                if ($counts['critical'] > 0) {
+                    $srParts[] = $counts['critical'] . ' ' . naab_label('ui.critical');
+                }
+                if ($counts['warning'] > 0) {
+                    $srParts[] = $counts['warning'] . ' ' . naab_label('ui.warning');
+                }
+                $html .= '<span class="sr-only"> (' . naab_e(implode(', ', $srParts)) . ')</span>';
+            }
             $html .= '</a>';
         }
         $html .= '<div class="nav-sep"></div>';
@@ -8485,10 +10379,14 @@ function naab_render_dashboard(array $report, $csrf, $nonce, $print = false)
         $html .= '</aside>';
     }
 
-    $html .= '<main class="main" id="main">';
+    $html .= '<main class="main" id="main" tabindex="-1">';
 
     $html .= '<div class="hero">';
-    $html .= '<h1>' . naab_icon('grid') . naab_e(naab_label('ui.dashboard')) . '</h1>';
+    // The server print view already has its own <h1> in .print-head; the
+    // hero title must not become a second top-level heading there.
+    $heroTag = $print ? 'span' : 'h1';
+    $heroClassAttr = $print ? ' class="hero-h1"' : '';
+    $html .= '<' . $heroTag . $heroClassAttr . '>' . naab_icon('grid') . naab_e(naab_label('ui.dashboard')) . '</' . $heroTag . '>';
     $html .= '<div class="hero-meta">';
     $html .= '<span>' . naab_icon('server') . naab_e($env['hostname'] !== null ? $env['hostname'] : naab_label('ui.unknown')) . '</span>';
     $html .= '<span>' . naab_icon('clock') . naab_e($report['generated_iso']) . '</span>';
@@ -8519,11 +10417,12 @@ function naab_render_dashboard(array $report, $csrf, $nonce, $print = false)
 
     if (!$print) {
         $html .= '<div class="toolbar">';
-        $html .= '<label class="search">' . naab_icon('search') . '<span class="sr-only">' . naab_e(naab_label('ui.search')) . '</span><input id="diagnostic-search" type="search" autocomplete="off" placeholder="' . naab_e(naab_label('ui.search_placeholder')) . '"></label>';
-        $html .= '<label class="toggle"><input type="checkbox" id="issues-only">' . naab_e(naab_label('ui.issues_only')) . '</label>';
+        $html .= '<label class="search js-only">' . naab_icon('search') . '<span class="sr-only">' . naab_e(naab_label('ui.search')) . '</span><input id="diagnostic-search" type="search" autocomplete="off" placeholder="' . naab_e(naab_label('ui.search_placeholder')) . '"></label>';
+        $html .= '<label class="toggle js-only"><input type="checkbox" id="issues-only">' . naab_e(naab_label('ui.issues_only')) . '</label>';
         $html .= '<button type="button" class="btn" id="toggle-sections" data-label-expand="' . naab_e(naab_label('ui.expand_sections')) . '" data-label-collapse="' . naab_e(naab_label('ui.collapse_sections')) . '">' . naab_icon('layers') . '<span>' . naab_e(naab_label('ui.expand_sections')) . '</span></button>';
         $html .= '<button type="button" class="btn" id="expand-all" data-label-expand="' . naab_e(naab_label('ui.expand_all')) . '" data-label-collapse="' . naab_e(naab_label('ui.collapse_all')) . '">' . naab_icon('chevron') . '<span>' . naab_e(naab_label('ui.expand_all')) . '</span></button>';
-        $html .= '<span class="result-count" id="result-count" aria-live="polite"></span>';
+        $html .= '<span class="result-count" id="result-count" aria-live="polite" data-results-label="' . naab_e(naab_label('ui.results')) . '"></span>';
+        $html .= '<span class="sr-only" id="copy-feedback" role="status" aria-live="polite"></span>';
         $html .= '</div>';
         $html .= '<div id="no-results" class="empty" hidden>' . naab_e(naab_label('ui.no_results')) . '</div>';
     }
@@ -8533,7 +10432,7 @@ function naab_render_dashboard(array $report, $csrf, $nonce, $print = false)
     }
 
     if (!empty($report['collector_errors'])) {
-        $html .= '<section class="section"><div class="group"><h3>' . naab_e(naab_label('ui.unknown')) . '</h3><p class="empty">' . naab_e(naab_label('note.collector_errors')) . '</p></div></section>';
+        $html .= '<section class="section" id="sec-collector_errors" aria-labelledby="h-collector_errors"><div class="group"><h2 id="h-collector_errors">' . naab_e(naab_label('ui.collector_errors')) . '</h2><p class="empty">' . naab_e(naab_label('note.collector_errors')) . '</p></div></section>';
     }
 
     $html .= '</main>';
@@ -8559,13 +10458,14 @@ function naab_render_dashboard(array $report, $csrf, $nonce, $print = false)
 function naab_render_auth_layout($title, $nonce, $contentHtml)
 {
     $html = naab_render_document_head($title, $nonce, 'auth-body', false);
-    $html .= '<div class="auth-wrap">';
+    $html .= '<a class="skip" href="#main">' . naab_e(naab_label('ui.skip')) . '</a>';
+    $html .= '<main class="auth-wrap" id="main" tabindex="-1">';
     $html .= '<div class="auth-card">';
     $html .= '<div class="auth-brand"><span class="brand-mark">' . naab_logo_svg('auth') . '</span><div><h1>' . naab_e(naab_label('app.name')) . '</h1><p>' . naab_e(naab_label('app.tagline')) . '</p></div></div>';
     $html .= $contentHtml;
     $html .= '</div>';
     $html .= '<p class="auth-foot">' . naab_render_footer_brand() . '</p>';
-    $html .= '</div>';
+    $html .= '</main>';
     $html .= '<script nonce="' . naab_e($nonce) . '">' . naab_auth_js() . '</script>';
     $html .= '</body></html>';
     return $html;
@@ -8574,17 +10474,21 @@ function naab_render_auth_layout($title, $nonce, $contentHtml)
 function naab_render_login($csrf, $nonce, $errorKey = null, $lockedSeconds = 0)
 {
     $content = '';
+    $hasLoginError = $lockedSeconds > 0 || $errorKey !== null;
     if ($lockedSeconds > 0) {
-        $content .= '<div class="alert error">' . naab_icon('lock') . '<span>' . naab_e(naab_label('ui.login_locked')) . ' ' . (int) $lockedSeconds . ' ' . naab_e(naab_label('ui.login_locked_wait')) . '</span></div>';
+        $content .= '<div class="alert error" id="login-error" role="alert">' . naab_icon('lock') . '<span>' . naab_e(naab_label('ui.login_locked')) . ' ' . (int) $lockedSeconds . ' ' . naab_e(naab_label('ui.login_locked_wait')) . '</span></div>';
     } elseif ($errorKey !== null) {
-        $content .= '<div class="alert error">' . naab_icon('alert') . '<span>' . naab_e(naab_label($errorKey)) . '</span></div>';
+        $content .= '<div class="alert error" id="login-error" role="alert">' . naab_icon('alert') . '<span>' . naab_e(naab_label($errorKey)) . '</span></div>';
     }
     $content .= '<h2>' . naab_e(naab_label('ui.login')) . '</h2><p class="auth-sub">' . naab_e(naab_label('ui.login_hint')) . '</p>';
     $content .= '<form method="post" action="' . naab_e(naab_self_url() . '?action=login') . '" autocomplete="off">';
     $content .= naab_hidden_fields($csrf, 'login');
     $content .= '<div class="field"><label for="pw">' . naab_e(naab_label('ui.password')) . '</label>';
-    $content .= '<div class="pw-wrap"><input id="pw" name="password" type="password" required autofocus maxlength="1024" autocomplete="current-password" spellcheck="false">';
-    $content .= '<button type="button" class="pw-toggle" data-toggle-password="pw" data-label-show="' . naab_e(naab_label('ui.show_password')) . '" data-label-hide="' . naab_e(naab_label('ui.hide_password')) . '">' . naab_e(naab_label('ui.show_password')) . '</button></div></div>';
+    // On error the alert (role=alert) must not be skipped: no autofocus,
+    // and the field is programmatically associated with the message.
+    $pwAttrs = $hasLoginError ? ' aria-invalid="true" aria-describedby="login-error"' : ' autofocus';
+    $content .= '<div class="pw-wrap"><input id="pw" name="password" type="password" required' . $pwAttrs . ' maxlength="1024" autocomplete="current-password" spellcheck="false">';
+    $content .= '<button type="button" class="pw-toggle" aria-pressed="false" data-toggle-password="pw" data-label-show="' . naab_e(naab_label('ui.show_password')) . '" data-label-hide="' . naab_e(naab_label('ui.hide_password')) . '">' . naab_e(naab_label('ui.show_password')) . '</button></div></div>';
     $content .= '<button class="btn btn-primary auth-btn" type="submit">' . naab_icon('lock') . naab_e(naab_label('ui.sign_in')) . '</button>';
     $content .= '</form>';
     $content .= '<details class="recovery"><summary>' . naab_e(naab_label('login.recovery_title')) . '</summary>';
@@ -8600,7 +10504,7 @@ function naab_render_setup($csrf, $nonce, $errorKey = null)
 {
     $content = '';
     if ($errorKey !== null) {
-        $content .= '<div class="alert error">' . naab_icon('alert') . '<span>' . naab_e(naab_label($errorKey)) . '</span></div>';
+        $content .= '<div class="alert error" role="alert">' . naab_icon('alert') . '<span>' . naab_e(naab_label($errorKey)) . '</span></div>';
     }
     $content .= '<h2>' . naab_e(naab_label('setup.welcome')) . '</h2>';
     $content .= '<p class="auth-sub">' . naab_e(naab_label('setup.intro')) . '</p>';
@@ -8608,13 +10512,13 @@ function naab_render_setup($csrf, $nonce, $errorKey = null)
     $content .= naab_hidden_fields($csrf, 'setup');
     $content .= '<div class="field"><label for="setup-pw">' . naab_e(naab_label('setup.create_password')) . '</label>';
     $content .= '<div class="pw-wrap"><input id="setup-pw" name="password" type="password" required minlength="12" maxlength="1024" autocomplete="new-password" spellcheck="false">';
-    $content .= '<button type="button" class="pw-toggle" data-toggle-password="setup-pw" data-label-show="' . naab_e(naab_label('ui.show_password')) . '" data-label-hide="' . naab_e(naab_label('ui.hide_password')) . '">' . naab_e(naab_label('ui.show_password')) . '</button></div>';
+    $content .= '<button type="button" class="pw-toggle" aria-pressed="false" data-toggle-password="setup-pw" data-label-show="' . naab_e(naab_label('ui.show_password')) . '" data-label-hide="' . naab_e(naab_label('ui.hide_password')) . '">' . naab_e(naab_label('ui.show_password')) . '</button></div>';
     $content .= '<p class="field-hint">' . naab_e(naab_label('setup.password_hint')) . '</p>';
     $content .= '<div class="strength" data-strength-for="setup-pw" data-label-weak="' . naab_e(naab_label('setup.strength_weak')) . '" data-label-fair="' . naab_e(naab_label('setup.strength_fair')) . '" data-label-good="' . naab_e(naab_label('setup.strength_good')) . '" data-label-strong="' . naab_e(naab_label('setup.strength_strong')) . '">';
-    $content .= '<span class="strength-track"><i></i></span><span class="strength-text"></span></div></div>';
+    $content .= '<span class="strength-track"><i></i></span><span class="strength-text" aria-live="polite"></span></div></div>';
     $content .= '<div class="field"><label for="setup-pw2">' . naab_e(naab_label('setup.confirm_password')) . '</label>';
     $content .= '<div class="pw-wrap"><input id="setup-pw2" name="password_confirm" type="password" required minlength="12" maxlength="1024" autocomplete="new-password" spellcheck="false">';
-    $content .= '<button type="button" class="pw-toggle" data-toggle-password="setup-pw2" data-label-show="' . naab_e(naab_label('ui.show_password')) . '" data-label-hide="' . naab_e(naab_label('ui.hide_password')) . '">' . naab_e(naab_label('ui.show_password')) . '</button></div></div>';
+    $content .= '<button type="button" class="pw-toggle" aria-pressed="false" data-toggle-password="setup-pw2" data-label-show="' . naab_e(naab_label('ui.show_password')) . '" data-label-hide="' . naab_e(naab_label('ui.hide_password')) . '">' . naab_e(naab_label('ui.show_password')) . '</button></div></div>';
     $content .= '<button class="btn btn-primary auth-btn" type="submit">' . naab_icon('shield') . naab_e(naab_label('setup.submit')) . '</button>';
     $content .= '</form>';
     $content .= '<p class="auth-foot">' . naab_e(naab_label('setup.once_note')) . '</p>';
@@ -8632,6 +10536,7 @@ function naab_render_settings($csrf, $nonce, array $settings, array $messages = 
 {
     $self = naab_self_url();
     $html = naab_render_document_head(naab_label('settings.title') . ' — ' . naab_label('app.name'), $nonce, '', false);
+    $html .= '<a class="skip" href="#main">' . naab_e(naab_label('ui.skip')) . '</a>';
     $html .= '<header class="topbar"><div class="topbar-in">';
     $html .= '<div class="brand"><span class="brand-mark">' . naab_logo_svg('settings') . '</span><div><div class="brand-name">' . naab_e(naab_label('app.name')) . '</div><div class="brand-sub">' . naab_e(naab_label('app.tagline')) . '</div></div></div>';
     $html .= '<div class="top-actions">';
@@ -8640,7 +10545,7 @@ function naab_render_settings($csrf, $nonce, array $settings, array $messages = 
     $html .= '<button class="btn btn-quiet" type="submit">' . naab_icon('logout') . '<span class="lbl">' . naab_e(naab_label('ui.logout')) . '</span></button></form>';
     $html .= '</div></div></header>';
 
-    $html .= '<main class="settings-shell">';
+    $html .= '<main class="settings-shell" id="main" tabindex="-1">';
     $html .= '<div class="settings-head"><h1>' . naab_icon('sliders') . naab_e(naab_label('settings.title')) . '</h1><p class="settings-sub">' . naab_e(naab_label('settings.subtitle')) . '</p></div>';
 
     foreach ($messages as $message) {
@@ -8650,7 +10555,8 @@ function naab_render_settings($csrf, $nonce, array $settings, array $messages = 
         if (!empty($message['extra'])) {
             $text .= ' ' . $message['extra'];
         }
-        $html .= '<div class="alert ' . $type . '">' . naab_icon($icon) . '<span>' . naab_e($text) . '</span></div>';
+        $roleAttr = $type === 'error' ? ' role="alert"' : ($type === 'ok' ? ' role="status"' : '');
+        $html .= '<div class="alert ' . $type . '"' . $roleAttr . '>' . naab_icon($icon) . '<span>' . naab_e($text) . '</span></div>';
     }
 
     $html .= '<form method="post" action="' . naab_e($self . '?action=save_settings') . '" autocomplete="off">';
@@ -8659,8 +10565,8 @@ function naab_render_settings($csrf, $nonce, array $settings, array $messages = 
     $html .= '<section class="settings-card"><h2>' . naab_icon('globe') . naab_e(naab_label('settings.general')) . '</h2>';
     $html .= '<p class="card-desc">' . naab_e(naab_label('settings.general_desc')) . '</p>';
     $html .= '<div class="field"><label for="set-timeout">' . naab_e(naab_label('settings.session_timeout')) . '</label>';
-    $html .= '<input id="set-timeout" name="session_idle_timeout" type="number" min="300" max="86400" step="60" value="' . naab_e((string) $settings['session_idle_timeout']) . '">';
-    $html .= '<p class="field-hint">' . naab_e(naab_label('settings.session_timeout_help')) . '</p></div>';
+    $html .= '<input id="set-timeout" name="session_idle_timeout" type="number" min="300" max="86400" step="60" aria-describedby="hint-timeout" value="' . naab_e((string) $settings['session_idle_timeout']) . '">';
+    $html .= '<p class="field-hint" id="hint-timeout">' . naab_e(naab_label('settings.session_timeout_help')) . '</p></div>';
     $html .= '</section>';
 
     $html .= '<section class="settings-card"><h2>' . naab_icon('server') . naab_e(naab_label('settings.diagnostics')) . '</h2>';
@@ -8680,16 +10586,21 @@ function naab_render_settings($csrf, $nonce, array $settings, array $messages = 
     $html .= '<section class="settings-card"><h2>' . naab_icon('lock') . naab_e(naab_label('settings.access')) . '</h2>';
     $html .= '<p class="card-desc">' . naab_e(naab_label('settings.access_desc')) . '</p>';
     $html .= '<div class="field"><label for="set-ips">' . naab_e(naab_label('settings.allowed_ips')) . '</label>';
-    $html .= '<textarea id="set-ips" name="allowed_ips" dir="ltr" spellcheck="false" placeholder="203.0.113.7&#10;10.0.0.0/8">' . naab_e(implode("\n", (array) $settings['allowed_ips'])) . '</textarea>';
-    $html .= '<p class="field-hint">' . naab_e(naab_label('settings.allowed_ips_help')) . '</p></div>';
+    $html .= '<textarea id="set-ips" name="allowed_ips" dir="ltr" spellcheck="false" aria-describedby="hint-ips" placeholder="203.0.113.7&#10;10.0.0.0/8">' . naab_e(implode("\n", (array) $settings['allowed_ips'])) . '</textarea>';
+    $html .= '<p class="field-hint" id="hint-ips">' . naab_e(naab_label('settings.allowed_ips_help')) . '</p></div>';
     $html .= '<div class="field"><label for="set-proxies">' . naab_e(naab_label('settings.trusted_proxies')) . '</label>';
-    $html .= '<textarea id="set-proxies" name="trusted_proxies" dir="ltr" spellcheck="false" placeholder="127.0.0.1">' . naab_e(implode("\n", (array) $settings['trusted_proxies'])) . '</textarea>';
-    $html .= '<p class="field-hint">' . naab_e(naab_label('settings.trusted_proxies_help')) . '</p></div>';
+    $html .= '<textarea id="set-proxies" name="trusted_proxies" dir="ltr" spellcheck="false" aria-describedby="hint-proxies" placeholder="127.0.0.1">' . naab_e(implode("\n", (array) $settings['trusted_proxies'])) . '</textarea>';
+    $html .= '<p class="field-hint" id="hint-proxies">' . naab_e(naab_label('settings.trusted_proxies_help')) . '</p></div>';
     $html .= '<p class="field-hint">' . naab_e(naab_label('settings.current_ip')) . ': <strong>' . naab_e(naab_client_ip() !== '' ? naab_client_ip() : naab_label('ui.unknown')) . '</strong></p>';
     if (!empty($settings['allowed_ips']) && !naab_ip_in_list(naab_client_ip(), (array) $settings['allowed_ips'])) {
         $html .= '<div class="note-box">' . naab_icon('alert') . '<span>' . naab_e(naab_label('settings.ip_lockout_warning')) . '</span></div>';
     }
     $html .= '</section>';
+
+    $html .= '<div class="field"><label for="set-confirm-pw">' . naab_e(naab_label('settings.current_password')) . '</label>';
+    $html .= '<div class="pw-wrap"><input id="set-confirm-pw" name="current_password" type="password" maxlength="1024" autocomplete="current-password" spellcheck="false" aria-describedby="hint-stepup">';
+    $html .= '<button type="button" class="pw-toggle" aria-pressed="false" data-toggle-password="set-confirm-pw" data-label-show="' . naab_e(naab_label('ui.show_password')) . '" data-label-hide="' . naab_e(naab_label('ui.hide_password')) . '">' . naab_e(naab_label('ui.show_password')) . '</button></div>';
+    $html .= '<p class="field-hint" id="hint-stepup">' . naab_e(naab_label('settings.stepup_hint')) . '</p></div>';
 
     $html .= '<div class="settings-actions"><button class="btn btn-primary" type="submit">' . naab_icon('check') . naab_e(naab_label('settings.save')) . '</button></div>';
     $html .= '</form>';
@@ -8701,14 +10612,14 @@ function naab_render_settings($csrf, $nonce, array $settings, array $messages = 
     $html .= '<div class="settings-grid">';
     $html .= '<div class="field"><label for="cur-pw">' . naab_e(naab_label('settings.current_password')) . '</label>';
     $html .= '<div class="pw-wrap"><input id="cur-pw" name="current_password" type="password" required maxlength="1024" autocomplete="current-password" spellcheck="false">';
-    $html .= '<button type="button" class="pw-toggle" data-toggle-password="cur-pw" data-label-show="' . naab_e(naab_label('ui.show_password')) . '" data-label-hide="' . naab_e(naab_label('ui.hide_password')) . '">' . naab_e(naab_label('ui.show_password')) . '</button></div></div>';
+    $html .= '<button type="button" class="pw-toggle" aria-pressed="false" data-toggle-password="cur-pw" data-label-show="' . naab_e(naab_label('ui.show_password')) . '" data-label-hide="' . naab_e(naab_label('ui.hide_password')) . '">' . naab_e(naab_label('ui.show_password')) . '</button></div></div>';
     $html .= '<div class="field"><label for="new-pw">' . naab_e(naab_label('settings.new_password')) . '</label>';
     $html .= '<div class="pw-wrap"><input id="new-pw" name="new_password" type="password" required minlength="12" maxlength="1024" autocomplete="new-password" spellcheck="false">';
-    $html .= '<button type="button" class="pw-toggle" data-toggle-password="new-pw" data-label-show="' . naab_e(naab_label('ui.show_password')) . '" data-label-hide="' . naab_e(naab_label('ui.hide_password')) . '">' . naab_e(naab_label('ui.show_password')) . '</button></div>';
-    $html .= '<div class="strength" data-strength-for="new-pw" data-label-weak="' . naab_e(naab_label('setup.strength_weak')) . '" data-label-fair="' . naab_e(naab_label('setup.strength_fair')) . '" data-label-good="' . naab_e(naab_label('setup.strength_good')) . '" data-label-strong="' . naab_e(naab_label('setup.strength_strong')) . '"><span class="strength-track"><i></i></span><span class="strength-text"></span></div></div>';
+    $html .= '<button type="button" class="pw-toggle" aria-pressed="false" data-toggle-password="new-pw" data-label-show="' . naab_e(naab_label('ui.show_password')) . '" data-label-hide="' . naab_e(naab_label('ui.hide_password')) . '">' . naab_e(naab_label('ui.show_password')) . '</button></div>';
+    $html .= '<div class="strength" data-strength-for="new-pw" data-label-weak="' . naab_e(naab_label('setup.strength_weak')) . '" data-label-fair="' . naab_e(naab_label('setup.strength_fair')) . '" data-label-good="' . naab_e(naab_label('setup.strength_good')) . '" data-label-strong="' . naab_e(naab_label('setup.strength_strong')) . '"><span class="strength-track"><i></i></span><span class="strength-text" aria-live="polite"></span></div></div>';
     $html .= '<div class="field"><label for="new-pw2">' . naab_e(naab_label('setup.confirm_password')) . '</label>';
     $html .= '<div class="pw-wrap"><input id="new-pw2" name="new_password_confirm" type="password" required minlength="12" maxlength="1024" autocomplete="new-password" spellcheck="false">';
-    $html .= '<button type="button" class="pw-toggle" data-toggle-password="new-pw2" data-label-show="' . naab_e(naab_label('ui.show_password')) . '" data-label-hide="' . naab_e(naab_label('ui.hide_password')) . '">' . naab_e(naab_label('ui.show_password')) . '</button></div></div>';
+    $html .= '<button type="button" class="pw-toggle" aria-pressed="false" data-toggle-password="new-pw2" data-label-show="' . naab_e(naab_label('ui.show_password')) . '" data-label-hide="' . naab_e(naab_label('ui.hide_password')) . '">' . naab_e(naab_label('ui.show_password')) . '</button></div></div>';
     $html .= '</div>';
     $html .= '<div class="settings-actions"><button class="btn" type="submit">' . naab_icon('key') . naab_e(naab_label('settings.change_password')) . '</button></div>';
     $html .= '</form></section>';
@@ -8718,7 +10629,8 @@ function naab_render_settings($csrf, $nonce, array $settings, array $messages = 
     $html .= '<dl class="storage-list">';
     $html .= '<dt>' . naab_e(naab_label('settings.storage_path')) . '</dt><dd>' . naab_e((string) NaabStore::dir()) . '</dd>';
     $html .= '<dt>' . naab_e(naab_label('settings.storage_outside')) . '</dt><dd>' . naab_e(NaabStore::isOutsideWebRoot() ? naab_label('ui.yes') : naab_label('ui.no')) . '</dd>';
-    $html .= '<dt>' . naab_e(naab_label('settings.storage_mode')) . '</dt><dd>' . naab_e((string) NaabStore::fileMode(NaabStore::dir())) . '</dd>';
+    $storageMode = NaabStore::fileMode(NaabStore::dir());
+    $html .= '<dt>' . naab_e(naab_label('settings.storage_mode')) . '</dt><dd>' . naab_e($storageMode === null || $storageMode === false ? 'n/a' : (string) $storageMode) . '</dd>';
     $html .= '<dt>' . naab_e(naab_label('settings.storage_backend')) . '</dt><dd>' . naab_e(NaabStore::isTemporary() ? naab_label('settings.storage_temporary') : naab_label('settings.storage_persistent')) . '</dd>';
     $created = NaabStore::createdAt();
     $html .= '<dt>' . naab_e(naab_label('settings.installed_at')) . '</dt><dd>' . naab_e($created ? date('Y-m-d H:i:s', $created) : naab_label('ui.unknown')) . '</dd>';
@@ -8738,7 +10650,7 @@ function naab_render_settings($csrf, $nonce, array $settings, array $messages = 
 function naab_render_storage_error($nonce)
 {
     $content = '<h2>' . naab_e(naab_label('storage.title')) . '</h2>';
-    $content .= '<div class="alert error">' . naab_icon('alert') . '<span>' . naab_e(naab_label('storage.body')) . '</span></div>';
+    $content .= '<div class="alert error" role="alert">' . naab_icon('alert') . '<span>' . naab_e(naab_label('storage.body')) . '</span></div>';
     $content .= '<p class="auth-sub">' . naab_e(naab_label('storage.explain')) . '</p>';
     $content .= '<div class="auth-notes"><ul>';
     $content .= '<li>' . naab_e(naab_label('storage.fix_home')) . '</li>';
@@ -8752,13 +10664,21 @@ function naab_render_storage_error($nonce)
 
 function naab_render_error_page($titleKey, $messageKey, $nonce, $statusCode = 400)
 {
-    $content = '<div class="alert error">' . naab_icon('alert') . '<span>' . naab_e(naab_label($messageKey)) . '</span></div>';
+    if (is_int($statusCode) && $statusCode >= 100 && $statusCode <= 599 && function_exists('http_response_code') && !naab_headers_sent()) {
+        // Callers also set the status explicitly; setting it here too keeps
+        // the parameter honest for any future caller that forgets.
+        @http_response_code($statusCode);
+    }
+    $content = '<div class="alert error" role="alert">' . naab_icon('alert') . '<span>' . naab_e(naab_label($messageKey)) . '</span></div>';
     return naab_render_auth_layout(naab_label($titleKey), $nonce, $content);
 }
 
 function naab_self_url()
 {
     $script = isset($_SERVER['SCRIPT_NAME']) ? str_replace(["\r", "\n", "\0"], '', (string) $_SERVER['SCRIPT_NAME']) : '';
+    // Normalise Windows-style separators so a backslash-led path can never
+    // be interpreted by a browser as a protocol-relative redirect.
+    $script = str_replace('\\', '/', $script);
     if ($script === '' || $script[0] !== '/') {
         $script = '/' . basename(isset($_SERVER['SCRIPT_FILENAME']) ? str_replace(["\r", "\n", "\0"], '', (string) $_SERVER['SCRIPT_FILENAME']) : 'naab-syscheck.php');
     }
@@ -8820,7 +10740,17 @@ function naab_auth_js()
             if (text) { text.textContent = level ? labels[level] : ''; }
         }
         input.addEventListener('input', update);
+        input.addEventListener('change', update);
         update();
+    });
+    // Same confirmation contract as the dashboard script: forms carrying
+    // data-confirm (e.g. settings-page logout) must ask before submitting.
+    all('form[data-confirm]').forEach(function (form) {
+        form.addEventListener('submit', function (event) {
+            if (!window.confirm(form.getAttribute('data-confirm'))) {
+                event.preventDefault();
+            }
+        });
     });
 })();
 JS;
@@ -8833,6 +10763,11 @@ function naab_js()
 (function () {
     'use strict';
     var doc = document;
+    // Defence in depth for the collapse gating: if the inline head script
+    // was blocked but this main script runs, sections must still become
+    // collapsible (their toggles are wired below). Without any JS, the
+    // sections simply stay expanded and readable.
+    doc.documentElement.classList.add('has-js');
     function all(selector, root) {
         return Array.prototype.slice.call((root || doc).querySelectorAll(selector));
     }
@@ -8842,6 +10777,7 @@ function naab_js()
 
     /* ---------------- clipboard ---------------- */
     function legacyCopy(text) {
+        var previouslyFocused = doc.activeElement;
         var area = doc.createElement('textarea');
         area.value = text;
         area.setAttribute('readonly', 'readonly');
@@ -8857,6 +10793,9 @@ function naab_js()
             ok = false;
         }
         doc.body.removeChild(area);
+        if (previouslyFocused && previouslyFocused !== area && doc.contains(previouslyFocused) && previouslyFocused.focus) {
+            previouslyFocused.focus();
+        }
         return ok;
     }
     function legacyPromise(text) {
@@ -8878,28 +10817,52 @@ function naab_js()
     }
     function copyText(text) {
         if (navigator.clipboard && window.isSecureContext) {
+            var pending;
+            try {
+                pending = navigator.clipboard.writeText(text);
+            } catch (e) {
+                pending = Promise.reject(e);
+            }
             // A background tab can leave the clipboard promise pending forever.
-            return withTimeout(navigator.clipboard.writeText(text), 1500).catch(function () {
+            return withTimeout(pending, 1500).catch(function () {
                 return legacyPromise(text);
             });
         }
         return legacyPromise(text);
+    }
+    function makeCheckIcon() {
+        var svg = doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        svg.setAttribute('class', 'icon');
+        svg.setAttribute('viewBox', '0 0 24 24');
+        svg.setAttribute('fill', 'none');
+        svg.setAttribute('stroke', 'currentColor');
+        svg.setAttribute('stroke-width', '2.2');
+        svg.setAttribute('stroke-linecap', 'round');
+        svg.setAttribute('stroke-linejoin', 'round');
+        svg.setAttribute('aria-hidden', 'true');
+        var path = doc.createElementNS('http://www.w3.org/2000/svg', 'path');
+        path.setAttribute('d', 'M20 6L9 17l-5-5');
+        svg.appendChild(path);
+        return svg;
     }
     function flashIcon(button) {
         var prevTimer = Number(button.getAttribute('data-copy-timer') || 0);
         if (prevTimer) {
             window.clearTimeout(prevTimer);
         }
-        var original = button.getAttribute('data-original-html');
-        if (!original) {
-            original = button.innerHTML;
-            button.setAttribute('data-original-html', original);
+        // Keep the original DOM nodes (never serialized HTML) and restore
+        // them afterwards; no innerHTML sink is involved.
+        var originals = button._naabOriginals || null;
+        if (!originals) {
+            originals = Array.prototype.slice.call(button.childNodes);
+            button._naabOriginals = originals;
         }
         button.classList.add('ok');
-        button.innerHTML = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg>';
+        button.textContent = '';
+        button.appendChild(makeCheckIcon());
         var timer = window.setTimeout(function () {
-            button.innerHTML = original;
-            button.removeAttribute('data-original-html');
+            button.textContent = '';
+            originals.forEach(function (node) { button.appendChild(node); });
             button.removeAttribute('data-copy-timer');
             button.classList.remove('ok');
         }, 1400);
@@ -8914,8 +10877,22 @@ function naab_js()
         var text = button.getAttribute('data-copy') || '';
         copyText(text).then(function () {
             flashIcon(button);
+            if (button._naabOrigTitle) {
+                button.title = button._naabOrigTitle;
+            }
+            var feedback = doc.getElementById('copy-feedback');
+            if (feedback) {
+                feedback.textContent = button.getAttribute('data-copied') || 'Copied';
+            }
         }).catch(function () {
+            if (!button._naabOrigTitle) {
+                button._naabOrigTitle = button.title;
+            }
             button.title = button.getAttribute('data-fail') || 'copy failed';
+            var feedback = doc.getElementById('copy-feedback');
+            if (feedback) {
+                feedback.textContent = button.getAttribute('data-fail') || 'copy failed';
+            }
         });
     });
 
@@ -8983,8 +10960,17 @@ function naab_js()
             }
             copyText(buildReportText()).then(function () {
                 restore(copied);
+                var feedback = doc.getElementById('copy-feedback');
+                if (feedback) {
+                    feedback.textContent = copied;
+                }
             }).catch(function () {
-                restore('!');
+                var failed = reportButton.getAttribute('data-failed') || 'Copy failed';
+                restore(failed);
+                var feedback = doc.getElementById('copy-feedback');
+                if (feedback) {
+                    feedback.textContent = failed;
+                }
             });
         });
     }
@@ -9017,6 +11003,7 @@ function naab_js()
             return;
         }
         var allOpen = sections.every(isSectionOpen);
+        sectionsBtn.setAttribute('aria-pressed', allOpen ? 'true' : 'false');
         var label = sectionsBtn.querySelector('span');
         if (label) {
             label.textContent = allOpen
@@ -9030,6 +11017,15 @@ function naab_js()
         if (toggle) {
             toggle.addEventListener('click', function () {
                 setSectionOpen(section, !isSectionOpen(section));
+                if (preFilterOpen !== null) {
+                    // A manual toggle made while filtering must survive the
+                    // filter being cleared, not be overwritten by the
+                    // pre-filter snapshot.
+                    var idx = sections.indexOf(section);
+                    if (idx >= 0 && idx < preFilterOpen.length) {
+                        preFilterOpen[idx] = isSectionOpen(section);
+                    }
+                }
                 syncSectionsButton();
             });
         }
@@ -9041,6 +11037,14 @@ function naab_js()
             sections.forEach(function (section) {
                 setSectionOpen(section, targetOpen);
             });
+            if (preFilterOpen !== null) {
+                // Like manual toggles, an expand/collapse-all made while
+                // filtering must survive the filter being cleared instead
+                // of being silently undone by the snapshot restore.
+                for (var i = 0; i < preFilterOpen.length; i++) {
+                    preFilterOpen[i] = targetOpen;
+                }
+            }
             syncSectionsButton();
         });
         syncSectionsButton();
@@ -9049,6 +11053,7 @@ function naab_js()
     if (window.location.hash && window.location.hash.indexOf('#sec-') === 0) {
         var initialTarget = doc.getElementById(window.location.hash.slice(1));
         if (initialTarget) {
+            initialTarget.hidden = false;
             setSectionOpen(initialTarget, true);
             syncSectionsButton();
         }
@@ -9059,13 +11064,27 @@ function naab_js()
             var id = link.getAttribute('href').slice(1);
             var target = doc.getElementById(id);
             if (target) {
+                // Jumping to a section is an explicit request to see it:
+                // clear any active filter (which may have hidden it) first.
+                if ((search && search.value.trim() !== '') || (issues && issues.checked)) {
+                    if (search) {
+                        search.value = '';
+                    }
+                    if (issues) {
+                        issues.checked = false;
+                    }
+                    applyFilter();
+                }
+                target.hidden = false;
                 setSectionOpen(target, true);
                 syncSectionsButton();
             }
             all('.nav a.active').forEach(function (active) {
                 active.classList.remove('active');
+                active.removeAttribute('aria-current');
             });
             link.classList.add('active');
+            link.setAttribute('aria-current', 'true');
         });
     });
 
@@ -9091,14 +11110,19 @@ function naab_js()
         var anyVisible = false;
         groups.forEach(function (group) {
             var hasRow = group.querySelector('tr.row:not([hidden])');
-            group.hidden = !hasRow;
+            // Only an active filter may hide groups/sections. Clearing the
+            // filter must always make everything visible again.
+            group.hidden = filterActive && !hasRow;
             if (hasRow) {
                 anyVisible = true;
             }
         });
         sections.forEach(function (section, index) {
             var hasRow = section.querySelector('tr.row:not([hidden])');
-            section.hidden = !hasRow;
+            var hasAnyRow = section.querySelector('tr.row');
+            // Row-less sections (e.g. the collector-errors notice) are never
+            // hidden by a filter: there is no row for them to match against.
+            section.hidden = filterActive && hasAnyRow !== null && !hasRow;
             if (filterActive && hasRow) {
                 anyVisible = true;
                 setSectionOpen(section, true);
@@ -9111,7 +11135,9 @@ function naab_js()
         }
         syncSectionsButton();
         if (counter) {
-            counter.textContent = filterActive ? String(visible) : '';
+            counter.textContent = filterActive
+                ? String(visible) + ' ' + (counter.getAttribute('data-results-label') || 'results')
+                : '';
         }
         if (noResults) {
             noResults.hidden = anyVisible || !filterActive;
@@ -9133,19 +11159,35 @@ function naab_js()
     /* ---------------- expand / collapse ---------------- */
     var expandButton = doc.getElementById('expand-all');
     var expanded = false;
+    function syncExpandButton() {
+        if (!expandButton) {
+            return;
+        }
+        var details = all('details.det');
+        expanded = details.length > 0 && details.every(function (detail) { return detail.open; });
+        expandButton.setAttribute('aria-pressed', expanded ? 'true' : 'false');
+        var label = expandButton.querySelector('span');
+        if (label) {
+            label.textContent = expanded
+                ? (expandButton.getAttribute('data-label-collapse') || 'Collapse all')
+                : (expandButton.getAttribute('data-label-expand') || 'Expand all');
+        }
+    }
     if (expandButton) {
+        // Derive the target from the ACTUAL details state, so manual
+        // toggles can never desync the button (first click always works).
         expandButton.addEventListener('click', function () {
-            expanded = !expanded;
-            all('details.det').forEach(function (detail) {
+            var details = all('details.det');
+            expanded = !(details.length > 0 && details.every(function (detail) { return detail.open; }));
+            details.forEach(function (detail) {
                 detail.open = expanded;
             });
-            var label = expandButton.querySelector('span');
-            if (label) {
-                label.textContent = expanded
-                    ? (expandButton.getAttribute('data-label-collapse') || 'Collapse all')
-                    : (expandButton.getAttribute('data-label-expand') || 'Expand all');
-            }
+            syncExpandButton();
         });
+        all('details.det').forEach(function (detail) {
+            detail.addEventListener('toggle', syncExpandButton);
+        });
+        syncExpandButton();
     }
 
     /* ---------------- navigation highlight ---------------- */
@@ -9164,10 +11206,12 @@ function naab_js()
                 }
                 all('.nav a.active').forEach(function (active) {
                     active.classList.remove('active');
+                    active.removeAttribute('aria-current');
                 });
                 var link = links[entry.target.id];
                 if (link) {
                     link.classList.add('active');
+                    link.setAttribute('aria-current', 'true');
                 }
             });
         }, { rootMargin: '-45% 0px -50% 0px', threshold: 0 });
@@ -9184,9 +11228,46 @@ function naab_js()
     });
 
     /* ---------------- print helper ---------------- */
+    var printSnapshot = null;
     window.addEventListener('beforeprint', function () {
-        sections.forEach(function (section) { setSectionOpen(section, true); });
+        if (printSnapshot) {
+            return; // double-fire without afterprint: keep the original snapshot
+        }
+        // Snapshot the dashboard state so printing (which expands
+        // everything) does not permanently change it or desync the
+        // expand/collapse-all button label.
+        printSnapshot = {
+            sectionsOpen: sections.map(isSectionOpen),
+            sectionsHidden: sections.map(function (section) { return section.hidden; }),
+            groupsHidden: groups.map(function (group) { return group.hidden; }),
+            rowsHidden: rows.map(function (row) { return row.hidden; }),
+            detailsOpen: all('details.det').map(function (detail) { return detail.open; }),
+            expanded: expanded
+        };
+        sections.forEach(function (section) {
+            section.hidden = false;
+            setSectionOpen(section, true);
+        });
+        groups.forEach(function (group) { group.hidden = false; });
+        rows.forEach(function (row) { row.hidden = false; });
         all('details.det').forEach(function (detail) { detail.open = true; });
+        syncSectionsButton();
+    });
+    window.addEventListener('afterprint', function () {
+        if (!printSnapshot) {
+            return;
+        }
+        sections.forEach(function (section, index) {
+            section.hidden = printSnapshot.sectionsHidden[index];
+            setSectionOpen(section, printSnapshot.sectionsOpen[index]);
+        });
+        groups.forEach(function (group, index) { group.hidden = printSnapshot.groupsHidden[index]; });
+        rows.forEach(function (row, index) { row.hidden = printSnapshot.rowsHidden[index]; });
+        all('details.det').forEach(function (detail, index) { detail.open = printSnapshot.detailsOpen[index]; });
+        expanded = printSnapshot.expanded;
+        printSnapshot = null;
+        syncExpandButton();
+        syncSectionsButton();
     });
 
     /* ---------------- keyboard shortcut ---------------- */
@@ -9218,7 +11299,7 @@ function naab_error_handler($errno, $errstr, $errfile, $errline)
     }
     $suppressed = E_NOTICE | E_USER_NOTICE | E_WARNING | E_USER_WARNING | E_DEPRECATED | E_USER_DEPRECATED;
     if ($errno & $suppressed) {
-        error_log('NaaB SysCheck runtime: ' . $errstr);
+        naab_log_error('NaaB SysCheck runtime: ' . $errstr);
         return true;
     }
     return false;
@@ -9226,7 +11307,7 @@ function naab_error_handler($errno, $errstr, $errfile, $errline)
 
 function naab_redirect($url)
 {
-    if (!headers_sent()) {
+    if (!naab_headers_sent() && function_exists('header')) {
         header('Location: ' . $url, true, 303);
     }
     exit;
@@ -9262,7 +11343,7 @@ function naab_cli_entry()
             echo 'data directory: ' . $diag['dir'] . PHP_EOL;
             echo 'status: ' . (NaabStore::isInitialized() ? 'initialized' : 'not initialized') . PHP_EOL;
             echo 'outside web root: ' . ($diag['outside_root'] ? 'yes' : 'no') . PHP_EOL;
-            echo 'directory mode: ' . (string) $diag['mode'] . PHP_EOL;
+            echo 'directory mode: ' . ($diag['mode'] !== null ? (string) $diag['mode'] : 'n/a (Windows ACLs are not exposed by PHP)') . PHP_EOL;
             echo 'candidates:' . PHP_EOL;
             foreach ($diag['candidates'] as $candidate) {
                 echo '  ' . $candidate['path'] . '  [' . $candidate['kind'] . ', ' . $candidate['source'] . ']  ' . $candidate['result'] . PHP_EOL;
@@ -9271,12 +11352,17 @@ function naab_cli_entry()
             exit(0);
         }
         if ($arg === '--report') {
-            if (NaabStore::init()) {
-                $GLOBALS['NAAB_CONFIG'] = naab_config_with_settings((array) $GLOBALS['NAAB_SYSCHECK_CONFIG'], NaabStore::settings());
+            try {
+                if (NaabStore::init()) {
+                    $GLOBALS['NAAB_CONFIG'] = naab_config_with_settings((array) $GLOBALS['NAAB_SYSCHECK_CONFIG'], NaabStore::settings());
+                }
+                $report = naab_build_report();
+                $json = json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+            } catch (Throwable $e) {
+                fwrite(STDERR, 'Error: failed to build JSON report' . PHP_EOL);
+                exit(1);
             }
-            $report = naab_build_report();
-            $json = json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
-            if ($json === false) {
+            if (!is_string($json)) {
                 fwrite(STDERR, 'Error: failed to encode JSON report' . PHP_EOL);
                 exit(1);
             }
@@ -9297,13 +11383,21 @@ function naab_dispatch(array $config, $nonce)
     // verified private directory under the system temporary directory is an
     // acceptable last resort (see NaabStore::candidateBases()).
     if (!NaabStore::init()) {
-        error_log('NaaB SysCheck storage unavailable: ' . NaabStore::error());
+        naab_log_error('NaaB SysCheck storage unavailable: ' . NaabStore::error());
+        // Persisted settings are unreachable in this state, so HSTS here
+        // can only use the file-level trusted proxies (already loaded).
+        if (naab_is_https()) {
+            naab_send_hsts_header();
+        }
         http_response_code(500);
         echo naab_render_storage_error($nonce);
         return;
     }
     if (NaabStore::stateExists() && !NaabStore::isInitialized()) {
-        error_log('NaaB SysCheck state rejected: ' . NaabStore::error());
+        naab_log_error('NaaB SysCheck state rejected: ' . NaabStore::error());
+        if (naab_is_https()) {
+            naab_send_hsts_header();
+        }
         http_response_code(500);
         echo naab_render_storage_error($nonce);
         return;
@@ -9314,16 +11408,24 @@ function naab_dispatch(array $config, $nonce)
     $config = naab_config_with_settings((array) $GLOBALS['NAAB_SYSCHECK_CONFIG'], NaabStore::settings());
     $GLOBALS['NAAB_CONFIG'] = $config;
 
-    if (!NaabSession::start($config)) {
-        http_response_code(500);
-        echo naab_render_error_page('ui.access_denied', 'ui.session_error', $nonce, 500);
-        return;
+    // HSTS is decided only now, with persisted trusted proxies applied, so
+    // X-Forwarded-Proto from a Settings-configured proxy is honoured.
+    if (naab_is_https()) {
+        naab_send_hsts_header();
     }
 
+    // The IP allowlist gate runs before any session is created: a denied
+    // client receives no session cookie and consumes no session storage.
     $allowedIps = (array) $config['allowed_ips'];
     if ($allowedIps && !naab_ip_in_list(naab_client_ip(), $allowedIps)) {
         http_response_code(403);
         echo naab_render_error_page('ui.access_denied', 'ui.ip_denied', $nonce, 403);
+        return;
+    }
+
+    if (!NaabSession::start($config)) {
+        http_response_code(500);
+        echo naab_render_error_page('ui.access_denied', 'ui.session_error', $nonce, 500);
         return;
     }
 
@@ -9472,7 +11574,7 @@ function naab_handle_setup($nonce)
         echo naab_render_setup(naab_csrf_token(), $nonce, 'setup.err_length');
         return;
     }
-    $length = function_exists('mb_strlen') ? mb_strlen($password, 'UTF-8') : strlen($password);
+    $length = naab_text_length($password);
     if ($length < 12 || strlen($password) > 1024) {
         $throttle->registerFailure();
         echo naab_render_setup(naab_csrf_token(), $nonce, 'setup.err_length');
@@ -9497,7 +11599,12 @@ function naab_handle_setup($nonce)
     }
 
     $throttle->clear();
-    @session_regenerate_id(true);
+    if (!naab_session_regenerate()) {
+        // The installation exists; send the visitor to login on a fresh
+        // session instead of continuing on the pre-setup session ID.
+        $_SESSION = [];
+        naab_redirect(naab_self_url());
+    }
     $_SESSION['naab_auth'] = true;
     $_SESSION['naab_auth_version'] = NaabStore::authVersion();
     $_SESSION['naab_last'] = time();
@@ -9523,12 +11630,35 @@ function naab_handle_login(array $config, $nonce)
 
     $password = naab_post('password');
     if (!is_string($password) || $password === '') {
+        $throttle->registerFailure();
+        $lockSeconds = $throttle->remainingLockSeconds();
+        if ($lockSeconds > 0) {
+            http_response_code(429);
+            header('Retry-After: ' . $lockSeconds);
+            echo naab_render_login(naab_csrf_token(), $nonce, null, $lockSeconds);
+            return;
+        }
         echo naab_render_login(naab_csrf_token(), $nonce, 'ui.login_missing');
         return;
     }
 
+    // Count the attempt atomically before the expensive verification so
+    // parallel requests cannot all slip past the lock check together. The
+    // reservation itself decides: a burst member beyond the budget (or
+    // arriving while already locked) is refused without verification.
+    $reservedFails = $throttle->reserveAttempt();
+    if ($throttle->reserveAttemptExhausted()) {
+        $lockSeconds = $throttle->remainingLockSeconds();
+        if ($lockSeconds <= 0) {
+            $lockSeconds = (int) $config['login_lockout_seconds'];
+        }
+        http_response_code(429);
+        header('Retry-After: ' . $lockSeconds);
+        echo naab_render_login(naab_csrf_token(), $nonce, null, $lockSeconds);
+        return;
+    }
     if (!NaabAuth::login($password)) {
-        $throttle->registerFailure();
+        $throttle->penaltyDelay($reservedFails);
         $lockSeconds = $throttle->remainingLockSeconds();
         if ($lockSeconds > 0) {
             http_response_code(429);
@@ -9552,7 +11682,7 @@ function naab_handle_settings($nonce)
     }
     $input = isset($_POST['settings']) && is_array($_POST['settings']) ? $_POST['settings'] : $_POST;
     $base = naab_settings_view((array) $GLOBALS['NAAB_CONFIG']);
-    $timeoutStr = isset($input['session_idle_timeout']) ? trim((string) $input['session_idle_timeout']) : '';
+    $timeoutStr = trim(naab_input_string($input, 'session_idle_timeout'));
     $rawTimeout = ctype_digit($timeoutStr) ? (int) $timeoutStr : 0;
     $messages = [];
     if ($rawTimeout < 300 || $rawTimeout > 86400) {
@@ -9569,6 +11699,59 @@ function naab_handle_settings($nonce)
     }
 
     $stored = naab_settings_view($settings);
+    // Step-up authentication: widening network trust or enabling probes /
+    // full-path display must not be possible from a bare hijacked session.
+    $sensitiveChange = (!empty($stored['command_probes']) && empty($base['command_probes']))
+        || (!empty($stored['show_sensitive_paths']) && empty($base['show_sensitive_paths']))
+        || array_values($stored['allowed_ips']) !== array_values((array) $base['allowed_ips'])
+        || array_values($stored['trusted_proxies']) !== array_values((array) $base['trusted_proxies']);
+    if ($sensitiveChange) {
+        $currentPw = naab_post('current_password');
+        if (!is_string($currentPw) || $currentPw === '') {
+            $messages[] = ['type' => 'error', 'text' => 'settings.err_reauth'];
+            echo naab_render_settings(naab_csrf_token(), $nonce, $stored, $messages);
+            return;
+        }
+        $throttle = new NaabThrottle(
+            NaabStore::installId(),
+            (int) naab_config('login_max_attempts', 5),
+            (int) naab_config('login_lockout_seconds', 300)
+        );
+        if ($throttle->remainingLockSeconds() > 0) {
+            http_response_code(429);
+            header('Retry-After: ' . $throttle->remainingLockSeconds());
+            $messages[] = ['type' => 'error', 'text' => 'settings.err_locked'];
+            echo naab_render_settings(naab_csrf_token(), $nonce, $stored, $messages);
+            return;
+        }
+        $reservedFails = $throttle->reserveAttempt();
+        if ($throttle->reserveAttemptExhausted()) {
+            $lockSeconds = $throttle->remainingLockSeconds();
+            http_response_code(429);
+            header('Retry-After: ' . ($lockSeconds > 0 ? $lockSeconds : (int) naab_config('login_lockout_seconds', 300)));
+            $messages[] = ['type' => 'error', 'text' => 'settings.err_locked'];
+            echo naab_render_settings(naab_csrf_token(), $nonce, $stored, $messages);
+            return;
+        }
+        $pwHash = NaabStore::passwordHash();
+        if (!is_string($pwHash) || strlen($currentPw) > 4096 || !password_verify($currentPw, $pwHash)) {
+            $throttle->penaltyDelay($reservedFails);
+            $messages[] = ['type' => 'error', 'text' => $throttle->remainingLockSeconds() > 0 ? 'settings.err_locked' : 'settings.err_reauth'];
+            echo naab_render_settings(naab_csrf_token(), $nonce, $stored, $messages);
+            return;
+        }
+        $throttle->clear();
+    }
+    // Never persist a configuration that would lock this client out on the
+    // next request (the allowlist gate runs before the Settings page).
+    if ($stored['allowed_ips']) {
+        $proposedIp = naab_client_ip_from_list($stored['trusted_proxies']);
+        if (!naab_ip_in_list($proposedIp, $stored['allowed_ips'])) {
+            $messages[] = ['type' => 'error', 'text' => 'settings.err_lockout'];
+            echo naab_render_settings(naab_csrf_token(), $nonce, $stored, $messages);
+            return;
+        }
+    }
     if (!NaabStore::updateSettings($stored)) {
         $messages[] = ['type' => 'error', 'text' => 'settings.err_save'];
         echo naab_render_settings(naab_csrf_token(), $nonce, $stored, $messages);
@@ -9591,13 +11774,52 @@ function naab_handle_change_password($nonce)
     $settings = naab_settings_view((array) $GLOBALS['NAAB_CONFIG']);
     $messages = [];
 
-    $length = is_string($new) ? (function_exists('mb_strlen') ? mb_strlen($new, 'UTF-8') : strlen($new)) : 0;
+    // The current-password verification is a guessing oracle for anyone
+    // holding a session; throttle it exactly like login.
+    $throttle = new NaabThrottle(
+        NaabStore::installId(),
+        (int) naab_config('login_max_attempts', 5),
+        (int) naab_config('login_lockout_seconds', 300)
+    );
+    if ($throttle->remainingLockSeconds() > 0) {
+        http_response_code(429);
+        header('Retry-After: ' . $throttle->remainingLockSeconds());
+        $messages[] = ['type' => 'error', 'text' => 'settings.err_locked'];
+        echo naab_render_settings(naab_csrf_token(), $nonce, $settings, $messages);
+        return;
+    }
+
+    $length = is_string($new) ? naab_text_length($new) : 0;
     if (!is_string($new) || $length < 12 || strlen((string) $new) > 1024) {
         $messages[] = ['type' => 'error', 'text' => 'settings.err_password_length'];
     } elseif (!is_string($confirm) || !hash_equals($new, $confirm)) {
         $messages[] = ['type' => 'error', 'text' => 'settings.err_password_mismatch'];
-    } elseif (!NaabAuth::changePassword((string) $current, $new)) {
-        $messages[] = ['type' => 'error', 'text' => 'settings.err_current'];
+    } else {
+        $reservedFails = $throttle->reserveAttempt();
+        if ($throttle->reserveAttemptExhausted()) {
+            $lockSeconds = $throttle->remainingLockSeconds();
+            http_response_code(429);
+            header('Retry-After: ' . ($lockSeconds > 0 ? $lockSeconds : (int) naab_config('login_lockout_seconds', 300)));
+            $messages[] = ['type' => 'error', 'text' => 'settings.err_locked'];
+        } else {
+            $changeResult = NaabAuth::changePasswordDetailed(is_string($current) ? $current : '', $new);
+            if ($changeResult === 'saved_session_failed') {
+                // The password already changed; only the session upgrade
+                // failed. Never report this as a wrong current password.
+                $throttle->clear();
+                echo naab_render_login(naab_csrf_token(), $nonce, 'settings.err_password_changed_relogin');
+                return;
+            }
+            if ($changeResult !== 'ok') {
+                $throttle->penaltyDelay($reservedFails);
+                $errorKey = $changeResult === 'save_failed'
+                    ? 'settings.err_save'
+                    : ($throttle->remainingLockSeconds() > 0 ? 'settings.err_locked' : 'settings.err_current');
+                $messages[] = ['type' => 'error', 'text' => $errorKey];
+            } else {
+                $throttle->clear();
+            }
+        }
     }
 
     if ($messages) {
@@ -9633,6 +11855,17 @@ function naab_handle_export($nonce)
     echo $json;
 }
 
+/** Functions the tool cannot operate without at all (fail closed, plainly). */
+function naab_prerequisites_missing()
+{
+    foreach (['json_encode', 'json_decode', 'password_hash', 'password_verify', 'password_get_info', 'random_bytes', 'hash', 'hash_equals'] as $fn) {
+        if (!function_exists($fn)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 function naab_bootstrap(array $rawConfig)
 {
     if (defined('NAAB_SYSCHECK_NO_BOOT') && NAAB_SYSCHECK_NO_BOOT) {
@@ -9640,32 +11873,66 @@ function naab_bootstrap(array $rawConfig)
         return;
     }
 
+    if (naab_prerequisites_missing()) {
+        $message = 'NaaB SysCheck requires PHP functions that are disabled by this server configuration (json, password hashing, random_bytes).';
+        if (PHP_SAPI === 'cli') {
+            fwrite(STDERR, 'Error: ' . $message . PHP_EOL);
+        } else {
+            if (function_exists('http_response_code')) {
+                @http_response_code(500);
+            }
+            if (function_exists('header')) {
+                @header('Content-Type: text/plain; charset=utf-8');
+                @header('X-Content-Type-Options: nosniff');
+                if (naab_is_https()) {
+                    naab_send_hsts_header();
+                }
+            }
+            echo $message;
+        }
+        exit(1);
+    }
+
     $config = naab_config_load($rawConfig);
     $GLOBALS['NAAB_CONFIG'] = $config;
 
     if (PHP_SAPI === 'cli') {
-        naab_cli_entry();
+        try {
+            naab_cli_entry();
+        } catch (Throwable $e) {
+            fwrite(STDERR, 'Error: NaaB SysCheck failed (' . $e->getMessage() . ')' . PHP_EOL);
+            exit(1);
+        }
         return;
     }
 
-    $nonce = naab_nonce();
-    naab_send_security_headers($nonce, naab_is_https());
-    ob_start();
-    set_error_handler('naab_error_handler');
+    $nonce = '';
     try {
+        $nonce = naab_nonce();
+        // HSTS is deferred (null): HTTPS detection must first apply the
+        // persisted trusted proxies, which happens in naab_dispatch().
+        naab_send_security_headers($nonce, null);
+        if (function_exists('ob_start')) {
+            ob_start();
+        }
+        if (function_exists('set_error_handler')) {
+            set_error_handler('naab_error_handler');
+        }
         naab_dispatch($config, $nonce);
     } catch (Throwable $e) {
-        error_log('NaaB SysCheck failure: ' . $e->getMessage());
-        if (ob_get_level() > 0) {
+        naab_log_error('NaaB SysCheck failure: ' . $e->getMessage());
+        if (function_exists('ob_get_level') && ob_get_level() > 0 && function_exists('ob_clean')) {
             ob_clean();
         }
-        if (!headers_sent()) {
-            http_response_code(500);
+        if (!naab_headers_sent() && function_exists('http_response_code')) {
+            @http_response_code(500);
         }
         echo naab_render_error_page('ui.access_denied', 'ui.session_error', $nonce, 500);
     }
-    restore_error_handler();
-    if (ob_get_level() > 0) {
+    if (function_exists('restore_error_handler')) {
+        restore_error_handler();
+    }
+    if (function_exists('ob_get_level') && ob_get_level() > 0 && function_exists('ob_end_flush')) {
         ob_end_flush();
     }
 }

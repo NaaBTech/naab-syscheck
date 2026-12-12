@@ -18,4 +18,4 @@ jobs:
     permissions:
       contents: write
       pull-requests: read
-    uses: NaaBTech/.github/.github/workflows/reusable-release-drafter.yml@8e17d76864da17c8aab885d95f6cd80323c03a1e  # main
+    uses: NaaBTech/.github/.github/workflows/reusable-release-drafter.yml@2381438b07529a8c68bff8e1c5f89acc551a493b  # main

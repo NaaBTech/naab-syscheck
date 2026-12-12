@@ -15,14 +15,14 @@
 function naab_lifecycle_registry()
 {
     return [
-        'as_of' => '2026-11-29',
+        'as_of' => '2026-12-10',
         'products' => [
             'php' => [
                 'source' => 'https://www.php.net/supported-versions.php',
                 'label'  => 'PHP',
                 'branches' => [
                     '5.6' => ['active_end' => '2017-12-31', 'eol' => '2018-12-31'],
-                    '7.0' => ['active_end' => '2018-12-03', 'eol' => '2019-01-10'],
+                    '7.0' => ['active_end' => '2017-12-03', 'eol' => '2019-01-10'],
                     '7.1' => ['active_end' => '2018-12-01', 'eol' => '2019-12-01'],
                     '7.2' => ['active_end' => '2019-11-30', 'eol' => '2020-11-30'],
                     '7.3' => ['active_end' => '2020-12-06', 'eol' => '2021-12-06'],
@@ -33,21 +33,24 @@ function naab_lifecycle_registry()
                     '8.3' => ['active_end' => '2025-12-31', 'eol' => '2027-12-31'],
                     '8.4' => ['active_end' => '2026-12-31', 'eol' => '2028-12-31'],
                     '8.5' => ['active_end' => '2027-12-31', 'eol' => '2029-12-31'],
+                    '8.6' => ['active_end' => '2028-12-31', 'eol' => '2030-12-31'],
                 ],
             ],
             'python' => [
                 'source' => 'https://devguide.python.org/versions/',
                 'label'  => 'Python',
                 'branches' => [
+                    '2.7'  => ['active_end' => '2020-04-01', 'eol' => '2020-04-01'],
                     '3.6'  => ['active_end' => '2021-12-23', 'eol' => '2021-12-23'],
                     '3.7'  => ['active_end' => '2023-06-27', 'eol' => '2023-06-27'],
                     '3.8'  => ['active_end' => '2024-10-07', 'eol' => '2024-10-07'],
                     '3.9'  => ['active_end' => '2025-10-31', 'eol' => '2025-10-31'],
-                    '3.10' => ['active_end' => '2026-10-04', 'eol' => '2026-10-04'],
+                    '3.10' => ['active_end' => '2026-10-01', 'eol' => '2026-10-01'],
                     '3.11' => ['active_end' => '2027-10-31', 'eol' => '2027-10-31'],
                     '3.12' => ['active_end' => '2028-10-31', 'eol' => '2028-10-31'],
                     '3.13' => ['active_end' => '2029-10-31', 'eol' => '2029-10-31'],
                     '3.14' => ['active_end' => '2030-10-31', 'eol' => '2030-10-31'],
+                    '3.15' => ['active_end' => '2031-10-31', 'eol' => '2031-10-31'],
                 ],
             ],
             'node' => [
@@ -58,9 +61,14 @@ function naab_lifecycle_registry()
                     '14' => ['active_end' => '2021-04-30', 'eol' => '2023-04-30'],
                     '16' => ['active_end' => '2022-04-30', 'eol' => '2023-09-11'],
                     '18' => ['active_end' => '2023-10-18', 'eol' => '2025-04-30'],
+                    '19' => ['active_end' => '2023-04-01', 'eol' => '2023-06-01'],
                     '20' => ['active_end' => '2024-10-22', 'eol' => '2026-04-30'],
+                    '21' => ['active_end' => '2024-04-01', 'eol' => '2024-06-01'],
                     '22' => ['active_end' => '2025-10-21', 'eol' => '2027-04-30'],
+                    '23' => ['active_end' => '2025-04-01', 'eol' => '2025-06-01'],
                     '24' => ['active_end' => '2026-10-20', 'eol' => '2028-04-30'],
+                    '25' => ['active_end' => '2026-04-01', 'eol' => '2026-06-01'],
+                    '26' => ['active_end' => '2027-10-20', 'eol' => '2029-04-30'],
                 ],
             ],
         ],
@@ -74,9 +82,9 @@ function naab_lifecycle_branch($product, $version)
         return null;
     }
     if ($product === 'node') {
-        return preg_match('/^(\d+)/', $version, $m) ? $m[1] : null;
+        return preg_match('/^v?(\d+)/', $version, $m) ? $m[1] : null;
     }
-    return preg_match('/^(\d+\.\d+)/', $version, $m) ? $m[1] : null;
+    return preg_match('/^v?(\d+\.\d+)/', $version, $m) ? $m[1] : null;
 }
 
 /**

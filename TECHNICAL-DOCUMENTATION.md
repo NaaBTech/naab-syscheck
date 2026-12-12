@@ -29,8 +29,8 @@ Development sources live in `src/` as PHP bodies (no opening `<?php` tag).
 | --- | --- |
 | `00_header.php` | File header, inline documentation, the single-file contract |
 | `01_config.php` | Default configuration array — **no password hash or secret** |
-| `02_storage.php` | `NaabStore`: private directory resolution, state validation, atomic persistence |
 | `02_core.php` | Status model, configuration merge, formatting, redaction, file/command helpers, sessions, CSRF, headers, throttling, `NaabAuth` |
+| `02_storage.php` | `NaabStore`: private directory resolution, state validation, atomic persistence |
 | `03_collectors_system.php` | OS/container/virtualization, hardware, memory, storage, network collectors |
 | `03_i18n.php` | Embedded English UI labels and diagnostic descriptions |
 | `03_lifecycle.php` | Offline, date-stamped upstream lifecycle registry for PHP, Python and Node.js |
@@ -152,6 +152,15 @@ Candidates, in order (`persistent` unless noted):
 user: it returns the owner of the script file, which is usually `root` even
 when PHP-FPM serves the request as an unprivileged pool user.
 
+In a web SAPI the store requires a real `DOCUMENT_ROOT`; without one it fails
+closed (`document_root_unavailable`) rather than treating the script directory
+as the document root, which could misclassify a nested script's parent as
+outside the web root. The script-directory proxy is used only for trusted CLI
+diagnostics, and as an exclusion root (never as an allowance) otherwise. If a
+higher-priority candidate that already holds state fails preparation, a
+lower-priority backend without state is refused (`backend_changed`) instead of
+resurrecting first-run setup.
+
 For each existing, writable candidate directory, the store builds
 `<base>/.naab-syscheck`. Checks performed before use:
 
@@ -271,11 +280,30 @@ reset authentication.
 
 ### 5.5 Throttle files
 
-`NaabThrottle` stores failures in `<install-dir>/.throttle-<hash>.json`, keyed by
-installation ID/seed and client IP. The file is limited to 2 KB on read and
-written under `LOCK_EX`. A session counter is kept as a fallback if storage is
-momentarily unavailable. Files are mode `0600` and removed on a successful
-login/setup.
+`NaabThrottle` stores failures in `<install-dir>/.throttle-<hash>.json` files,
+keyed by installation seed plus a normalised client key: IPv4 is exact,
+IPv4-mapped IPv6 becomes its IPv4 form, and IPv6 collapses to its `/64`, so
+address rotation inside one allocation cannot reset the budget. A second,
+install-wide bucket with a higher threshold (40 failures, or 8× the per-address
+limit) applies across all addresses, and is also the bucket used when no valid
+client IP can be determined. Each file is limited to 2 KB on read and written
+under `LOCK_EX`; expired per-address files are pruned opportunistically. A
+session counter mirrors the primary bucket as a fallback if storage is
+momentarily unavailable, bound to its seed+client identity so counters can
+never leak across IPs or seeds through a shared browser session. Files are
+mode `0600`; a successful login/setup/password change resets only the
+per-client bucket under its lock (the install-wide bucket is left to decay
+naturally), and pruning unlinks already-zero expired files under their lock
+while never touching a bucket whose `until` is still in the future. When a
+bucket lock cannot be acquired at all, attempts fail closed (429 without
+verification) rather than trusting the session mirror. Login,
+password-change and settings step-up
+attempts are counted atomically (`reserveAttempt()`) before password
+verification, and each handler then checks `reserveAttemptExhausted()`:
+a burst member that lands beyond the budget — or arrives while the bucket
+is already locked — is refused with `429` without any verification, so a
+parallel batch cannot exceed the attempt budget. Extra burst attempts do
+not extend the lockout.
 
 ---
 
@@ -315,9 +343,12 @@ private installation directory and repeating setup.
 `NaabSession::start()`:
 
 - refuses if sessions are unavailable or headers were already sent;
-- cookie name `NAABSYSCHECK`;
-- `HttpOnly`, `SameSite=Lax`, `Secure` when HTTPS is detected, path `/`, no
-  persistent lifetime;
+- cookie name `NAAB` + first 10 hex chars of the install key (per-install,
+  so two copies in the same directory never share a session cookie;
+  cookies issued under the previous fixed name are ignored, causing one
+  re-login after upgrade);
+- `HttpOnly`, `SameSite=Lax`, `Secure` when HTTPS is detected, path scoped to
+  the script directory (falling back to `/`), no persistent lifetime;
 - `session.use_strict_mode=1`, `use_only_cookies=1`, `use_trans_sid=0`;
 - on PHP before 8.4, `sid_length=48`, `sid_bits_per_character=6`; PHP 8.4+
   deprecates changing these and already uses a 32-character hexadecimal ID, so
@@ -329,15 +360,26 @@ private installation directory and repeating setup.
 
 `NaabAuth::isAuthenticated()` checks the session flag, compares the session's
 `auth_version` with the state file (so a password change signs out other
-sessions), and enforces the idle timeout. On expiry it resets session data but
-keeps a valid session and a fresh CSRF token so the login form still works.
+sessions), and enforces the idle timeout plus a 24-hour absolute lifetime that
+activity cannot extend. On expiry it resets session data but keeps a valid
+session and a fresh CSRF token so the login form still works. Session-ID
+regeneration failures at login/setup/password-change abort the transition
+instead of continuing on the pre-authentication ID.
 
 ### 6.4 Password change
 
 The Settings page requires the current password, a new password of at least 12
-characters, and confirmation. On success the hash is replaced and `auth_version`
-is regenerated. The current session is updated to the new version; all other
-sessions fail their next authentication check.
+characters, and confirmation. Current-password verification is throttled with
+the same bucket and lockout as login (429 + `Retry-After` while locked), because
+an authenticated session alone must not become a guessing oracle. On success
+the hash is replaced and `auth_version` is regenerated. The current session is
+updated to the new version; all other sessions fail their next authentication
+check. Saving Settings also simulates client-IP resolution under the proposed
+trusted-proxy list and refuses a configuration that would lock out the current
+client; `/0` trusted-proxy entries are rejected. Enabling command probes or
+full-path display, or changing the allowlist/trusted proxies, additionally
+requires step-up re-authentication with the current password (same throttle
+bucket as login).
 
 ---
 
@@ -368,6 +410,8 @@ sessions fail their next authentication check.
 - `X-Robots-Tag: noindex, nofollow, noarchive`
 - `Cache-Control: no-store, no-cache, must-revalidate, private, max-age=0`
 - `Pragma: no-cache`, `Expires: 0`
+- on HTTPS responses only: `Strict-Transport-Security: max-age=31536000`
+  (host-scoped; no `includeSubDomains`, no preload)
 - a nonce-based CSP:
 
 ```text
@@ -378,8 +422,7 @@ style-src 'nonce-…'; script-src 'nonce-…'
 
 All CSS and JavaScript are inline but nonce-authorized. There are no inline event
 handlers or `style` attributes. No external fonts, images, scripts or requests.
-NaaB SysCheck does not emit HSTS; that is a domain-level decision for the web
-server.
+Stricter domain-wide HSTS remains a web-server/CDN decision.
 
 ---
 
@@ -408,7 +451,6 @@ item = [
   'source' => '/proc/meminfo',
   'rec' => 'rec.php_eol|2026-12-31',
   'details' => [ ['label' => 'details.path', 'value' => '...'] ],
-  'unit' => null,
   'available' => true,
   'progress' => 78.7,                 // optional 0–100 bar
   'cells' => null,                    // table groups only
@@ -439,11 +481,15 @@ PHP-configuration/security INI rows, and writable application paths
 (Permissions primary; Security references).
 
 States are `good`, `warning`, `critical`, `info`, `unknown`. Unavailable data is
-always `unknown`; `info` is used for neutral facts. `availability` preserves the
-difference between `available`, `unknown`, `not_available`, `not_configured`,
-`not_supported`, `not_detected`, `disabled`, `restricted`, `permission_denied`,
-`not_applicable` and `not_observable`, so “not configured” is not reported as
-“unknown” and a policy-disabled probe is not reported as a missing feature.
+always `unknown`; `info` is used for neutral facts. `availability` is one of
+`available`, `unknown`, `not_available`, `not_configured`, `not_supported`,
+`not_detected`, `detected`, `disabled`, `restricted`, `not_observable`,
+`installed`, `not_installed` and `name_only`, so “not configured” is not
+reported as “unknown” and a policy-disabled probe is not reported as a
+missing feature. Item `label` values are translation keys except for dynamic
+entities (extension, interface, directive, driver and environment/server
+variable names), which are literal display names; INI groups additionally
+carry `"type": "ini"` and the Overview section alone carries `metrics`.
 
 `naab_summarize_sections()` counts **each primary item exactly once**; it
 ignores `metrics`, `columns`, notes, display-only copies and references. Overview
@@ -454,7 +500,9 @@ ID, `unique_findings` counts distinct warning/critical checks,
 `emitted_total = total + referenced_items`. The invariant
 `good + warning + critical + unknown + info = total` is tested against the
 serialized JSON, and a separate test asserts that every `reference` target
-exists with the identical status. There is no synthetic health score.
+exists with the identical status. References whose target section degraded
+are promoted to primary items at assembly time, so a dangling reference can
+never be serialized. There is no synthetic health score.
 
 ---
 
@@ -473,8 +521,8 @@ still renders. Collectors are read-only.
 | Network | `$_SERVER` allow-list, trusted-proxy resolution, `net_get_interfaces()`, `sys/class/net` (bounded 20), `/etc/resolv.conf` (≤5), cURL/OpenSSL | Interface names and addresses when readable; loopback marked; no scanning |
 | Web | `SERVER_SOFTWARE`, SAPI mapping, `headers_list()`, `apache_get_modules/version`, MPM module filenames | Header absence is reported as inconclusive |
 | PHP runtime | `phpversion`, `zend_version`, `php_ini_*`, `ini_get`, `getrusage`, `memory_*`, Zend constants | `phpinfo()` is never used |
-| Extensions | `get_loaded_extensions(false/true)`, `phpversion($ext)`, `get_extension_funcs`, library constants/classes | One canonical module identity; justified aliases (for example ionCube) merge with every detected name preserved; `version`, `version_kind` and raw API counts stay separate; a loaded module without a version is `available`, never Not Available |
-| PHP config | `ini_get_all(null, true)` with per-directive fallback | A directive-aware unit registry (bytes, KB, MB, seconds, minutes, milliseconds, count, percent, boolean, enum, string, bitmask); 52 directives in six groups; master/local preserved; effective value kept distinct from a non-empty configured value; runtime overrides flagged; absent directives marked Not supported |
+| Extensions | `get_loaded_extensions(false/true)`, `phpversion($ext)`, `get_extension_funcs`, library constants and PDO driver identifiers | One canonical module identity; justified aliases (for example ionCube) merge with every detected name preserved; `version`, `version_kind` and raw API counts stay separate; a loaded module without a version is `available`, never Not Available |
+| PHP config | `ini_get_all(null, true)` with per-directive fallback | A directive-aware unit registry (bytes, MB, seconds, count, percent, boolean, enum, string, bitmask); 54 directives in six groups; master/local preserved; effective value kept distinct from a non-empty configured value; runtime overrides detected semantically; absent directives marked Not supported |
 | Database | extension checks, `PDO::getAvailableDrivers`, client library getters | No connection attempts; service state is explicitly `Connection not tested` |
 | Software | fixed binary path allow-list; optional `proc_open` version probes; product-specific banner parsers | Detection, executable discovery, execution and version extraction are separate; the current server's `SERVER_SOFTWARE` value is `request_metadata`, not a command result |
 | Cache | `opcache_get_status(false)`, `opcache_get_configuration`, APCu ini, `realpath_cache_*` | No cached script list exposed |
@@ -483,8 +531,9 @@ still renders. Collectors are read-only.
 | Time | `time`, `date`, `/etc/timezone`, `/etc/localtime`, `chronyc tracking` when permitted, systemd-timesyncd marker, clocksource | Provider-aware: Chrony is queried separately from systemd-timesyncd, and an absent systemd marker is not treated as proof of unsynchronized time |
 | Advanced | scanned INI files, allow-listed env/`$_SERVER` vars, `posix_getrlimit`, selected constants | Values redacted/masked |
 
-Bounds: file reads ≤64 KB except `/proc/cpuinfo` and `/proc/mounts`; directory
-listings ≤200; network interfaces ≤20; command output ≤4 KB and ≤800 ms.
+Bounds: file reads ≤64 KB except `/proc/cpuinfo` and `/proc/mounts` (128 KB
+and 512 KB respectively); directory listings ≤200 by default (the Apache MPM
+probe allows ≤500); network interfaces ≤20; command output ≤4 KB and ≤800 ms.
 
 ---
 
@@ -626,12 +675,16 @@ cookies, authorization headers or private keys.
 
 The code targets PHP 7.4+ and avoids syntax newer than 7.4 (no `match`, enums,
 readonly properties, constructor promotion, nullsafe operator, union types,
-attributes, `str_contains`, `array_is_list`). It uses APIs available in 7.3/7.4,
-including the array form of `session_set_cookie_params()` (with a legacy branch),
+attributes, `str_contains`, `array_is_list`). Core APIs used are available in
+7.3/7.4, including the array form of `session_set_cookie_params()`,
 `JSON_INVALID_UTF8_SUBSTITUTE` (7.2), `password_get_info()` (5.5) and
-`random_bytes()` (7.0).
+`random_bytes()` (7.0). The only newer APIs are used behind
+`function_exists` guards with fallbacks (`net_get_interfaces()` and
+`fsync()`, both 8.1), and `mb_strtolower()` is additionally guarded for
+builds compiled without mbstring (with a `strtolower()` fallback), so no
+PHP 8-only function is required.
 
-No PHP 8-only function is required. `mbstring`, `posix`, `curl`, `openssl`,
+`mbstring`, `posix`, `curl`, `openssl`,
 `sockets`, `opcache` and `intl` are optional; each degrades to unknown or a
 fallback. `json` is required by the report/export design and is bundled in every
 supported PHP build in practice.
@@ -642,9 +695,17 @@ Reproducible local checks included in the repository:
 
 - `php build.php && php -l naab-syscheck.php`
 - `php tools/check.php` — verifies report build, all labels, HTML pages, brand assets and default collapsed section state
-- `php tests/report-regression.php` — verifies schema v2 invariants, units, lifecycle, redaction, path masking, UI layout and collector edge cases
+- `php tests/report-regression.php` — verifies schema v2 invariants, units, lifecycle, redaction, path masking, UI layout and collector edge cases; also fails when the built file is stale relative to `src/`
+- `php tests/storage-regression.php` — pinned storage creation/fail-closed behaviour, inside-web-root and symlink rejection, cross-process setup/verify, and the throttle reservation gate for parallel bursts
 - `bash tools/cli-report-check.sh` — CLI `--storage` and `--report` validated against `tests/report-invariant.php`
 - `bash tools/http-test.sh` — HTTP/security end-to-end suite against a local `php -S` instance
+- `bash tools/fpm-storage-test.sh` — real PHP-FPM + Nginx storage behaviour in an Alpine chroot (Linux root only; manual via the `workflow_dispatch`-only CI job, not in the per-push matrix)
+
+CI additionally rebuilds the single file and fails on any drift from the
+committed copy (`git diff --exit-code`), runs the suite on PHP
+7.4/8.1/8.2/8.3/8.4/8.5 on Ubuntu plus PHP 8.3 on Windows, and runs the HTTP
+suite against an ephemeral local server on PHP 7.4 and 8.3; the regression
+suite also pins the README size/SHA-256 to the built file.
 
 AlmaLinux, Ubuntu LTS, Debian stable, LiteSpeed, IIS, Caddy, live
 Docker/Podman/LXC/Kubernetes environments, production TLS certificates/CDN and

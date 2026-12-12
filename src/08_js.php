@@ -50,7 +50,17 @@ function naab_auth_js()
             if (text) { text.textContent = level ? labels[level] : ''; }
         }
         input.addEventListener('input', update);
+        input.addEventListener('change', update);
         update();
+    });
+    // Same confirmation contract as the dashboard script: forms carrying
+    // data-confirm (e.g. settings-page logout) must ask before submitting.
+    all('form[data-confirm]').forEach(function (form) {
+        form.addEventListener('submit', function (event) {
+            if (!window.confirm(form.getAttribute('data-confirm'))) {
+                event.preventDefault();
+            }
+        });
     });
 })();
 JS;
@@ -63,6 +73,11 @@ function naab_js()
 (function () {
     'use strict';
     var doc = document;
+    // Defence in depth for the collapse gating: if the inline head script
+    // was blocked but this main script runs, sections must still become
+    // collapsible (their toggles are wired below). Without any JS, the
+    // sections simply stay expanded and readable.
+    doc.documentElement.classList.add('has-js');
     function all(selector, root) {
         return Array.prototype.slice.call((root || doc).querySelectorAll(selector));
     }
@@ -72,6 +87,7 @@ function naab_js()
 
     /* ---------------- clipboard ---------------- */
     function legacyCopy(text) {
+        var previouslyFocused = doc.activeElement;
         var area = doc.createElement('textarea');
         area.value = text;
         area.setAttribute('readonly', 'readonly');
@@ -87,6 +103,9 @@ function naab_js()
             ok = false;
         }
         doc.body.removeChild(area);
+        if (previouslyFocused && previouslyFocused !== area && doc.contains(previouslyFocused) && previouslyFocused.focus) {
+            previouslyFocused.focus();
+        }
         return ok;
     }
     function legacyPromise(text) {
@@ -108,28 +127,52 @@ function naab_js()
     }
     function copyText(text) {
         if (navigator.clipboard && window.isSecureContext) {
+            var pending;
+            try {
+                pending = navigator.clipboard.writeText(text);
+            } catch (e) {
+                pending = Promise.reject(e);
+            }
             // A background tab can leave the clipboard promise pending forever.
-            return withTimeout(navigator.clipboard.writeText(text), 1500).catch(function () {
+            return withTimeout(pending, 1500).catch(function () {
                 return legacyPromise(text);
             });
         }
         return legacyPromise(text);
+    }
+    function makeCheckIcon() {
+        var svg = doc.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        svg.setAttribute('class', 'icon');
+        svg.setAttribute('viewBox', '0 0 24 24');
+        svg.setAttribute('fill', 'none');
+        svg.setAttribute('stroke', 'currentColor');
+        svg.setAttribute('stroke-width', '2.2');
+        svg.setAttribute('stroke-linecap', 'round');
+        svg.setAttribute('stroke-linejoin', 'round');
+        svg.setAttribute('aria-hidden', 'true');
+        var path = doc.createElementNS('http://www.w3.org/2000/svg', 'path');
+        path.setAttribute('d', 'M20 6L9 17l-5-5');
+        svg.appendChild(path);
+        return svg;
     }
     function flashIcon(button) {
         var prevTimer = Number(button.getAttribute('data-copy-timer') || 0);
         if (prevTimer) {
             window.clearTimeout(prevTimer);
         }
-        var original = button.getAttribute('data-original-html');
-        if (!original) {
-            original = button.innerHTML;
-            button.setAttribute('data-original-html', original);
+        // Keep the original DOM nodes (never serialized HTML) and restore
+        // them afterwards; no innerHTML sink is involved.
+        var originals = button._naabOriginals || null;
+        if (!originals) {
+            originals = Array.prototype.slice.call(button.childNodes);
+            button._naabOriginals = originals;
         }
         button.classList.add('ok');
-        button.innerHTML = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg>';
+        button.textContent = '';
+        button.appendChild(makeCheckIcon());
         var timer = window.setTimeout(function () {
-            button.innerHTML = original;
-            button.removeAttribute('data-original-html');
+            button.textContent = '';
+            originals.forEach(function (node) { button.appendChild(node); });
             button.removeAttribute('data-copy-timer');
             button.classList.remove('ok');
         }, 1400);
@@ -144,8 +187,22 @@ function naab_js()
         var text = button.getAttribute('data-copy') || '';
         copyText(text).then(function () {
             flashIcon(button);
+            if (button._naabOrigTitle) {
+                button.title = button._naabOrigTitle;
+            }
+            var feedback = doc.getElementById('copy-feedback');
+            if (feedback) {
+                feedback.textContent = button.getAttribute('data-copied') || 'Copied';
+            }
         }).catch(function () {
+            if (!button._naabOrigTitle) {
+                button._naabOrigTitle = button.title;
+            }
             button.title = button.getAttribute('data-fail') || 'copy failed';
+            var feedback = doc.getElementById('copy-feedback');
+            if (feedback) {
+                feedback.textContent = button.getAttribute('data-fail') || 'copy failed';
+            }
         });
     });
 
@@ -213,8 +270,17 @@ function naab_js()
             }
             copyText(buildReportText()).then(function () {
                 restore(copied);
+                var feedback = doc.getElementById('copy-feedback');
+                if (feedback) {
+                    feedback.textContent = copied;
+                }
             }).catch(function () {
-                restore('!');
+                var failed = reportButton.getAttribute('data-failed') || 'Copy failed';
+                restore(failed);
+                var feedback = doc.getElementById('copy-feedback');
+                if (feedback) {
+                    feedback.textContent = failed;
+                }
             });
         });
     }
@@ -247,6 +313,7 @@ function naab_js()
             return;
         }
         var allOpen = sections.every(isSectionOpen);
+        sectionsBtn.setAttribute('aria-pressed', allOpen ? 'true' : 'false');
         var label = sectionsBtn.querySelector('span');
         if (label) {
             label.textContent = allOpen
@@ -260,6 +327,15 @@ function naab_js()
         if (toggle) {
             toggle.addEventListener('click', function () {
                 setSectionOpen(section, !isSectionOpen(section));
+                if (preFilterOpen !== null) {
+                    // A manual toggle made while filtering must survive the
+                    // filter being cleared, not be overwritten by the
+                    // pre-filter snapshot.
+                    var idx = sections.indexOf(section);
+                    if (idx >= 0 && idx < preFilterOpen.length) {
+                        preFilterOpen[idx] = isSectionOpen(section);
+                    }
+                }
                 syncSectionsButton();
             });
         }
@@ -271,6 +347,14 @@ function naab_js()
             sections.forEach(function (section) {
                 setSectionOpen(section, targetOpen);
             });
+            if (preFilterOpen !== null) {
+                // Like manual toggles, an expand/collapse-all made while
+                // filtering must survive the filter being cleared instead
+                // of being silently undone by the snapshot restore.
+                for (var i = 0; i < preFilterOpen.length; i++) {
+                    preFilterOpen[i] = targetOpen;
+                }
+            }
             syncSectionsButton();
         });
         syncSectionsButton();
@@ -279,6 +363,7 @@ function naab_js()
     if (window.location.hash && window.location.hash.indexOf('#sec-') === 0) {
         var initialTarget = doc.getElementById(window.location.hash.slice(1));
         if (initialTarget) {
+            initialTarget.hidden = false;
             setSectionOpen(initialTarget, true);
             syncSectionsButton();
         }
@@ -289,13 +374,27 @@ function naab_js()
             var id = link.getAttribute('href').slice(1);
             var target = doc.getElementById(id);
             if (target) {
+                // Jumping to a section is an explicit request to see it:
+                // clear any active filter (which may have hidden it) first.
+                if ((search && search.value.trim() !== '') || (issues && issues.checked)) {
+                    if (search) {
+                        search.value = '';
+                    }
+                    if (issues) {
+                        issues.checked = false;
+                    }
+                    applyFilter();
+                }
+                target.hidden = false;
                 setSectionOpen(target, true);
                 syncSectionsButton();
             }
             all('.nav a.active').forEach(function (active) {
                 active.classList.remove('active');
+                active.removeAttribute('aria-current');
             });
             link.classList.add('active');
+            link.setAttribute('aria-current', 'true');
         });
     });
 
@@ -321,14 +420,19 @@ function naab_js()
         var anyVisible = false;
         groups.forEach(function (group) {
             var hasRow = group.querySelector('tr.row:not([hidden])');
-            group.hidden = !hasRow;
+            // Only an active filter may hide groups/sections. Clearing the
+            // filter must always make everything visible again.
+            group.hidden = filterActive && !hasRow;
             if (hasRow) {
                 anyVisible = true;
             }
         });
         sections.forEach(function (section, index) {
             var hasRow = section.querySelector('tr.row:not([hidden])');
-            section.hidden = !hasRow;
+            var hasAnyRow = section.querySelector('tr.row');
+            // Row-less sections (e.g. the collector-errors notice) are never
+            // hidden by a filter: there is no row for them to match against.
+            section.hidden = filterActive && hasAnyRow !== null && !hasRow;
             if (filterActive && hasRow) {
                 anyVisible = true;
                 setSectionOpen(section, true);
@@ -341,7 +445,9 @@ function naab_js()
         }
         syncSectionsButton();
         if (counter) {
-            counter.textContent = filterActive ? String(visible) : '';
+            counter.textContent = filterActive
+                ? String(visible) + ' ' + (counter.getAttribute('data-results-label') || 'results')
+                : '';
         }
         if (noResults) {
             noResults.hidden = anyVisible || !filterActive;
@@ -363,19 +469,35 @@ function naab_js()
     /* ---------------- expand / collapse ---------------- */
     var expandButton = doc.getElementById('expand-all');
     var expanded = false;
+    function syncExpandButton() {
+        if (!expandButton) {
+            return;
+        }
+        var details = all('details.det');
+        expanded = details.length > 0 && details.every(function (detail) { return detail.open; });
+        expandButton.setAttribute('aria-pressed', expanded ? 'true' : 'false');
+        var label = expandButton.querySelector('span');
+        if (label) {
+            label.textContent = expanded
+                ? (expandButton.getAttribute('data-label-collapse') || 'Collapse all')
+                : (expandButton.getAttribute('data-label-expand') || 'Expand all');
+        }
+    }
     if (expandButton) {
+        // Derive the target from the ACTUAL details state, so manual
+        // toggles can never desync the button (first click always works).
         expandButton.addEventListener('click', function () {
-            expanded = !expanded;
-            all('details.det').forEach(function (detail) {
+            var details = all('details.det');
+            expanded = !(details.length > 0 && details.every(function (detail) { return detail.open; }));
+            details.forEach(function (detail) {
                 detail.open = expanded;
             });
-            var label = expandButton.querySelector('span');
-            if (label) {
-                label.textContent = expanded
-                    ? (expandButton.getAttribute('data-label-collapse') || 'Collapse all')
-                    : (expandButton.getAttribute('data-label-expand') || 'Expand all');
-            }
+            syncExpandButton();
         });
+        all('details.det').forEach(function (detail) {
+            detail.addEventListener('toggle', syncExpandButton);
+        });
+        syncExpandButton();
     }
 
     /* ---------------- navigation highlight ---------------- */
@@ -394,10 +516,12 @@ function naab_js()
                 }
                 all('.nav a.active').forEach(function (active) {
                     active.classList.remove('active');
+                    active.removeAttribute('aria-current');
                 });
                 var link = links[entry.target.id];
                 if (link) {
                     link.classList.add('active');
+                    link.setAttribute('aria-current', 'true');
                 }
             });
         }, { rootMargin: '-45% 0px -50% 0px', threshold: 0 });
@@ -414,9 +538,46 @@ function naab_js()
     });
 
     /* ---------------- print helper ---------------- */
+    var printSnapshot = null;
     window.addEventListener('beforeprint', function () {
-        sections.forEach(function (section) { setSectionOpen(section, true); });
+        if (printSnapshot) {
+            return; // double-fire without afterprint: keep the original snapshot
+        }
+        // Snapshot the dashboard state so printing (which expands
+        // everything) does not permanently change it or desync the
+        // expand/collapse-all button label.
+        printSnapshot = {
+            sectionsOpen: sections.map(isSectionOpen),
+            sectionsHidden: sections.map(function (section) { return section.hidden; }),
+            groupsHidden: groups.map(function (group) { return group.hidden; }),
+            rowsHidden: rows.map(function (row) { return row.hidden; }),
+            detailsOpen: all('details.det').map(function (detail) { return detail.open; }),
+            expanded: expanded
+        };
+        sections.forEach(function (section) {
+            section.hidden = false;
+            setSectionOpen(section, true);
+        });
+        groups.forEach(function (group) { group.hidden = false; });
+        rows.forEach(function (row) { row.hidden = false; });
         all('details.det').forEach(function (detail) { detail.open = true; });
+        syncSectionsButton();
+    });
+    window.addEventListener('afterprint', function () {
+        if (!printSnapshot) {
+            return;
+        }
+        sections.forEach(function (section, index) {
+            section.hidden = printSnapshot.sectionsHidden[index];
+            setSectionOpen(section, printSnapshot.sectionsOpen[index]);
+        });
+        groups.forEach(function (group, index) { group.hidden = printSnapshot.groupsHidden[index]; });
+        rows.forEach(function (row, index) { row.hidden = printSnapshot.rowsHidden[index]; });
+        all('details.det').forEach(function (detail, index) { detail.open = printSnapshot.detailsOpen[index]; });
+        expanded = printSnapshot.expanded;
+        printSnapshot = null;
+        syncExpandButton();
+        syncSectionsButton();
     });
 
     /* ---------------- keyboard shortcut ---------------- */
@@ -448,7 +609,7 @@ function naab_error_handler($errno, $errstr, $errfile, $errline)
     }
     $suppressed = E_NOTICE | E_USER_NOTICE | E_WARNING | E_USER_WARNING | E_DEPRECATED | E_USER_DEPRECATED;
     if ($errno & $suppressed) {
-        error_log('NaaB SysCheck runtime: ' . $errstr);
+        naab_log_error('NaaB SysCheck runtime: ' . $errstr);
         return true;
     }
     return false;
@@ -456,7 +617,7 @@ function naab_error_handler($errno, $errstr, $errfile, $errline)
 
 function naab_redirect($url)
 {
-    if (!headers_sent()) {
+    if (!naab_headers_sent() && function_exists('header')) {
         header('Location: ' . $url, true, 303);
     }
     exit;
@@ -492,7 +653,7 @@ function naab_cli_entry()
             echo 'data directory: ' . $diag['dir'] . PHP_EOL;
             echo 'status: ' . (NaabStore::isInitialized() ? 'initialized' : 'not initialized') . PHP_EOL;
             echo 'outside web root: ' . ($diag['outside_root'] ? 'yes' : 'no') . PHP_EOL;
-            echo 'directory mode: ' . (string) $diag['mode'] . PHP_EOL;
+            echo 'directory mode: ' . ($diag['mode'] !== null ? (string) $diag['mode'] : 'n/a (Windows ACLs are not exposed by PHP)') . PHP_EOL;
             echo 'candidates:' . PHP_EOL;
             foreach ($diag['candidates'] as $candidate) {
                 echo '  ' . $candidate['path'] . '  [' . $candidate['kind'] . ', ' . $candidate['source'] . ']  ' . $candidate['result'] . PHP_EOL;
@@ -501,12 +662,17 @@ function naab_cli_entry()
             exit(0);
         }
         if ($arg === '--report') {
-            if (NaabStore::init()) {
-                $GLOBALS['NAAB_CONFIG'] = naab_config_with_settings((array) $GLOBALS['NAAB_SYSCHECK_CONFIG'], NaabStore::settings());
+            try {
+                if (NaabStore::init()) {
+                    $GLOBALS['NAAB_CONFIG'] = naab_config_with_settings((array) $GLOBALS['NAAB_SYSCHECK_CONFIG'], NaabStore::settings());
+                }
+                $report = naab_build_report();
+                $json = json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+            } catch (Throwable $e) {
+                fwrite(STDERR, 'Error: failed to build JSON report' . PHP_EOL);
+                exit(1);
             }
-            $report = naab_build_report();
-            $json = json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
-            if ($json === false) {
+            if (!is_string($json)) {
                 fwrite(STDERR, 'Error: failed to encode JSON report' . PHP_EOL);
                 exit(1);
             }
@@ -527,13 +693,21 @@ function naab_dispatch(array $config, $nonce)
     // verified private directory under the system temporary directory is an
     // acceptable last resort (see NaabStore::candidateBases()).
     if (!NaabStore::init()) {
-        error_log('NaaB SysCheck storage unavailable: ' . NaabStore::error());
+        naab_log_error('NaaB SysCheck storage unavailable: ' . NaabStore::error());
+        // Persisted settings are unreachable in this state, so HSTS here
+        // can only use the file-level trusted proxies (already loaded).
+        if (naab_is_https()) {
+            naab_send_hsts_header();
+        }
         http_response_code(500);
         echo naab_render_storage_error($nonce);
         return;
     }
     if (NaabStore::stateExists() && !NaabStore::isInitialized()) {
-        error_log('NaaB SysCheck state rejected: ' . NaabStore::error());
+        naab_log_error('NaaB SysCheck state rejected: ' . NaabStore::error());
+        if (naab_is_https()) {
+            naab_send_hsts_header();
+        }
         http_response_code(500);
         echo naab_render_storage_error($nonce);
         return;
@@ -544,16 +718,24 @@ function naab_dispatch(array $config, $nonce)
     $config = naab_config_with_settings((array) $GLOBALS['NAAB_SYSCHECK_CONFIG'], NaabStore::settings());
     $GLOBALS['NAAB_CONFIG'] = $config;
 
-    if (!NaabSession::start($config)) {
-        http_response_code(500);
-        echo naab_render_error_page('ui.access_denied', 'ui.session_error', $nonce, 500);
-        return;
+    // HSTS is decided only now, with persisted trusted proxies applied, so
+    // X-Forwarded-Proto from a Settings-configured proxy is honoured.
+    if (naab_is_https()) {
+        naab_send_hsts_header();
     }
 
+    // The IP allowlist gate runs before any session is created: a denied
+    // client receives no session cookie and consumes no session storage.
     $allowedIps = (array) $config['allowed_ips'];
     if ($allowedIps && !naab_ip_in_list(naab_client_ip(), $allowedIps)) {
         http_response_code(403);
         echo naab_render_error_page('ui.access_denied', 'ui.ip_denied', $nonce, 403);
+        return;
+    }
+
+    if (!NaabSession::start($config)) {
+        http_response_code(500);
+        echo naab_render_error_page('ui.access_denied', 'ui.session_error', $nonce, 500);
         return;
     }
 
@@ -702,7 +884,7 @@ function naab_handle_setup($nonce)
         echo naab_render_setup(naab_csrf_token(), $nonce, 'setup.err_length');
         return;
     }
-    $length = function_exists('mb_strlen') ? mb_strlen($password, 'UTF-8') : strlen($password);
+    $length = naab_text_length($password);
     if ($length < 12 || strlen($password) > 1024) {
         $throttle->registerFailure();
         echo naab_render_setup(naab_csrf_token(), $nonce, 'setup.err_length');
@@ -727,7 +909,12 @@ function naab_handle_setup($nonce)
     }
 
     $throttle->clear();
-    @session_regenerate_id(true);
+    if (!naab_session_regenerate()) {
+        // The installation exists; send the visitor to login on a fresh
+        // session instead of continuing on the pre-setup session ID.
+        $_SESSION = [];
+        naab_redirect(naab_self_url());
+    }
     $_SESSION['naab_auth'] = true;
     $_SESSION['naab_auth_version'] = NaabStore::authVersion();
     $_SESSION['naab_last'] = time();
@@ -753,12 +940,35 @@ function naab_handle_login(array $config, $nonce)
 
     $password = naab_post('password');
     if (!is_string($password) || $password === '') {
+        $throttle->registerFailure();
+        $lockSeconds = $throttle->remainingLockSeconds();
+        if ($lockSeconds > 0) {
+            http_response_code(429);
+            header('Retry-After: ' . $lockSeconds);
+            echo naab_render_login(naab_csrf_token(), $nonce, null, $lockSeconds);
+            return;
+        }
         echo naab_render_login(naab_csrf_token(), $nonce, 'ui.login_missing');
         return;
     }
 
+    // Count the attempt atomically before the expensive verification so
+    // parallel requests cannot all slip past the lock check together. The
+    // reservation itself decides: a burst member beyond the budget (or
+    // arriving while already locked) is refused without verification.
+    $reservedFails = $throttle->reserveAttempt();
+    if ($throttle->reserveAttemptExhausted()) {
+        $lockSeconds = $throttle->remainingLockSeconds();
+        if ($lockSeconds <= 0) {
+            $lockSeconds = (int) $config['login_lockout_seconds'];
+        }
+        http_response_code(429);
+        header('Retry-After: ' . $lockSeconds);
+        echo naab_render_login(naab_csrf_token(), $nonce, null, $lockSeconds);
+        return;
+    }
     if (!NaabAuth::login($password)) {
-        $throttle->registerFailure();
+        $throttle->penaltyDelay($reservedFails);
         $lockSeconds = $throttle->remainingLockSeconds();
         if ($lockSeconds > 0) {
             http_response_code(429);
@@ -782,7 +992,7 @@ function naab_handle_settings($nonce)
     }
     $input = isset($_POST['settings']) && is_array($_POST['settings']) ? $_POST['settings'] : $_POST;
     $base = naab_settings_view((array) $GLOBALS['NAAB_CONFIG']);
-    $timeoutStr = isset($input['session_idle_timeout']) ? trim((string) $input['session_idle_timeout']) : '';
+    $timeoutStr = trim(naab_input_string($input, 'session_idle_timeout'));
     $rawTimeout = ctype_digit($timeoutStr) ? (int) $timeoutStr : 0;
     $messages = [];
     if ($rawTimeout < 300 || $rawTimeout > 86400) {
@@ -799,6 +1009,59 @@ function naab_handle_settings($nonce)
     }
 
     $stored = naab_settings_view($settings);
+    // Step-up authentication: widening network trust or enabling probes /
+    // full-path display must not be possible from a bare hijacked session.
+    $sensitiveChange = (!empty($stored['command_probes']) && empty($base['command_probes']))
+        || (!empty($stored['show_sensitive_paths']) && empty($base['show_sensitive_paths']))
+        || array_values($stored['allowed_ips']) !== array_values((array) $base['allowed_ips'])
+        || array_values($stored['trusted_proxies']) !== array_values((array) $base['trusted_proxies']);
+    if ($sensitiveChange) {
+        $currentPw = naab_post('current_password');
+        if (!is_string($currentPw) || $currentPw === '') {
+            $messages[] = ['type' => 'error', 'text' => 'settings.err_reauth'];
+            echo naab_render_settings(naab_csrf_token(), $nonce, $stored, $messages);
+            return;
+        }
+        $throttle = new NaabThrottle(
+            NaabStore::installId(),
+            (int) naab_config('login_max_attempts', 5),
+            (int) naab_config('login_lockout_seconds', 300)
+        );
+        if ($throttle->remainingLockSeconds() > 0) {
+            http_response_code(429);
+            header('Retry-After: ' . $throttle->remainingLockSeconds());
+            $messages[] = ['type' => 'error', 'text' => 'settings.err_locked'];
+            echo naab_render_settings(naab_csrf_token(), $nonce, $stored, $messages);
+            return;
+        }
+        $reservedFails = $throttle->reserveAttempt();
+        if ($throttle->reserveAttemptExhausted()) {
+            $lockSeconds = $throttle->remainingLockSeconds();
+            http_response_code(429);
+            header('Retry-After: ' . ($lockSeconds > 0 ? $lockSeconds : (int) naab_config('login_lockout_seconds', 300)));
+            $messages[] = ['type' => 'error', 'text' => 'settings.err_locked'];
+            echo naab_render_settings(naab_csrf_token(), $nonce, $stored, $messages);
+            return;
+        }
+        $pwHash = NaabStore::passwordHash();
+        if (!is_string($pwHash) || strlen($currentPw) > 4096 || !password_verify($currentPw, $pwHash)) {
+            $throttle->penaltyDelay($reservedFails);
+            $messages[] = ['type' => 'error', 'text' => $throttle->remainingLockSeconds() > 0 ? 'settings.err_locked' : 'settings.err_reauth'];
+            echo naab_render_settings(naab_csrf_token(), $nonce, $stored, $messages);
+            return;
+        }
+        $throttle->clear();
+    }
+    // Never persist a configuration that would lock this client out on the
+    // next request (the allowlist gate runs before the Settings page).
+    if ($stored['allowed_ips']) {
+        $proposedIp = naab_client_ip_from_list($stored['trusted_proxies']);
+        if (!naab_ip_in_list($proposedIp, $stored['allowed_ips'])) {
+            $messages[] = ['type' => 'error', 'text' => 'settings.err_lockout'];
+            echo naab_render_settings(naab_csrf_token(), $nonce, $stored, $messages);
+            return;
+        }
+    }
     if (!NaabStore::updateSettings($stored)) {
         $messages[] = ['type' => 'error', 'text' => 'settings.err_save'];
         echo naab_render_settings(naab_csrf_token(), $nonce, $stored, $messages);
@@ -821,13 +1084,52 @@ function naab_handle_change_password($nonce)
     $settings = naab_settings_view((array) $GLOBALS['NAAB_CONFIG']);
     $messages = [];
 
-    $length = is_string($new) ? (function_exists('mb_strlen') ? mb_strlen($new, 'UTF-8') : strlen($new)) : 0;
+    // The current-password verification is a guessing oracle for anyone
+    // holding a session; throttle it exactly like login.
+    $throttle = new NaabThrottle(
+        NaabStore::installId(),
+        (int) naab_config('login_max_attempts', 5),
+        (int) naab_config('login_lockout_seconds', 300)
+    );
+    if ($throttle->remainingLockSeconds() > 0) {
+        http_response_code(429);
+        header('Retry-After: ' . $throttle->remainingLockSeconds());
+        $messages[] = ['type' => 'error', 'text' => 'settings.err_locked'];
+        echo naab_render_settings(naab_csrf_token(), $nonce, $settings, $messages);
+        return;
+    }
+
+    $length = is_string($new) ? naab_text_length($new) : 0;
     if (!is_string($new) || $length < 12 || strlen((string) $new) > 1024) {
         $messages[] = ['type' => 'error', 'text' => 'settings.err_password_length'];
     } elseif (!is_string($confirm) || !hash_equals($new, $confirm)) {
         $messages[] = ['type' => 'error', 'text' => 'settings.err_password_mismatch'];
-    } elseif (!NaabAuth::changePassword((string) $current, $new)) {
-        $messages[] = ['type' => 'error', 'text' => 'settings.err_current'];
+    } else {
+        $reservedFails = $throttle->reserveAttempt();
+        if ($throttle->reserveAttemptExhausted()) {
+            $lockSeconds = $throttle->remainingLockSeconds();
+            http_response_code(429);
+            header('Retry-After: ' . ($lockSeconds > 0 ? $lockSeconds : (int) naab_config('login_lockout_seconds', 300)));
+            $messages[] = ['type' => 'error', 'text' => 'settings.err_locked'];
+        } else {
+            $changeResult = NaabAuth::changePasswordDetailed(is_string($current) ? $current : '', $new);
+            if ($changeResult === 'saved_session_failed') {
+                // The password already changed; only the session upgrade
+                // failed. Never report this as a wrong current password.
+                $throttle->clear();
+                echo naab_render_login(naab_csrf_token(), $nonce, 'settings.err_password_changed_relogin');
+                return;
+            }
+            if ($changeResult !== 'ok') {
+                $throttle->penaltyDelay($reservedFails);
+                $errorKey = $changeResult === 'save_failed'
+                    ? 'settings.err_save'
+                    : ($throttle->remainingLockSeconds() > 0 ? 'settings.err_locked' : 'settings.err_current');
+                $messages[] = ['type' => 'error', 'text' => $errorKey];
+            } else {
+                $throttle->clear();
+            }
+        }
     }
 
     if ($messages) {
@@ -863,6 +1165,17 @@ function naab_handle_export($nonce)
     echo $json;
 }
 
+/** Functions the tool cannot operate without at all (fail closed, plainly). */
+function naab_prerequisites_missing()
+{
+    foreach (['json_encode', 'json_decode', 'password_hash', 'password_verify', 'password_get_info', 'random_bytes', 'hash', 'hash_equals'] as $fn) {
+        if (!function_exists($fn)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 function naab_bootstrap(array $rawConfig)
 {
     if (defined('NAAB_SYSCHECK_NO_BOOT') && NAAB_SYSCHECK_NO_BOOT) {
@@ -870,32 +1183,66 @@ function naab_bootstrap(array $rawConfig)
         return;
     }
 
+    if (naab_prerequisites_missing()) {
+        $message = 'NaaB SysCheck requires PHP functions that are disabled by this server configuration (json, password hashing, random_bytes).';
+        if (PHP_SAPI === 'cli') {
+            fwrite(STDERR, 'Error: ' . $message . PHP_EOL);
+        } else {
+            if (function_exists('http_response_code')) {
+                @http_response_code(500);
+            }
+            if (function_exists('header')) {
+                @header('Content-Type: text/plain; charset=utf-8');
+                @header('X-Content-Type-Options: nosniff');
+                if (naab_is_https()) {
+                    naab_send_hsts_header();
+                }
+            }
+            echo $message;
+        }
+        exit(1);
+    }
+
     $config = naab_config_load($rawConfig);
     $GLOBALS['NAAB_CONFIG'] = $config;
 
     if (PHP_SAPI === 'cli') {
-        naab_cli_entry();
+        try {
+            naab_cli_entry();
+        } catch (Throwable $e) {
+            fwrite(STDERR, 'Error: NaaB SysCheck failed (' . $e->getMessage() . ')' . PHP_EOL);
+            exit(1);
+        }
         return;
     }
 
-    $nonce = naab_nonce();
-    naab_send_security_headers($nonce, naab_is_https());
-    ob_start();
-    set_error_handler('naab_error_handler');
+    $nonce = '';
     try {
+        $nonce = naab_nonce();
+        // HSTS is deferred (null): HTTPS detection must first apply the
+        // persisted trusted proxies, which happens in naab_dispatch().
+        naab_send_security_headers($nonce, null);
+        if (function_exists('ob_start')) {
+            ob_start();
+        }
+        if (function_exists('set_error_handler')) {
+            set_error_handler('naab_error_handler');
+        }
         naab_dispatch($config, $nonce);
     } catch (Throwable $e) {
-        error_log('NaaB SysCheck failure: ' . $e->getMessage());
-        if (ob_get_level() > 0) {
+        naab_log_error('NaaB SysCheck failure: ' . $e->getMessage());
+        if (function_exists('ob_get_level') && ob_get_level() > 0 && function_exists('ob_clean')) {
             ob_clean();
         }
-        if (!headers_sent()) {
-            http_response_code(500);
+        if (!naab_headers_sent() && function_exists('http_response_code')) {
+            @http_response_code(500);
         }
         echo naab_render_error_page('ui.access_denied', 'ui.session_error', $nonce, 500);
     }
-    restore_error_handler();
-    if (ob_get_level() > 0) {
+    if (function_exists('restore_error_handler')) {
+        restore_error_handler();
+    }
+    if (function_exists('ob_get_level') && ob_get_level() > 0 && function_exists('ob_end_flush')) {
         ob_end_flush();
     }
 }

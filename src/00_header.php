@@ -35,7 +35,9 @@
  *  show_sensitive_paths  bool     Show full filesystem paths in reports.
  *  session_idle_timeout  int      Seconds before an idle session is dropped.
  *  login_max_attempts    int      Failed logins before temporary lockout.
+ *                                 (file-level only; not a Settings field)
  *  login_lockout_seconds int      Lockout duration in seconds.
+ *                                 (file-level only; not a Settings field)
  *
  *  ---------------------------------------------------------------------------
  *  CLI (local maintenance only)
@@ -54,6 +56,8 @@
  *  - Sensitive values (credentials, tokens, keys) are redacted centrally.
  *  - This tool is for point-in-time inspection, NOT continuous monitoring.
  *
- *  LICENSE: AGPL-3.0-or-later (GNU Affero General Public License v3.0). See LICENSE.
+ *  Copyright (C) 2026 NaaB Tech <https://naabtech.ir>
+ *  LICENSE: AGPL-3.0-or-later (GNU Affero General Public License v3.0).
+ *  When redistributing this single file, accompany it with the LICENSE text.
  * ============================================================================
  */

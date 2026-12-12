@@ -81,16 +81,85 @@ function naab_parse_os_release()
     return $out;
 }
 
+/** Placeholder strings firmware vendors use instead of real DMI values. */
+function naab_dmi_is_placeholder($text)
+{
+    if (!is_string($text)) {
+        return true;
+    }
+    $v = strtolower(trim($text));
+    if ($v === '' || in_array($v, ['n/a', 'none', 'unknown', 'tbd', 'not available', 'oem'], true)) {
+        return true;
+    }
+    foreach (['to be filled by o.e.m', 'not applicable', 'default string', 'system product name', 'system manufacturer', 'not specified', 'to be filled'] as $needle) {
+        if (strpos($v, $needle) !== false) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** True when DMI text names a known virtualization platform. */
+function naab_dmi_is_vm_text($text)
+{
+    return is_string($text) && (bool) preg_match('/(vmware|qemu|kvm|virtualbox|vbox|xen|hyper-v|hyperv|parallels|bochs|cloud-hypervisor|virtual machine)/i', $text);
+}
+
+/** Sanitised DMI value, or null for missing/placeholder firmware text. */
+function naab_dmi_value($raw, $max = 160)
+{
+    $v = naab_safe_text($raw, $max);
+    return ($v === null || naab_dmi_is_placeholder($v)) ? null : $v;
+}
+
+/**
+ * Count processor entries in /proc/cpuinfo by streaming, so core counts on
+ * many-core hosts are not silently truncated by the bounded in-memory read.
+ */
+function naab_count_cpuinfo_processors()
+{
+    if (!function_exists('fopen') || !function_exists('fgets') || !function_exists('feof')) {
+        return null;
+    }
+    try {
+        $fp = @fopen('/proc/cpuinfo', 'rb');
+        if (!is_resource($fp)) {
+            return null;
+        }
+        $count = 0;
+        $bytes = 0;
+        while (!@feof($fp) && $bytes < 8388608 && $count < 8192) {
+            $line = @fgets($fp, 4096);
+            if ($line === false) {
+                break;
+            }
+            $bytes += strlen($line);
+            if (preg_match('/^processor\s*:/i', $line)) {
+                $count++;
+            }
+        }
+        $hitEof = @feof($fp);
+        if (function_exists('fclose')) {
+            @fclose($fp);
+        }
+        // Hitting the byte/count cap without EOF means the exact count is
+        // unknown; returning the cap would present a plausible wrong number.
+        return $count > 0 && $hitEof ? $count : null;
+    } catch (Throwable $e) {
+        return null;
+    }
+}
+
 function naab_detect_container()
 {
     $evidence = [];
     $type = null;
 
-    if (@file_exists('/.dockerenv')) {
+    if (naab_fs_file_exists('/.dockerenv')) {
         $evidence[] = 'docker_marker';
         $type = 'docker';
     }
-    if (@file_exists('/run/.containerenv')) {
+    if (naab_fs_file_exists('/run/.containerenv')) {
         $evidence[] = 'podman_marker';
         $type = $type ? $type : 'podman';
     }
@@ -98,7 +167,11 @@ function naab_detect_container()
     if (is_string($containerEnv) && $containerEnv !== '') {
         $evidence[] = 'container_env';
         if ($type === null) {
-            $type = strtolower($containerEnv);
+            // Only known values become the container type; anything else is
+            // reported generically instead of trusting the raw env string.
+            $envType = strtolower(trim($containerEnv));
+            $known = ['docker' => 'docker', 'podman' => 'podman', 'lxc' => 'lxc', 'kubernetes' => 'kubernetes', 'systemd-nspawn' => 'systemd-nspawn', 'containerd' => 'container', 'oci' => 'container'];
+            $type = isset($known[$envType]) ? $known[$envType] : 'container';
         }
     }
     $kubeHost = naab_getenv('KUBERNETES_SERVICE_HOST');
@@ -142,6 +215,72 @@ function naab_detect_container()
         'evidence' => array_values(array_unique($evidence)),
         'isolated' => $type !== null,
     ];
+}
+
+/**
+ * Base directory of this process's cgroup-v2 cgroup, resolved from
+ * /proc/self/cgroup ("0::/path"). Reading only the hierarchy root would,
+ * on a systemd host, report the root cgroup's "max"/aggregate instead of
+ * the service slice this process actually runs under. Falls back to the
+ * hierarchy root when no usable sub-cgroup path exists (the common case
+ * inside Docker/Kubernetes cgroup namespaces).
+ */
+function naab_cgroup_v2_base()
+{
+    $raw = naab_read_file('/proc/self/cgroup', 8192);
+    if ($raw !== null) {
+        foreach (preg_split('/\r?\n/', $raw) as $line) {
+            if (preg_match('/^0::(\/.*)$/', trim($line), $m)) {
+                $sub = $m[1];
+                // Reject only a real ".." path segment, not names containing
+                // the substring (a..b is a legal cgroup name).
+                if ($sub !== '' && preg_match('#(^|/)\.\.(/|$)#', $sub) !== 1) {
+                    $candidate = '/sys/fs/cgroup' . $sub;
+                    if (naab_fs_is_dir($candidate)) {
+                        return rtrim($candidate, '/');
+                    }
+                }
+                break;
+            }
+        }
+    }
+    return '/sys/fs/cgroup';
+}
+
+/** Base directory of this process's cgroup-v1 controller cgroup (see above). */
+function naab_cgroup_v1_base($controller)
+{
+    $default = '/sys/fs/cgroup/' . $controller;
+    $raw = naab_read_file('/proc/self/cgroup', 16384);
+    if ($raw !== null) {
+        foreach (preg_split('/\r?\n/', $raw) as $line) {
+            $parts = explode(':', trim($line), 3);
+            if (count($parts) !== 3) {
+                continue;
+            }
+            $controllers = explode(',', $parts[1]);
+            if (!in_array($controller, $controllers, true)) {
+                continue;
+            }
+            $sub = $parts[2];
+            if ($sub !== '' && preg_match('#(^|/)\.\.(/|$)#', $sub) !== 1) {
+                $candidate = $default . $sub;
+                if (naab_fs_is_dir($candidate)) {
+                    return rtrim($candidate, '/');
+                }
+                // Combined-controller mounts (cpu,cpuacct) may exist only
+                // under the joined name, with no single-controller alias.
+                if (count($controllers) > 1) {
+                    $combined = '/sys/fs/cgroup/' . implode(',', $controllers) . $sub;
+                    if (naab_fs_is_dir($combined)) {
+                        return rtrim($combined, '/');
+                    }
+                }
+            }
+            break;
+        }
+    }
+    return $default;
 }
 
 function naab_collect_os()
@@ -226,15 +365,21 @@ function naab_collect_os()
     if ($cpuInfo !== null && preg_match('/^flags\s*:.*\bhypervisor\b/mi', $cpuInfo)) {
         $os['virt_evidence'][] = 'cpuinfo_hypervisor_flag';
     }
-    $dmiProduct = naab_read_file('/sys/class/dmi/id/product_name', 512);
-    $dmiVendor  = naab_read_file('/sys/class/dmi/id/sys_vendor', 512);
+    // Bare-metal x86 exposes DMI too, so readability alone is not evidence
+    // of virtualization; only known VM platform names are.
+    $dmiProduct = naab_dmi_value(naab_read_file('/sys/class/dmi/id/product_name', 512));
+    $dmiVendor  = naab_dmi_value(naab_read_file('/sys/class/dmi/id/sys_vendor', 512));
     if ($dmiProduct !== null) {
-        $os['virt_evidence'][] = 'dmi_product_name';
-        $os['dmi_product'] = naab_safe_text($dmiProduct, 160);
+        $os['dmi_product'] = $dmiProduct;
+        if (naab_dmi_is_vm_text($dmiProduct)) {
+            $os['virt_evidence'][] = 'dmi_product_name';
+        }
     }
     if ($dmiVendor !== null) {
-        $os['virt_evidence'][] = 'dmi_sys_vendor';
-        $os['dmi_vendor'] = naab_safe_text($dmiVendor, 160);
+        $os['dmi_vendor'] = $dmiVendor;
+        if (naab_dmi_is_vm_text($dmiVendor)) {
+            $os['virt_evidence'][] = 'dmi_sys_vendor';
+        }
     }
     if ($os['virt_evidence']) {
         $os['virtualization'] = 'virtualized_or_vm_indicators';
@@ -264,6 +409,7 @@ function naab_collect_hardware()
         'flags_available' => false,
         'load'            => null,
         'quota_cores'     => null,
+        'quota_unlimited' => false,
         'quota_raw'       => null,
         'host_cpu_visible'=> null,
         'hypervisor'      => null,
@@ -283,6 +429,7 @@ function naab_collect_hardware()
         $h['cpu_source'] = '/proc/cpuinfo';
         $processors = preg_split('/\r?\n\r?\n/', trim($cpuInfo));
         $physical = [];
+        $sawCoreId = false;
         $logical = 0;
         $vendor = null;
         $model = null;
@@ -308,7 +455,9 @@ function naab_collect_hardware()
                 if (isset($fields['vendor_id'])) {
                     $vendor = $fields['vendor_id'];
                 } elseif (isset($fields['cpu implementer'])) {
-                    $vendor = 'ARM ' . $fields['cpu implementer'];
+                    $impl = strtolower(trim($fields['cpu implementer']));
+                    $implNames = ['0x41' => 'ARM', '0x42' => 'Broadcom', '0x43' => 'Cavium', '0x48' => 'HiSilicon', '0x50' => 'Apple', '0x51' => 'Qualcomm', '0x56' => 'Marvell', '0x61' => 'Intel'];
+                    $vendor = isset($implNames[$impl]) ? $implNames[$impl] : 'ARM ' . $fields['cpu implementer'];
                 } elseif (isset($fields['vendor'])) {
                     $vendor = $fields['vendor'];
                 }
@@ -336,14 +485,46 @@ function naab_collect_hardware()
                     }
                 }
             }
+            if (isset($fields['core id'])) {
+                $sawCoreId = true;
+            }
             $socket = isset($fields['physical id']) ? $fields['physical id'] : '0';
             $core   = isset($fields['core id']) ? $fields['core id'] : (isset($fields['processor']) ? $fields['processor'] : (string) $logical);
             $physical[$socket . ':' . $core] = true;
         }
         $h['logical_cores'] = $logical > 0 ? $logical : null;
-        $h['physical_cores'] = $physical ? count($physical) : null;
+        // Without any "core id" topology evidence the processor fallback
+        // above would report physical == logical (counting SMT siblings as
+        // physical cores). That is a guess, so report unknown instead.
+        $h['physical_cores'] = $sawCoreId && $physical ? count($physical) : null;
+        // The bounded read may have truncated a many-core cpuinfo; get the
+        // exact logical count by streaming and drop the partial physical
+        // count rather than presenting an undercount as complete.
+        $streamedLogical = naab_count_cpuinfo_processors();
+        if ($streamedLogical !== null && ($h['logical_cores'] === null || $streamedLogical !== $h['logical_cores'])) {
+            if ($h['logical_cores'] !== null && $streamedLogical > $h['logical_cores']) {
+                // The bounded read truncated cpuinfo: partial samples (core
+                // topology and the sampled max frequency) must not pose as
+                // complete values.
+                $h['physical_cores'] = null;
+                $mhzMax = null;
+            }
+            $h['logical_cores'] = $streamedLogical;
+        }
         $h['cpu_vendor'] = $vendor !== null ? naab_safe_text($vendor, 80) : null;
         $h['cpu_model']  = $model !== null ? naab_safe_text($model, 200) : null;
+        if ($h['cpu_model'] === null) {
+            // ARM64 boards usually expose the machine model only via the
+            // device tree (NUL-terminated string), not in cpuinfo.
+            $dtModel = naab_read_file('/sys/firmware/devicetree/base/model', 256);
+            if ($dtModel !== null) {
+                $dtModel = trim(rtrim($dtModel, "\x00"));
+                if ($dtModel !== '') {
+                    $h['cpu_model'] = naab_safe_text($dtModel, 200);
+                    $h['source'][] = '/sys/firmware/devicetree/base/model';
+                }
+            }
+        }
         if ($mhzMax !== null) {
             $h['cpu_mhz_max'] = round($mhzMax);
         }
@@ -382,26 +563,41 @@ function naab_collect_hardware()
         }
     }
 
-    // Container CPU quota (cgroup v2 then v1).
-    $cpuMax = naab_read_file('/sys/fs/cgroup/cpu.max', 128);
+    // Container CPU quota (cgroup v2 then v1). "max" / -1 means unlimited,
+    // which is a known value and must not collapse into Unknown. The
+    // process's own cgroup is resolved first (see naab_cgroup_v2_base()).
+    $cgV2Base = naab_cgroup_v2_base();
+    $cpuMaxPath = $cgV2Base . '/cpu.max';
+    $cpuMax = naab_read_file($cpuMaxPath, 128);
     if ($cpuMax !== null) {
         $parts = preg_split('/\s+/', trim($cpuMax));
-        if (count($parts) >= 2 && strtolower($parts[0]) !== 'max' && is_numeric($parts[0]) && is_numeric($parts[1]) && (float) $parts[1] > 0) {
-            $h['quota_cores'] = round(((float) $parts[0]) / ((float) $parts[1]), 2);
+        if (count($parts) >= 1 && strtolower($parts[0]) === 'max') {
+            $h['quota_unlimited'] = true;
             $h['quota_raw'] = trim($cpuMax);
-            $h['source'][] = '/sys/fs/cgroup/cpu.max';
+            $h['source'][] = $cpuMaxPath;
+        } elseif (count($parts) >= 2 && is_numeric($parts[0]) && is_numeric($parts[1]) && (float) $parts[1] > 0) {
+            // Keep enough precision that a small positive quota never
+            // rounds down to a displayed "0 cores".
+            $h['quota_cores'] = round(((float) $parts[0]) / ((float) $parts[1]), 4);
+            $h['quota_raw'] = trim($cpuMax);
+            $h['source'][] = $cpuMaxPath;
         }
     }
-    if ($h['quota_cores'] === null) {
-        $quota  = naab_read_file('/sys/fs/cgroup/cpu/cpu.cfs_quota_us', 64);
-        $period = naab_read_file('/sys/fs/cgroup/cpu/cpu.cfs_period_us', 64);
-        if ($quota !== null && $period !== null && is_numeric(trim($quota)) && is_numeric(trim($period))) {
+    if ($h['quota_cores'] === null && !$h['quota_unlimited']) {
+        $cgCpuBase = naab_cgroup_v1_base('cpu');
+        $quota  = naab_read_file($cgCpuBase . '/cpu.cfs_quota_us', 64);
+        $period = naab_read_file($cgCpuBase . '/cpu.cfs_period_us', 64);
+        if ($quota !== null && trim($quota) === '-1') {
+            $h['quota_unlimited'] = true;
+            $h['quota_raw'] = trim($quota) . ' / ' . ($period !== null ? trim($period) : '');
+            $h['source'][] = $cgCpuBase;
+        } elseif ($quota !== null && $period !== null && is_numeric(trim($quota)) && is_numeric(trim($period))) {
             $q = (float) trim($quota);
             $p = (float) trim($period);
             if ($q > 0 && $p > 0) {
-                $h['quota_cores'] = round($q / $p, 2);
+                $h['quota_cores'] = round($q / $p, 4);
                 $h['quota_raw'] = trim($quota) . ' / ' . trim($period);
-                $h['source'][] = '/sys/fs/cgroup/cpu';
+                $h['source'][] = $cgCpuBase;
             }
         }
     }
@@ -409,30 +605,31 @@ function naab_collect_hardware()
     $h['container'] = naab_detect_container();
 
     // GPU / motherboard / BIOS: only reliable, non-invasive sources.
-    $gpuVendorFile = naab_read_file('/sys/class/drm/card0/device/vendor', 64);
-    $gpuDeviceFile = naab_read_file('/sys/class/drm/card0/device/device', 64);
+    // Several DRM cards may exist; use the first with a readable vendor ID.
+    $gpuVendorFile = null;
+    $gpuDeviceFile = null;
+    foreach (['card0', 'card1', 'card2'] as $card) {
+        $gpuVendorFile = naab_read_file('/sys/class/drm/' . $card . '/device/vendor', 64);
+        if ($gpuVendorFile !== null) {
+            $gpuDeviceFile = naab_read_file('/sys/class/drm/' . $card . '/device/device', 64);
+            break;
+        }
+    }
     if ($gpuVendorFile !== null) {
         $h['gpu_vendor'] = naab_safe_version(trim($gpuVendorFile));
         $h['source'][] = '/sys/class/drm';
-        if ($gpuDeviceFile !== null) {
-            $h['gpu'] = naab_t('ui.pci_device') . ' ' . naab_safe_version(trim($gpuDeviceFile));
-        } else {
-            $h['gpu'] = $h['gpu_vendor'];
+        $gpuDevice = $gpuDeviceFile !== null ? naab_safe_version(trim($gpuDeviceFile)) : null;
+        // A bare PCI hex ID (0x....) is not a model name, and neither is the
+        // vendor hex ID from the vendor file: leave the model unknown rather
+        // than labelling a hex ID as the GPU model.
+        if ($gpuDevice !== null && !preg_match('/^0x[0-9a-f]+$/i', $gpuDevice)) {
+            $h['gpu'] = naab_t('ui.pci_device') . ' ' . $gpuDevice;
         }
     }
 
-    $boardVendor = naab_read_file('/sys/class/dmi/id/board_vendor', 256);
-    $boardName   = naab_read_file('/sys/class/dmi/id/board_name', 256);
-    $bios        = naab_read_file('/sys/class/dmi/id/bios_version', 256);
-    if ($boardVendor !== null) {
-        $h['board_vendor'] = naab_safe_text($boardVendor, 160);
-    }
-    if ($boardName !== null) {
-        $h['board_name'] = naab_safe_text($boardName, 160);
-    }
-    if ($bios !== null) {
-        $h['bios_version'] = naab_safe_text($bios, 160);
-    }
+    $h['board_vendor'] = naab_dmi_value(naab_read_file('/sys/class/dmi/id/board_vendor', 256));
+    $h['board_name'] = naab_dmi_value(naab_read_file('/sys/class/dmi/id/board_name', 256));
+    $h['bios_version'] = naab_dmi_value(naab_read_file('/sys/class/dmi/id/bios_version', 256));
 
     return $h;
 }
@@ -458,7 +655,9 @@ function naab_collect_memory()
         'host_visible'   => false,
         'container_type' => null,
         'cgroup_limit'   => null,
+        'cgroup_limit_unlimited' => false,
         'cgroup_current' => null,
+        'cgroup_current_source' => null,
         'cgroup_source'  => null,
         'cgroup_swap'    => null,
         'php_usage'      => function_exists('memory_get_usage') ? memory_get_usage(true) : null,
@@ -473,7 +672,9 @@ function naab_collect_memory()
         $values = [];
         foreach (preg_split('/\r?\n/', $memInfo) as $line) {
             if (preg_match('/^([A-Za-z0-9_()]+):\s+(\d+)\s*kB/i', trim($line), $mm)) {
-                $values[$mm[1]] = (int) $mm[2] * 1024;
+                $bytes = (float) $mm[2] * 1024;
+                // Clamp instead of wrapping on 32-bit builds.
+                $values[$mm[1]] = $bytes > (float) PHP_INT_MAX ? PHP_INT_MAX : (int) $bytes;
             }
         }
         if (isset($values['MemTotal'])) {
@@ -500,35 +701,60 @@ function naab_collect_memory()
         }
     }
 
-    // cgroup v2
-    $v2max = naab_read_file('/sys/fs/cgroup/memory.max', 64);
-    $v2cur = naab_read_file('/sys/fs/cgroup/memory.current', 64);
-    if ($v2max !== null) {
-        $max = trim($v2max);
-        if (strtolower($max) !== 'max' && ctype_digit($max)) {
-            $m['cgroup_limit'] = (int) $max;
-            $m['cgroup_source'] = '/sys/fs/cgroup/memory.max';
-            $m['container_type'] = 'cgroup_v2';
+    // cgroup v2: "max" is an explicit unlimited limit, and memory.current
+    // is read independently of whether memory.max was readable. The
+    // process's own cgroup is resolved first (see naab_cgroup_v2_base()).
+    $cgV2Base = naab_cgroup_v2_base();
+    $v2maxPath = $cgV2Base . '/memory.max';
+    $v2curPath = $cgV2Base . '/memory.current';
+    $v2max = naab_read_file($v2maxPath, 64);
+    $v2cur = naab_read_file($v2curPath, 64);
+    $sawV2 = false;
+    if ($v2max !== null || $v2cur !== null) {
+        $sawV2 = true;
+        $m['container_type'] = 'cgroup_v2';
+        if ($v2max !== null) {
+            $max = trim($v2max);
+            if (strtolower($max) === 'max') {
+                $m['cgroup_limit_unlimited'] = true;
+                $m['cgroup_source'] = $v2maxPath;
+            } elseif (ctype_digit($max)) {
+                $m['cgroup_limit'] = (int) $max;
+                $m['cgroup_source'] = $v2maxPath;
+            }
         }
         if ($v2cur !== null && ctype_digit(trim($v2cur))) {
             $m['cgroup_current'] = (int) trim($v2cur);
+            $m['cgroup_current_source'] = $v2curPath;
         }
     }
-    // cgroup v1
-    if ($m['cgroup_limit'] === null) {
-        $v1max = naab_read_file('/sys/fs/cgroup/memory/memory.limit_in_bytes', 64);
-        $v1cur = naab_read_file('/sys/fs/cgroup/memory/memory.usage_in_bytes', 64);
+    // cgroup v1 (only when no v2 file was seen, so hybrid mounts keep the
+    // v2 current usage instead of being overwritten by the v1 counter).
+    if (!$sawV2) {
+        $cgMemBase = naab_cgroup_v1_base('memory');
+        $v1maxPath = $cgMemBase . '/memory.limit_in_bytes';
+        $v1curPath = $cgMemBase . '/memory.usage_in_bytes';
+        $v1max = naab_read_file($v1maxPath, 64);
+        $v1cur = naab_read_file($v1curPath, 64);
         if ($v1max !== null && ctype_digit(trim($v1max))) {
+            // Compare as float first: on 32-bit builds (int) saturates at
+            // 2^31-1, which would misclassify the unlimited sentinel.
+            $limitFloat = (float) trim($v1max);
             $limit = (int) trim($v1max);
             // Values at/above ~2^62 mean "unlimited" in cgroup v1.
-            if ($limit > 0 && $limit < 4611686018427387904) {
+            if ($limitFloat > 0 && $limitFloat < 4611686018427387904.0) {
                 $m['cgroup_limit'] = $limit;
-                $m['cgroup_source'] = '/sys/fs/cgroup/memory/memory.limit_in_bytes';
+                $m['cgroup_source'] = $v1maxPath;
+                $m['container_type'] = 'cgroup_v1';
+            } elseif ($limitFloat > 0) {
+                $m['cgroup_limit_unlimited'] = true;
+                $m['cgroup_source'] = $v1maxPath;
                 $m['container_type'] = 'cgroup_v1';
             }
         }
         if ($v1cur !== null && ctype_digit(trim($v1cur))) {
             $m['cgroup_current'] = (int) trim($v1cur);
+            $m['cgroup_current_source'] = $v1curPath;
         }
     }
 
@@ -552,15 +778,12 @@ function naab_collect_storage()
         if (!is_string($path) || $path === '') {
             return;
         }
-        if (strpos($path, ';') !== false) {
-            $path = trim(explode(';', $path)[0]);
-        }
-        if ($path === '') {
-            return;
-        }
-        $real = @realpath($path);
+        // No ';' splitting here: that syntax belongs only to
+        // session.save_path, which naab_session_save_path() already
+        // resolves. A generic path containing ';' must stay intact.
+        $real = naab_fs_realpath($path);
         $resolved = $real !== false ? $real : $path;
-        $spacePath = ($kind === 'file' || @is_file($resolved)) ? dirname($resolved) : $resolved;
+        $spacePath = ($kind === 'file' || naab_fs_is_file($resolved)) ? dirname($resolved) : $resolved;
         $mount = naab_mount_info($resolved);
         $totalSpace = function_exists('disk_total_space') ? @disk_total_space($spacePath) : false;
         $freeSpace  = function_exists('disk_free_space') ? @disk_free_space($spacePath) : false;
@@ -571,9 +794,9 @@ function naab_collect_storage()
             'kind'     => $kind,
             'total'    => $totalSpace === false ? null : $totalSpace,
             'free'     => $freeSpace === false ? null : $freeSpace,
-            'readable' => @is_readable($path),
-            'writable' => @is_writable($path),
-            'exists'   => @file_exists($path),
+            'readable' => naab_fs_is_readable($path),
+            'writable' => naab_fs_is_writable($path),
+            'exists'   => naab_fs_file_exists($path),
             'mount'    => $mount['mount'],
             'device'   => $mount['device'],
             'fs'       => $mount['fs'],
@@ -623,10 +846,17 @@ function naab_collect_storage()
 function naab_collect_network()
 {
     $httpsContext = naab_https_context();
+    // HTTP_HOST is client-supplied: only a syntactically valid host[:port]
+    // (or bracketed IPv6 literal) is reflected into the report.
+    $rawHost = naab_server('HTTP_HOST');
+    $requestHost = null;
+    if (is_string($rawHost) && preg_match('/^(?:[A-Za-z0-9._\-]+|\[[0-9A-Fa-f:]+\])(?::\d{1,5})?$/', trim($rawHost))) {
+        $requestHost = naab_safe_text(trim($rawHost), 253);
+    }
     $n = [
         'server_addr'   => naab_safe_text(naab_server('SERVER_ADDR'), 60),
         'server_name'   => naab_safe_text(naab_server('SERVER_NAME')),
-        'request_host'  => naab_safe_text(naab_server('HTTP_HOST')),
+        'request_host'  => $requestHost,
         'server_port'   => naab_safe_text(naab_server('SERVER_PORT'), 16),
         'protocol'      => naab_safe_text(naab_server('SERVER_PROTOCOL'), 30),
         'scheme'        => null,
@@ -639,18 +869,24 @@ function naab_collect_network()
         'client_ip'     => naab_client_ip(),
         'curl'          => null,
         'openssl'       => defined('OPENSSL_VERSION_TEXT') ? naab_safe_version(OPENSSL_VERSION_TEXT) : null,
-        'sockets'       => extension_loaded('sockets'),
+        'sockets'       => naab_extension_loaded('sockets'),
         'ipv4'          => null,
         'ipv6'          => null,
+        'ipv4_interface' => null,
+        'ipv6_interface' => null,
         'source'        => [],
     ];
 
-    if ($n['https_source'] === 'trusted_proxy' && $n['https']) {
+    // Scheme must agree with the HTTPS verdict: when forwarded headers were
+    // present but ignored as untrusted, REQUEST_SCHEME may still claim
+    // https, so report the scheme as unknown instead of contradicting it.
+    if ($n['https']) {
         $n['scheme'] = 'https';
-    } elseif (isset($_SERVER['REQUEST_SCHEME'])) {
-        $n['scheme'] = naab_safe_text($_SERVER['REQUEST_SCHEME'], 20);
-    } else {
-        $n['scheme'] = $n['https'] ? 'https' : 'http';
+    } elseif ($n['https_source'] !== 'untrusted_forwarded_ignored') {
+        $requestScheme = isset($_SERVER['REQUEST_SCHEME']) && is_string($_SERVER['REQUEST_SCHEME'])
+            ? strtolower(trim($_SERVER['REQUEST_SCHEME'])) : '';
+        // No evidence of a scheme must stay unknown, not fabricated "http".
+        $n['scheme'] = in_array($requestScheme, ['http', 'https'], true) ? $requestScheme : null;
     }
 
     if (function_exists('gethostname')) {
@@ -660,11 +896,15 @@ function naab_collect_network()
         $n['hostname'] = naab_safe_version(@php_uname('n'));
     }
 
-    if (!empty($n['server_addr']) && filter_var($n['server_addr'], FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
-        $n['ipv4'] = $n['server_addr'];
-    }
-    if (!empty($n['server_addr']) && filter_var($n['server_addr'], FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) {
-        $n['ipv6'] = $n['server_addr'];
+    if (!empty($n['server_addr']) && naab_valid_ip($n['server_addr'])) {
+        $mapped = naab_unmap_ipv4($n['server_addr']);
+        if ($mapped !== null) {
+            $n['ipv4'] = $mapped;
+        } elseif (strpos($n['server_addr'], ':') !== false) {
+            $n['ipv6'] = $n['server_addr'];
+        } else {
+            $n['ipv4'] = $n['server_addr'];
+        }
     }
 
     if (function_exists('curl_version')) {
@@ -698,7 +938,7 @@ function naab_collect_network()
                 $hasLoopAddr = false;
                 if (isset($entry['unicast']) && is_array($entry['unicast'])) {
                     foreach ($entry['unicast'] as $unicast) {
-                        if (!isset($unicast['address']) || filter_var($unicast['address'], FILTER_VALIDATE_IP) === false) {
+                        if (!isset($unicast['address']) || !naab_valid_ip($unicast['address'])) {
                             continue;
                         }
                         $address = $unicast['address'];
@@ -711,9 +951,13 @@ function naab_collect_network()
                         $addresses[] = $address;
                     }
                 }
-                $mac = isset($entry['mac']) && is_string($entry['mac']) && trim($entry['mac']) !== '00:00:00:00:00:00'
-                    ? naab_safe_text(trim($entry['mac']), 30) : null;
-                $mtu = isset($entry['mtu']) && is_numeric($entry['mtu']) && (int) $entry['mtu'] > 0
+                // MAC addresses are persistent hardware identifiers and are
+                // deliberately not collected or exported (the documented
+                // interface data is names, addresses, state and MTU only).
+                $mac = null;
+                // Windows reports 4294967295 (2^32-1) for loopback MTU; any
+                // value >= 2^31 is a sentinel, not a real interface MTU.
+                $mtu = isset($entry['mtu']) && is_numeric($entry['mtu']) && (int) $entry['mtu'] > 0 && (int) $entry['mtu'] < 2147483648
                     ? (int) $entry['mtu'] : null;
                 $isLoopback = $rawName === 'lo'
                     || stripos($rawName, 'loopback') !== false
@@ -745,7 +989,6 @@ function naab_collect_network()
                 continue;
             }
             $state = naab_read_file('/sys/class/net/' . $iface . '/operstate', 64);
-            $mac = naab_read_file('/sys/class/net/' . $iface . '/address', 64);
             $mtu = naab_read_file('/sys/class/net/' . $iface . '/mtu', 32);
             if (!isset($interfaceMap[$iface])) {
                 $interfaceMap[$iface] = [
@@ -761,11 +1004,11 @@ function naab_collect_network()
             if ($interfaceMap[$iface]['state'] === null && $state !== null) {
                 $interfaceMap[$iface]['state'] = naab_safe_text(trim($state), 20);
             }
-            if ($interfaceMap[$iface]['mac'] === null && $mac !== null && trim($mac) !== '00:00:00:00:00:00') {
-                $interfaceMap[$iface]['mac'] = naab_safe_text(trim($mac), 30);
-            }
             if ($interfaceMap[$iface]['mtu'] === null && $mtu !== null && ctype_digit(trim($mtu))) {
-                $interfaceMap[$iface]['mtu'] = (int) trim($mtu);
+                $mtuValue = (int) trim($mtu);
+                if ($mtuValue > 0 && $mtuValue < 2147483648) {
+                    $interfaceMap[$iface]['mtu'] = $mtuValue;
+                }
             }
         }
     }
@@ -773,27 +1016,112 @@ function naab_collect_network()
     $n['interfaces'] = array_values($interfaceMap);
 
     // Derive a visible IPv4/IPv6 address from the interface list only when the
-    // web server did not provide SERVER_ADDR. Prefer active, non-loopback links.
+    // web server did not provide SERVER_ADDR. Link-local and loopback
+    // addresses are never presented as the server address; global addresses
+    // win over private/ULA ones, and the chosen interface is recorded.
     if ($n['ipv4'] === null || $n['ipv6'] === null) {
+        $scopeOf = function ($ip) {
+            // Classify the embedded IPv4 of a mapped address by IPv4 rules
+            // (::ffff:127.0.0.1 is loopback, not "global" by its zero prefix).
+            $mappedEarly = naab_unmap_ipv4($ip);
+            if ($mappedEarly !== null) {
+                $ip = $mappedEarly;
+            }
+            $bin = naab_ip_bin($ip);
+            if ($bin === false) {
+                return 'invalid';
+            }
+            if (strlen($bin) === 4) {
+                $b0 = ord($bin[0]);
+                $b1 = ord($bin[1]);
+                $b2 = ord($bin[2]);
+                if ($b0 === 127) {
+                    return 'loopback';
+                }
+                if ($b0 === 169 && $b1 === 254) {
+                    return 'link_local';
+                }
+                if ($b0 === 10 || ($b0 === 172 && $b1 >= 16 && $b1 <= 31) || ($b0 === 192 && $b1 === 168)) {
+                    return 'private';
+                }
+                if ($b0 === 100 && ($b1 & 0xc0) === 0x40) {
+                    return 'shared'; // CGNAT 100.64.0.0/10: not globally routable
+                }
+                if ($b0 === 0 || $b0 >= 224
+                    || ($b0 === 192 && $b1 === 0 && $b2 === 2)
+                    || ($b0 === 198 && $b1 === 51 && $b2 === 100)
+                    || ($b0 === 203 && $b1 === 0 && $b2 === 113)) {
+                    return 'reserved'; // 0/8, documentation ranges, multicast/reserved 224/4
+                }
+                return 'global';
+            }
+            if ($bin === "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01") {
+                return 'loopback';
+            }
+            if ($bin === str_repeat("\x00", 16)) {
+                return 'reserved'; // :: unspecified
+            }
+            $first = ord($bin[0]);
+            $second = ord($bin[1]);
+            if ($first === 0xfe && ($second & 0xc0) === 0x80) {
+                return 'link_local';
+            }
+            if (($first & 0xfe) === 0xfc) {
+                return 'private';
+            }
+            if (($first & 0xff) === 0xff) {
+                return 'reserved'; // multicast ff00::/8
+            }
+            if ($first === 0x20 && $second === 0x01 && ord($bin[2]) === 0x0d && ord($bin[3]) === 0xb8) {
+                return 'reserved'; // documentation 2001:db8::/32
+            }
+            return 'global';
+        };
         $passes = [
-            function ($iface) { return empty($iface['loopback']) && $iface['state'] === 'up'; },
-            function ($iface) { return empty($iface['loopback']); },
-            function ($iface) { return true; },
+            function ($iface, $scope) { return empty($iface['loopback']) && $iface['state'] === 'up' && $scope === 'global'; },
+            function ($iface, $scope) { return empty($iface['loopback']) && $scope === 'global'; },
+            function ($iface, $scope) { return empty($iface['loopback']) && $iface['state'] === 'up' && $scope === 'private'; },
+            function ($iface, $scope) { return empty($iface['loopback']) && $scope === 'private'; },
+            // CGNAT-only hosts have no global/private address at all; their
+            // shared address is still the honest last-resort server address.
+            function ($iface, $scope) { return empty($iface['loopback']) && $iface['state'] === 'up' && $scope === 'shared'; },
+            function ($iface, $scope) { return empty($iface['loopback']) && $scope === 'shared'; },
         ];
         foreach ($passes as $match) {
             foreach ($n['interfaces'] as $iface) {
-                if (!$match($iface)) {
-                    continue;
-                }
                 foreach ($iface['addresses'] as $address) {
                     $ip = explode('/', $address, 2)[0];
-                    if ($n['ipv4'] === null && filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
-                        $n['ipv4'] = $ip;
+                    if (!naab_valid_ip($ip)) {
+                        continue;
                     }
-                    if ($n['ipv6'] === null && filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) {
-                        $n['ipv6'] = $ip;
+                    $scope = $scopeOf($ip);
+                    if ($scope === 'loopback' || $scope === 'link_local' || $scope === 'invalid' || $scope === 'reserved') {
+                        continue;
+                    }
+                    if (!$match($iface, $scope)) {
+                        continue;
+                    }
+                    $mapped = naab_unmap_ipv4($ip);
+                    if ($mapped !== null) {
+                        if ($n['ipv4'] === null) {
+                            $n['ipv4'] = $mapped;
+                            $n['ipv4_interface'] = $iface['name'];
+                        }
+                    } elseif (strpos($ip, ':') !== false) {
+                        if ($n['ipv6'] === null) {
+                            $n['ipv6'] = $ip;
+                            $n['ipv6_interface'] = $iface['name'];
+                        }
+                    } else {
+                        if ($n['ipv4'] === null) {
+                            $n['ipv4'] = $ip;
+                            $n['ipv4_interface'] = $iface['name'];
+                        }
                     }
                 }
+            }
+            if ($n['ipv4'] !== null && $n['ipv6'] !== null) {
+                break;
             }
         }
     }
@@ -803,7 +1131,11 @@ function naab_collect_network()
         $n['source'][] = '/etc/resolv.conf';
         foreach (preg_split('/\r?\n/', $resolv) as $line) {
             if (preg_match('/^\s*nameserver\s+(\S+)/i', $line, $m)) {
-                if (filter_var($m[1], FILTER_VALIDATE_IP) !== false) {
+                // Link-local resolvers may carry a zone id (fe80::1%eth0),
+                // which filter_var rejects; validate the bare address and
+                // keep the resolver token as written.
+                $addrBase = strpos($m[1], '%') !== false ? substr($m[1], 0, strpos($m[1], '%')) : $m[1];
+                if (naab_valid_ip($addrBase)) {
                     $n['dns'][] = $m[1];
                 }
                 if (count($n['dns']) >= 5) {

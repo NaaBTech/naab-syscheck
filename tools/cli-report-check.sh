@@ -6,8 +6,7 @@ set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-TMP="${TMPDIR:-/tmp}/naab-cli-$$"
-mkdir -p "$TMP"
+TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 HOME="$TMP" php naab-syscheck.php --storage
