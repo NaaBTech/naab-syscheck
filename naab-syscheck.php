@@ -10597,10 +10597,12 @@ function naab_render_settings($csrf, $nonce, array $settings, array $messages = 
     }
     $html .= '</section>';
 
+    $html .= '<section class="settings-card">';
     $html .= '<div class="field"><label for="set-confirm-pw">' . naab_e(naab_label('settings.current_password')) . '</label>';
     $html .= '<div class="pw-wrap"><input id="set-confirm-pw" name="current_password" type="password" maxlength="1024" autocomplete="current-password" spellcheck="false" aria-describedby="hint-stepup">';
     $html .= '<button type="button" class="pw-toggle" aria-pressed="false" data-toggle-password="set-confirm-pw" data-label-show="' . naab_e(naab_label('ui.show_password')) . '" data-label-hide="' . naab_e(naab_label('ui.hide_password')) . '">' . naab_e(naab_label('ui.show_password')) . '</button></div>';
     $html .= '<p class="field-hint" id="hint-stepup">' . naab_e(naab_label('settings.stepup_hint')) . '</p></div>';
+    $html .= '</section>';
 
     $html .= '<div class="settings-actions"><button class="btn btn-primary" type="submit">' . naab_icon('check') . naab_e(naab_label('settings.save')) . '</button></div>';
     $html .= '</form>';
@@ -11736,7 +11738,14 @@ function naab_handle_settings($nonce)
         $pwHash = NaabStore::passwordHash();
         if (!is_string($pwHash) || strlen($currentPw) > 4096 || !password_verify($currentPw, $pwHash)) {
             $throttle->penaltyDelay($reservedFails);
-            $messages[] = ['type' => 'error', 'text' => $throttle->remainingLockSeconds() > 0 ? 'settings.err_locked' : 'settings.err_reauth'];
+            $lockSeconds = $throttle->remainingLockSeconds();
+            if ($lockSeconds > 0) {
+                http_response_code(429);
+                header('Retry-After: ' . $lockSeconds);
+                $messages[] = ['type' => 'error', 'text' => 'settings.err_locked'];
+            } else {
+                $messages[] = ['type' => 'error', 'text' => 'settings.err_reauth'];
+            }
             echo naab_render_settings(naab_csrf_token(), $nonce, $stored, $messages);
             return;
         }
@@ -11812,9 +11821,18 @@ function naab_handle_change_password($nonce)
             }
             if ($changeResult !== 'ok') {
                 $throttle->penaltyDelay($reservedFails);
-                $errorKey = $changeResult === 'save_failed'
-                    ? 'settings.err_save'
-                    : ($throttle->remainingLockSeconds() > 0 ? 'settings.err_locked' : 'settings.err_current');
+                if ($changeResult === 'save_failed') {
+                    $errorKey = 'settings.err_save';
+                } else {
+                    $lockSeconds = $throttle->remainingLockSeconds();
+                    if ($lockSeconds > 0) {
+                        http_response_code(429);
+                        header('Retry-After: ' . $lockSeconds);
+                        $errorKey = 'settings.err_locked';
+                    } else {
+                        $errorKey = 'settings.err_current';
+                    }
+                }
                 $messages[] = ['type' => 'error', 'text' => $errorKey];
             } else {
                 $throttle->clear();

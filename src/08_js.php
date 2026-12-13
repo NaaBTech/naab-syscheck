@@ -1046,7 +1046,14 @@ function naab_handle_settings($nonce)
         $pwHash = NaabStore::passwordHash();
         if (!is_string($pwHash) || strlen($currentPw) > 4096 || !password_verify($currentPw, $pwHash)) {
             $throttle->penaltyDelay($reservedFails);
-            $messages[] = ['type' => 'error', 'text' => $throttle->remainingLockSeconds() > 0 ? 'settings.err_locked' : 'settings.err_reauth'];
+            $lockSeconds = $throttle->remainingLockSeconds();
+            if ($lockSeconds > 0) {
+                http_response_code(429);
+                header('Retry-After: ' . $lockSeconds);
+                $messages[] = ['type' => 'error', 'text' => 'settings.err_locked'];
+            } else {
+                $messages[] = ['type' => 'error', 'text' => 'settings.err_reauth'];
+            }
             echo naab_render_settings(naab_csrf_token(), $nonce, $stored, $messages);
             return;
         }
@@ -1122,9 +1129,18 @@ function naab_handle_change_password($nonce)
             }
             if ($changeResult !== 'ok') {
                 $throttle->penaltyDelay($reservedFails);
-                $errorKey = $changeResult === 'save_failed'
-                    ? 'settings.err_save'
-                    : ($throttle->remainingLockSeconds() > 0 ? 'settings.err_locked' : 'settings.err_current');
+                if ($changeResult === 'save_failed') {
+                    $errorKey = 'settings.err_save';
+                } else {
+                    $lockSeconds = $throttle->remainingLockSeconds();
+                    if ($lockSeconds > 0) {
+                        http_response_code(429);
+                        header('Retry-After: ' . $lockSeconds);
+                        $errorKey = 'settings.err_locked';
+                    } else {
+                        $errorKey = 'settings.err_current';
+                    }
+                }
                 $messages[] = ['type' => 'error', 'text' => $errorKey];
             } else {
                 $throttle->clear();

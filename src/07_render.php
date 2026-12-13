@@ -689,10 +689,12 @@ function naab_render_settings($csrf, $nonce, array $settings, array $messages = 
     }
     $html .= '</section>';
 
+    $html .= '<section class="settings-card">';
     $html .= '<div class="field"><label for="set-confirm-pw">' . naab_e(naab_label('settings.current_password')) . '</label>';
     $html .= '<div class="pw-wrap"><input id="set-confirm-pw" name="current_password" type="password" maxlength="1024" autocomplete="current-password" spellcheck="false" aria-describedby="hint-stepup">';
     $html .= '<button type="button" class="pw-toggle" aria-pressed="false" data-toggle-password="set-confirm-pw" data-label-show="' . naab_e(naab_label('ui.show_password')) . '" data-label-hide="' . naab_e(naab_label('ui.hide_password')) . '">' . naab_e(naab_label('ui.show_password')) . '</button></div>';
     $html .= '<p class="field-hint" id="hint-stepup">' . naab_e(naab_label('settings.stepup_hint')) . '</p></div>';
+    $html .= '</section>';
 
     $html .= '<div class="settings-actions"><button class="btn btn-primary" type="submit">' . naab_icon('check') . naab_e(naab_label('settings.save')) . '</button></div>';
     $html .= '</form>';
