@@ -48,6 +48,8 @@ button{font:inherit;color:inherit}
 .btn-primary:hover{background:#3a5fb8;border-color:#3a5fb8}
 .btn-quiet{border-color:transparent;background:transparent;color:var(--muted)}
 .btn-quiet:hover{background:var(--elev);color:var(--text)}
+#copy-report.ok{color:var(--good);border-color:var(--good-line)}
+#copy-report.copy-failed{color:#ffb3b8;border-color:var(--crit-line)}
 /* ---------- shell ---------- */
 .shell{max-width:1560px;margin:0 auto;display:grid;grid-template-columns:264px minmax(0,1fr);gap:18px;padding:18px 20px 42px;align-items:start}
 .shell>*{min-width:0}
@@ -94,7 +96,8 @@ button{font:inherit;color:inherit}
 .section{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);margin-top:16px;box-shadow:var(--shadow);overflow:hidden;scroll-margin-top:126px}
 .section-head{border-bottom:1px solid var(--line);background:#1d2634;transition:border-color .15s}
 .sec-heading{margin:0;font-size:inherit;font-weight:inherit;line-height:inherit}
-.section-toggle{width:100%;display:flex;align-items:center;gap:11px;padding:14px 18px;border:0;background:transparent;text-align:start;cursor:pointer;color:inherit;transition:background .15s}
+.section-toggle{width:100%;display:flex;align-items:center;gap:11px;padding:14px 18px;border:0;background:transparent;text-align:start;color:inherit;transition:background .15s}
+button.section-toggle{cursor:pointer}
 .section-toggle:hover{background:rgba(100,143,240,.06)}
 .section-toggle:focus-visible{outline-offset:-2px}
 .sec-icon{width:34px;height:34px;border-radius:10px;background:var(--accent-soft);color:#a9c1ff;display:grid;place-items:center;flex:none;border:1px solid var(--accent-line)}
@@ -106,7 +109,13 @@ button{font:inherit;color:inherit}
 .section-toggle[aria-expanded="true"] .sec-chevron{transform:rotate(180deg);color:var(--text)}
 .has-js .section.is-collapsed .section-head{border-bottom-color:transparent}
 .has-js .section.is-collapsed .section-body{display:none}
-html:not(.has-js) .section-toggle,html:not(.has-js) #toggle-sections,html:not(.has-js) #expand-all,html:not(.has-js) .js-only{display:none}
+html:not(.has-js) #toggle-sections,html:not(.has-js) #expand-all,html:not(.has-js) .js-only{display:none}
+/* No-JS: sections stay expanded under plain headings (the toggle button
+   is created by JS), and JS-only password toggles / strength meters on
+   auth and settings pages are hidden instead of sitting there dead. */
+html:not(.has-js) .sec-chevron{display:none}
+html:not(.has-js) .pw-toggle,html:not(.has-js) .strength{display:none}
+@media screen{[hidden]{display:none!important}}
 .print-head .section-head-static{display:flex;align-items:center;gap:11px;padding:12px 16px}
 .count-pill{font-size:11px;font-weight:700;border-radius:999px;padding:2px 8px;border:1px solid var(--line);color:var(--muted);background:var(--bg-2);white-space:nowrap}
 .count-pill.critical{color:#ffb3b8;background:var(--crit-bg);border-color:var(--crit-line)}
@@ -123,7 +132,7 @@ html:not(.has-js) .section-toggle,html:not(.has-js) #toggle-sections,html:not(.h
 .group{padding:13px 18px 6px}
 .group+.group{border-top:1px dashed var(--line-soft)}
 .group h3,.group h2{font-size:11px;text-transform:uppercase;letter-spacing:.1em;color:var(--dim);margin:2px 0 6px;font-weight:700}
-.group-note{font-size:11.5px;color:var(--muted);margin:2px 0 8px;display:flex;gap:6px;align-items:flex-start}
+.group-note{unicode-bidi:plaintext;font-size:11.5px;color:var(--muted);margin:2px 0 8px;display:flex;gap:6px;align-items:flex-start}
 .group-note .icon{width:13px;height:13px;margin-top:2px;color:var(--dim)}
 /* ---------- key/value tables ---------- */
 table.kv{width:100%;border-collapse:collapse;font-size:13.4px}
@@ -267,6 +276,15 @@ table.grid details.det{margin-top:4px;max-width:380px}
 .page-foot a:hover,.auth-foot a:hover{color:var(--accent);border-bottom-color:var(--accent)}
 .foot-links{display:inline-flex;align-items:center;gap:10px;flex-wrap:wrap}
 /* ---------- responsive ---------- */
+/* Icon-only topbar from 1240px down: with labelled buttons the topbar
+   wraps to two rows well above the single-column shell breakpoint
+   (around 1121-1170px) and would cover the sticky toolbar. */
+@media (max-width:1240px){
+  .brand-sub{display:none}
+  .top-actions{gap:6px}
+  .top-actions .btn{padding:8px}
+  .top-actions .btn .lbl{display:none}
+}
 @media (max-width:1120px){
   .shell{grid-template-columns:minmax(0,1fr);padding:14px 14px 30px;gap:10px}
   .sidebar{position:static;max-height:none;padding:9px;overflow:visible}
@@ -279,12 +297,6 @@ table.grid details.det{margin-top:4px;max-width:380px}
   .hero{border-radius:14px;padding:18px}
   .hero h1,.hero-h1{font-size:20px}
   .toolbar{top:65px}
-  /* Compact the topbar from this tier up: with labelled buttons it wraps
-     to two rows (~105px) and would cover the sticky toolbar at top:65px. */
-  .brand-sub{display:none}
-  .top-actions{gap:6px}
-  .btn{padding:8px}
-  .btn .lbl{display:none}
 }
 @media (max-width:860px){
   .stats{grid-template-columns:repeat(3,minmax(0,1fr))}
@@ -292,7 +304,10 @@ table.grid details.det{margin-top:4px;max-width:380px}
   .stat b{font-size:19px}
   .topbar-in{padding:8px 12px;gap:8px;min-height:58px}
   .toolbar{top:59px}
-  html{scroll-padding-top:124px}
+  /* The sticky toolbar wraps to two rows at this width; anchor jumps
+     must clear topbar + wrapped toolbar, not just the topbar. */
+  html{scroll-padding-top:170px}
+  .section{scroll-margin-top:170px}
   .top-actions{gap:4px}
   .btn{padding:6px 8px;font-size:12px}
   table.kv th{width:38%}

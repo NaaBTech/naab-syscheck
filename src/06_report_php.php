@@ -49,7 +49,7 @@ function naab_ini_specs()
             'desc' => 'ini.desc.upload_max_filesize',
         ],
         'max_file_uploads' => [
-            'type' => 'count_min', 'unit' => 'count', 'min' => 5, 'recommended' => '20',
+            'type' => 'count_min', 'unit' => 'count', 'min' => 20, 'recommended' => '20',
             'desc' => 'ini.desc.max_file_uploads',
         ],
         'default_socket_timeout' => [
@@ -135,7 +135,7 @@ function naab_ini_specs()
             'desc' => 'ini.desc.session_use_cookies',
         ],
         'session.gc_maxlifetime' => [
-            'type' => 'seconds_min', 'unit' => 'seconds', 'min' => 600, 'recommended' => '≥ 1440 seconds',
+            'type' => 'seconds_min', 'unit' => 'seconds', 'min' => 1440, 'recommended' => '≥ 1440 seconds',
             'desc' => 'ini.desc.session_gc_maxlifetime',
         ],
         'session.save_handler' => [
@@ -190,7 +190,7 @@ function naab_ini_specs()
             'type' => 'info', 'recommended' => '—', 'desc' => 'ini.desc.sys_temp_dir',
         ],
         'max_input_nesting_level' => [
-            'type' => 'count_min', 'unit' => 'count', 'min' => 32, 'recommended' => '64+', 'desc' => 'ini.desc.generic',
+            'type' => 'count_min', 'unit' => 'count', 'min' => 64, 'recommended' => '64+', 'desc' => 'ini.desc.generic',
         ],
         'html_errors' => [
             'type' => 'context_bool', 'context' => 'html_errors', 'expect' => false, 'recommended' => 'Off', 'desc' => 'ini.desc.html_errors',
@@ -314,7 +314,10 @@ function naab_ini_format_value($name, $value, $unit = null)
         }
         $seconds = (int) $raw;
         if ($seconds < 0) {
-            return naab_t('ui.unlimited') . ' (-1)';
+            // max_input_time=-1 means "use max_execution_time", not unlimited.
+            return $name === 'max_input_time'
+                ? naab_t('ini.max_input_time_inherit')
+                : naab_t('ui.unlimited') . ' (-1)';
         }
         $specsForZero = naab_ini_specs();
         if ($seconds === 0 && isset($specsForZero[$name]['zero_unlimited'])) {
@@ -563,8 +566,14 @@ function naab_build_php_runtime(array $ctx)
         ]),
         naab_item('php.log_errors', naab_fmt_bool(naab_ini_bool($p['log_errors'])), NStatus::INFO),
         naab_item('php.display_errors', in_array(strtolower(trim((string) $p['display_errors'])), ['stdout', 'stderr'], true) ? strtolower(trim((string) $p['display_errors'])) : naab_fmt_bool(naab_ini_bool($p['display_errors'])), NStatus::INFO),
-        naab_item('php.session_support', $p['session_enabled'] ? naab_t('ui.available') : naab_t('ui.not_available'), $p['session_enabled'] ? NStatus::GOOD : NStatus::WARNING, ['availability' => $p['session_enabled'] ? 'available' : 'not_available']),
-        naab_item('php.opcache_available', $p['opcache_available'] ? naab_t('ui.available') : naab_t('ui.not_available'), $p['opcache_available'] ? NStatus::GOOD : NStatus::INFO, ['availability' => $p['opcache_available'] ? 'available' : 'not_available']),
+        // Tri-state: null means unobservable (function/extension check
+        // disabled), reported Unknown/restricted, never a definite No.
+        !isset($p['session_enabled']) || $p['session_enabled'] === null
+            ? naab_item('php.session_support', null, NStatus::UNKNOWN, ['availability' => 'restricted'])
+            : naab_item('php.session_support', $p['session_enabled'] ? naab_t('ui.available') : naab_t('ui.not_available'), $p['session_enabled'] ? NStatus::GOOD : NStatus::WARNING, ['availability' => $p['session_enabled'] ? 'available' : 'not_available']),
+        !isset($p['opcache_available']) || $p['opcache_available'] === null
+            ? naab_item('php.opcache_available', null, NStatus::UNKNOWN, ['availability' => 'restricted'])
+            : naab_item('php.opcache_available', $p['opcache_available'] ? naab_t('ui.available') : naab_t('ui.not_available'), $p['opcache_available'] ? NStatus::GOOD : NStatus::INFO, ['availability' => $p['opcache_available'] ? 'available' : 'not_available']),
     ]);
 
     $memPercent = null;
@@ -767,7 +776,11 @@ function naab_ini_assess(array $ctx, $name)
     $spec = isset($specs[$name]) ? $specs[$name] : ['type' => 'info', 'recommended' => '—', 'desc' => 'ini.desc.generic'];
     $local = naab_ini_get($ctx, $name, 'local');
     $master = naab_ini_get($ctx, $name, 'master');
-    $exists = isset($ctx['php_config']['directives'][$name]) || naab_safe_ini_get($name) !== false;
+    $iniObservable = isset($ctx['php_config']['ini_available'])
+        ? (bool) $ctx['php_config']['ini_available']
+        : (function_exists('ini_get_all') || function_exists('ini_get'));
+    $exists = isset($ctx['php_config']['directives'][$name])
+        || ($iniObservable && naab_safe_ini_get($name) !== false);
     $recommended = isset($spec['recommended']) ? $spec['recommended'] : '—';
     $rec = ($recommended !== '—' && $recommended !== '') ? 'rec.value|' . $recommended : null;
     $type = isset($spec['type']) ? $spec['type'] : 'info';
@@ -782,10 +795,16 @@ function naab_ini_assess(array $ctx, $name)
     $masterDisplay = null;
 
     if (!$exists) {
+        // Absent from the table AND no ini function can observe it is
+        // Unknown, not "Not supported": with ini_get+ini_get_all disabled
+        // every directive would otherwise be fabricated as unsupported.
+        $unobservable = !$iniObservable;
         return [
             'name' => $name, 'spec' => $spec, 'status' => NStatus::UNKNOWN,
-            'availability' => 'not_supported', 'display' => naab_t('ui.not_supported'),
-            'master_display' => naab_t('ui.not_supported'), 'rec' => null,
+            'availability' => $unobservable ? 'unknown' : 'not_supported',
+            'display' => $unobservable ? naab_t('ui.unknown') : naab_t('ui.not_supported'),
+            'master_display' => $unobservable ? naab_t('ui.unknown') : naab_t('ui.not_supported'),
+            'rec' => null,
             'details' => [], 'raw' => null, 'configured' => false, 'overridden' => false,
             'desc' => $desc, 'unit' => $unit, 'recommended' => $recommended, 'type' => $type,
         ];
@@ -818,16 +837,18 @@ function naab_ini_assess(array $ctx, $name)
         // current value in that case (never cast '' to a fabricated 0).
         $runtimeMask = naab_error_reporting_runtime();
         $errorReportingMask = is_numeric($localRaw) ? (int) $localRaw : $runtimeMask;
-        $masterMask = is_numeric($masterRaw) ? (int) $masterRaw : $runtimeMask;
+        // Master must not be fabricated from the (possibly overridden)
+        // runtime mask when no master value is observable.
+        $masterMask = is_numeric($masterRaw) ? (int) $masterRaw : null;
         $currentDisplay = naab_error_reporting_text($errorReportingMask);
-        $masterDisplay = naab_error_reporting_text($masterMask);
+        $masterDisplay = $masterMask !== null ? naab_error_reporting_text($masterMask) : naab_t('ui.unknown');
         $details[] = ['label' => 'ini.raw_value', 'value' => $errorReportingMask !== null ? (string) $errorReportingMask : naab_t('ui.unknown')];
         $rec = null;
     } elseif ($name === 'upload_tmp_dir' && $localRaw === '') {
         $upload = naab_upload_tmp_info();
         if ($upload['path'] !== null) {
             $currentDisplay = naab_t('ini.upload_tmp_default') . ': ' . naab_mask_path($upload['path']);
-            $details[] = ['label' => 'details.writable', 'value' => $upload['writable'] ? naab_t('ui.yes') : naab_t('ui.no')];
+            $details[] = ['label' => 'details.writable', 'value' => $upload['writable'] === null ? naab_t('ui.unknown') : ($upload['writable'] ? naab_t('ui.yes') : naab_t('ui.no'))];
         } else {
             $currentDisplay = naab_t('ini.upload_tmp_unavailable');
         }
@@ -893,8 +914,18 @@ function naab_ini_assess(array $ctx, $name)
         }
     }
     if ($name === 'session.cookie_samesite' && strtolower($localRaw) === 'none') {
-        // SameSite=None is valid (and required cross-site) only with Secure.
-        $status = naab_is_https() ? NStatus::GOOD : NStatus::WARNING;
+        // SameSite=None is valid only with Secure; browsers reject
+        // None without session.cookie_secure even on HTTPS.
+        $cookieSecure = naab_ini_bool(naab_ini_get($ctx, 'session.cookie_secure', 'local'));
+        $status = (naab_is_https() && $cookieSecure === true) ? NStatus::GOOD : NStatus::WARNING;
+    }
+    if ($name === 'date.timezone' && $localRaw !== '') {
+        $validTz = function_exists('timezone_identifiers_list')
+            ? in_array($localRaw, timezone_identifiers_list(), true)
+            : true;
+        if (!$validTz) {
+            $status = NStatus::WARNING;
+        }
     }
     if ($name === 'open_basedir' || $name === 'session.save_path') {
         $status = NStatus::INFO;
@@ -932,7 +963,8 @@ function naab_build_php_config(array $ctx)
             $items[] = naab_item($name, $a['display'], $a['status'], [
                 'id'           => 'ini.' . $name,
                 'desc'         => $a['desc'],
-                'source'       => 'ini_get_all() / ini_get()',
+                'source'       => isset($ctx['php_config']['source']) && $ctx['php_config']['source'] !== null
+                    ? $ctx['php_config']['source'] : 'ini_get_all() / ini_get()',
                 'rec'          => $a['rec'],
                 'availability' => $a['availability'],
                 'details'      => $a['details'],
@@ -995,6 +1027,18 @@ function naab_build_software(array $ctx)
         'nginx' => 'sw.nginx', 'apache' => 'sw.apache', 'litespeed' => 'sw.litespeed', 'php_fpm' => 'sw.php_fpm',
     ];
 
+    $runtimeVersion = isset($ctx['php']['version']) ? (string) $ctx['php']['version'] : PHP_VERSION;
+    $pythonSameBinary = false;
+    if (isset($sw['items']['python'], $sw['items']['python3'])
+        && $sw['items']['python']['binary'] !== null && $sw['items']['python3']['binary'] !== null
+        && $sw['items']['python']['version'] !== null
+        && $sw['items']['python']['version'] === $sw['items']['python3']['version']) {
+        $pythonReal = naab_fs_realpath($sw['items']['python']['binary']);
+        $python3Real = naab_fs_realpath($sw['items']['python3']['binary']);
+        $pythonSameBinary = ($pythonReal !== false && $python3Real !== false && $pythonReal === $python3Real)
+            || $sw['items']['python']['binary'] === $sw['items']['python3']['binary'];
+    }
+    $statusByKey = [];
     foreach (naab_software_groups() as $groupKey => $keys) {
         $items = [];
         foreach ($keys as $key) {
@@ -1018,7 +1062,12 @@ function naab_build_software(array $ctx)
                 $lifecycle = naab_lifecycle_assess($lifecycleKeys[$key], $entry['version']);
             }
 
-            if ($entry['binary'] === null && !$metadata) {
+            if ($entry['binary'] === null && !$metadata && !empty($entry['existence_unknown'])) {
+                // Existence predicate disabled: absence is unprovable.
+                $state = naab_t('sw.state_execution_unavailable');
+                $status = NStatus::UNKNOWN;
+                $availability = 'restricted';
+            } elseif ($entry['binary'] === null && !$metadata) {
                 $state = naab_t('sw.state_not_detected');
                 $status = NStatus::INFO;
                 $availability = 'not_detected';
@@ -1100,7 +1149,20 @@ function naab_build_software(array $ctx)
                 $desc = 'desc.sw_lifecycle_security';
             }
             $valueField = $entry['version'] !== null ? $entry['version'] : naab_t('ui.unknown');
-            $items[] = naab_item($labelKey, $valueField, $status, [
+            // PHP CLI/FPM at the runtime version is the same EOL finding as
+            // php.version: reference it (copying its status) instead of
+            // counting a second WARNING. A differing version stays counted.
+            $reference = null;
+            if (($key === 'php_cli' || $key === 'php_fpm')
+                && $entry['version'] !== null && (string) $entry['version'] === $runtimeVersion) {
+                $reference = 'php.version';
+                $status = naab_php_version_assessment($runtimeVersion)['status'];
+            } elseif ($key === 'python' && $pythonSameBinary && isset($statusByKey['python3'])) {
+                $reference = 'sw.python3';
+                $status = $statusByKey['python3'];
+            }
+            $statusByKey[$key] = $status;
+            $itemExtra = [
                 'id'           => 'sw.' . $key,
                 'desc'         => $desc,
                 'availability' => $availability,
@@ -1110,7 +1172,11 @@ function naab_build_software(array $ctx)
                 'raw'          => isset($entry['probe']['banner']) ? $entry['probe']['banner'] : null,
                 'cells'        => [$label, $binaryCell, $version, $state],
                 'search'       => $label . ' ' . $key . ' ' . (string) $version . ' ' . $binaryCell . ' ' . $state . ' ' . (string) $versionSource,
-            ]);
+            ];
+            if ($reference !== null) {
+                $itemExtra['reference'] = $reference;
+            }
+            $items[] = naab_item($labelKey, $valueField, $status, $itemExtra);
         }
         if ($items) {
             $groups[] = [
@@ -1163,23 +1229,29 @@ function naab_build_database(array $ctx)
     $items = [];
     foreach ($db['items'] as $key => $entry) {
         $name = isset($names[$key]) ? $names[$key] : $key;
-        $pdoCell = $entry['loaded'] && isset($entry['pdo_driver']) && $entry['pdo_driver'] !== null
+        $loaded = isset($entry['loaded']) ? $entry['loaded'] : null;
+        $pdoCell = $loaded && isset($entry['pdo_driver']) && $entry['pdo_driver'] !== null
             ? $entry['pdo_driver']
-            : ($entry['loaded'] ? naab_t('ui.not_applicable') : naab_t('ui.not_available'));
+            : ($loaded ? naab_t('ui.not_applicable') : ($loaded === null ? naab_t('ui.unknown') : naab_t('ui.not_available')));
         $versionCell = isset($entry['version']) && $entry['version'] !== null ? $entry['version'] : naab_t('ui.unknown');
-        $items[] = naab_item($name, $entry['loaded'] ? naab_t('ui.available') : naab_t('ui.not_available'), $entry['loaded'] ? NStatus::GOOD : NStatus::INFO, [
-            'id'           => 'db.' . $key,
-            'desc'         => 'desc.db_driver_scope',
-            'availability' => $entry['loaded'] ? 'installed' : 'not_installed',
-            'cells'        => [
-                $name,
-                $entry['loaded'] ? naab_t('ui.yes') : naab_t('ui.no'),
-                $pdoCell,
-                $versionCell,
-                naab_t('db.service_unknown'),
-            ],
-            'search'       => $key . ' ' . $name . ' ' . $pdoCell,
-        ]);
+        $items[] = naab_item(
+            $name,
+            $loaded === null ? null : ($loaded ? naab_t('ui.available') : naab_t('ui.not_available')),
+            $loaded === null ? NStatus::UNKNOWN : ($loaded ? NStatus::GOOD : NStatus::INFO),
+            [
+                'id'           => 'db.' . $key,
+                'desc'         => 'desc.db_driver_scope',
+                'availability' => $loaded === null ? 'restricted' : ($loaded ? 'installed' : 'not_installed'),
+                'cells'        => [
+                    $name,
+                    $loaded === null ? naab_t('ui.unknown') : ($loaded ? naab_t('ui.yes') : naab_t('ui.no')),
+                    $pdoCell,
+                    $versionCell,
+                    naab_t('db.service_unknown'),
+                ],
+                'search'       => $key . ' ' . $name . ' ' . $pdoCell,
+            ]
+        );
     }
 
     $groups[] = [
@@ -1209,53 +1281,106 @@ function naab_build_cache(array $ctx)
     }
     $c = $ctx['cache'];
     $groups = [];
-    $o = $c['opcache'];
+    $o = isset($c['opcache']) ? $c['opcache'] : null;
     // Older/synthetic contexts may not carry opcache_loaded; a status array
     // can only exist when the extension was loaded to produce it.
-    $opcacheLoaded = isset($c['opcache_loaded']) ? !empty($c['opcache_loaded']) : $o !== null;
+    $opcacheLoaded = array_key_exists('opcache_loaded', $c) ? $c['opcache_loaded'] : ($o !== null ? true : false);
+    if ($opcacheLoaded === null && $o !== null) {
+        $opcacheLoaded = true;
+    }
 
-    if (!$opcacheLoaded) {
+    if ($opcacheLoaded === null) {
+        $groups[] = naab_group('group.opcache', [
+            naab_item('cache.opcache_available', null, NStatus::UNKNOWN, ['desc' => 'desc.opcache_unavailable', 'availability' => 'restricted']),
+        ]);
+    } elseif (!$opcacheLoaded) {
         $groups[] = naab_group('group.opcache', [
             naab_item('cache.opcache_available', naab_t('ui.not_available'), NStatus::INFO, ['desc' => 'desc.opcache_unavailable', 'availability' => 'not_available']),
         ]);
     } elseif ($o !== null && !empty($o['enabled']) && empty($o['restricted'])) {
+        $hitRate = isset($o['hit_rate']) ? $o['hit_rate'] : null;
+        $hits = isset($o['hits']) ? $o['hits'] : null;
+        $misses = isset($o['misses']) ? $o['misses'] : null;
         $groups[] = naab_group('group.opcache', [
-            naab_item('cache.opcache_enabled', naab_t('ui.on'), NStatus::GOOD, ['source' => 'opcache_get_status(false)']),
-            naab_item('cache.opcache_hit_rate', $o['hit_rate'] !== null ? $o['hit_rate'] . '%' : null, NStatus::INFO),
-            naab_item('cache.opcache_hits', $o['hits'] !== null ? (string) $o['hits'] : null, NStatus::INFO),
-            naab_item('cache.opcache_misses', $o['misses'] !== null ? (string) $o['misses'] : null, NStatus::INFO),
-            naab_item('cache.opcache_scripts', $o['scripts'] !== null ? (string) $o['scripts'] : null, NStatus::INFO, ['desc' => 'desc.opcache_scripts']),
-            naab_item('cache.opcache_used_memory', naab_fmt_bytes($o['used_memory']), NStatus::INFO),
-            naab_item('cache.opcache_free_memory', naab_fmt_bytes($o['free_memory']), NStatus::INFO),
-            naab_item('cache.opcache_wasted', naab_fmt_bytes($o['wasted_memory']), NStatus::INFO),
-            naab_item('cache.opcache_restart_pending', $o['restart_pending'] ? naab_t('ui.yes') : naab_t('ui.no'), $o['restart_pending'] ? NStatus::WARNING : NStatus::GOOD),
-            naab_item('cache.opcache_jit', $o['jit'] === null ? null : naab_fmt_bool($o['jit']), NStatus::INFO),
+            naab_item('cache.opcache_enabled', naab_t('ui.on'), NStatus::GOOD, ['source' => 'opcache_get_status(false)', 'availability' => 'available']),
+            // n/a before any lookup (hits+misses=0), unknown if unobserved.
+            $hitRate !== null
+                ? naab_item('cache.opcache_hit_rate', $hitRate . '%', NStatus::INFO, ['availability' => 'available'])
+                : (($hits !== null && $misses !== null)
+                    ? naab_item('cache.opcache_hit_rate', naab_t('ui.not_available'), NStatus::INFO, ['availability' => 'not_available'])
+                    : naab_item('cache.opcache_hit_rate', null, NStatus::UNKNOWN, ['availability' => 'unknown'])),
+            naab_item('cache.opcache_hits', $hits !== null ? (string) $hits : null, NStatus::INFO, ['availability' => $hits !== null ? 'available' : 'unknown']),
+            naab_item('cache.opcache_misses', $misses !== null ? (string) $misses : null, NStatus::INFO, ['availability' => $misses !== null ? 'available' : 'unknown']),
+            naab_item('cache.opcache_scripts', isset($o['scripts']) && $o['scripts'] !== null ? (string) $o['scripts'] : null, NStatus::INFO, ['desc' => 'desc.opcache_scripts', 'availability' => isset($o['scripts']) && $o['scripts'] !== null ? 'available' : 'unknown']),
+            naab_item('cache.opcache_used_memory', naab_fmt_bytes(isset($o['used_memory']) ? $o['used_memory'] : null), NStatus::INFO, ['availability' => isset($o['used_memory']) && $o['used_memory'] !== null ? 'available' : 'unknown']),
+            naab_item('cache.opcache_free_memory', naab_fmt_bytes(isset($o['free_memory']) ? $o['free_memory'] : null), NStatus::INFO, ['availability' => isset($o['free_memory']) && $o['free_memory'] !== null ? 'available' : 'unknown']),
+            naab_item('cache.opcache_wasted', naab_fmt_bytes(isset($o['wasted_memory']) ? $o['wasted_memory'] : null), NStatus::INFO, ['availability' => isset($o['wasted_memory']) && $o['wasted_memory'] !== null ? 'available' : 'unknown']),
+            naab_item('cache.opcache_restart_pending', !empty($o['restart_pending']) ? naab_t('ui.yes') : naab_t('ui.no'), !empty($o['restart_pending']) ? NStatus::WARNING : NStatus::GOOD, ['availability' => 'available']),
+            naab_item('cache.opcache_jit', !isset($o['jit']) || $o['jit'] === null ? null : naab_fmt_bool($o['jit']), NStatus::INFO, ['availability' => isset($o['jit']) && $o['jit'] !== null ? 'available' : 'unknown']),
         ]);
     } elseif ($o !== null && !empty($o['restricted'])) {
+        $enabled = isset($o['enabled']) ? $o['enabled'] : null;
         $groups[] = naab_group('group.opcache', [
-            naab_item('cache.opcache_enabled', naab_t('ui.on'), NStatus::INFO, ['source' => 'ini_get()']),
+            $enabled === null
+                ? naab_item('cache.opcache_enabled', null, NStatus::UNKNOWN, ['source' => 'ini_get()', 'availability' => 'restricted'])
+                : naab_item('cache.opcache_enabled', $enabled ? naab_t('ui.on') : naab_t('ui.off'), $enabled ? NStatus::INFO : NStatus::WARNING, ['source' => 'ini_get()', 'availability' => 'restricted']),
             naab_item('cache.opcache_note', naab_t('ui.restricted'), NStatus::INFO, ['availability' => 'restricted']),
         ]);
     } elseif ($o !== null) {
         $groups[] = naab_group('group.opcache', [
-            naab_item('cache.opcache_enabled', naab_t('ui.off'), NStatus::WARNING, ['desc' => 'desc.opcache_disabled']),
+            naab_item('cache.opcache_enabled', naab_t('ui.off'), NStatus::WARNING, ['desc' => 'desc.opcache_disabled', 'availability' => 'available']),
         ]);
     } else {
         $groups[] = naab_group('group.opcache', [
-            naab_item('cache.opcache_available', naab_t('ui.not_available'), NStatus::INFO, ['desc' => 'desc.opcache_unavailable']),
+            naab_item('cache.opcache_available', naab_t('ui.not_available'), NStatus::INFO, ['desc' => 'desc.opcache_unavailable', 'availability' => 'not_available']),
         ]);
     }
 
-    $apcuAvailable = !empty($c['apcu']['available']);
-    $groups[] = naab_group('group.apcu', [
-        naab_item('cache.apcu_enabled', !$apcuAvailable ? naab_t('ui.not_available') : ($c['apcu']['enabled'] ? naab_t('ui.on') : naab_t('ui.off')), NStatus::INFO, ['availability' => $apcuAvailable ? 'available' : 'not_available']),
-        naab_item('cache.apcu_version', $apcuAvailable ? $c['apcu']['version'] : null, NStatus::INFO, ['availability' => $apcuAvailable ? 'available' : 'not_available']),
-    ]);
+    $apcu = isset($c['apcu']) && is_array($c['apcu']) ? $c['apcu'] : [];
+    $apcuAvailable = array_key_exists('available', $apcu) ? $apcu['available'] : false;
+    $apcuEnabled = isset($apcu['enabled']) ? $apcu['enabled'] : null;
+    if ($apcuAvailable === null) {
+        $groups[] = naab_group('group.apcu', [
+            naab_item('cache.apcu_enabled', null, NStatus::UNKNOWN, ['availability' => 'restricted']),
+            naab_item('cache.apcu_version', isset($apcu['version']) ? $apcu['version'] : null, NStatus::INFO, ['availability' => isset($apcu['version']) && $apcu['version'] !== null ? 'available' : 'restricted']),
+        ]);
+    } elseif (!$apcuAvailable) {
+        $groups[] = naab_group('group.apcu', [
+            naab_item('cache.apcu_enabled', naab_t('ui.not_available'), NStatus::INFO, ['availability' => 'not_available']),
+            naab_item('cache.apcu_version', naab_t('ui.not_available'), NStatus::INFO, ['availability' => 'not_available']),
+        ]);
+    } else {
+        $groups[] = naab_group('group.apcu', [
+            $apcuEnabled === null
+                ? naab_item('cache.apcu_enabled', null, NStatus::UNKNOWN, ['availability' => 'restricted'])
+                : naab_item('cache.apcu_enabled', $apcuEnabled ? naab_t('ui.on') : naab_t('ui.off'), NStatus::INFO, ['availability' => 'available']),
+            naab_item('cache.apcu_version', isset($apcu['version']) ? $apcu['version'] : null, NStatus::INFO, ['availability' => 'available']),
+        ]);
+    }
 
+    $realpath = isset($c['realpath']) && is_array($c['realpath']) ? $c['realpath'] : [];
+    $rpEnabled = isset($realpath['enabled']) ? $realpath['enabled'] : null;
+    $rpUsed = isset($realpath['size']) ? $realpath['size'] : null;
+    $rpCapacity = isset($realpath['capacity']) ? $realpath['capacity'] : null;
+    $rpEntries = isset($realpath['entries']) ? $realpath['entries'] : null;
+    $rpDetails = [];
+    if ($rpCapacity !== null) {
+        $rpDetails[] = ['label' => 'details.capacity', 'value' => naab_fmt_bytes($rpCapacity)];
+    }
+    if ($rpUsed !== null) {
+        $rpDetails[] = ['label' => 'details.used', 'value' => naab_fmt_bytes($rpUsed)];
+    }
     $groups[] = naab_group('group.realpath', [
-        naab_item('cache.realpath_enabled', $c['realpath']['enabled'] ? naab_t('ui.on') : naab_t('ui.off'), NStatus::INFO),
-        naab_item('cache.realpath_size', $c['realpath']['enabled'] ? naab_fmt_bytes($c['realpath']['size']) : null, NStatus::INFO),
-        naab_item('cache.realpath_entries', $c['realpath']['enabled'] && $c['realpath']['entries'] !== null ? (string) $c['realpath']['entries'] : null, NStatus::INFO),
+        $rpEnabled === null
+            ? naab_item('cache.realpath_enabled', null, NStatus::UNKNOWN, ['availability' => 'restricted', 'details' => $rpDetails])
+            : naab_item('cache.realpath_enabled', $rpEnabled ? naab_t('ui.on') : naab_t('ui.off'), NStatus::INFO, ['availability' => 'available', 'details' => $rpDetails]),
+        // Used size, labelled distinctly from capacity above.
+        $rpUsed !== null
+            ? naab_item('cache.realpath_size', naab_fmt_bytes($rpUsed), NStatus::INFO, ['availability' => 'available', 'details' => $rpDetails])
+            : naab_item('cache.realpath_size', $rpEnabled === false ? naab_t('ui.not_available') : null, $rpEnabled === false ? NStatus::INFO : NStatus::UNKNOWN, ['availability' => $rpEnabled === false ? 'not_available' : 'restricted']),
+        $rpEntries !== null
+            ? naab_item('cache.realpath_entries', (string) $rpEntries, NStatus::INFO, ['availability' => 'available'])
+            : naab_item('cache.realpath_entries', $rpEnabled === false ? naab_t('ui.not_available') : null, $rpEnabled === false ? NStatus::INFO : NStatus::UNKNOWN, ['availability' => $rpEnabled === false ? 'not_available' : 'restricted']),
     ]);
 
     return naab_section('cache', 'section.cache', 'bolt', $groups, ['note.cache_measurement']);
@@ -1315,7 +1440,7 @@ function naab_build_security(array $ctx)
         }
         // Same measurement, same status as the Web section. This is a
         // secondary representation and is not counted as another check.
-        $webItems[] = naab_item($labelKey, $value === null ? naab_t('ui.not_observable') : $value, $value !== null ? NStatus::INFO : NStatus::UNKNOWN, [
+        $webItems[] = naab_item($labelKey, $value === null ? naab_t('ui.not_observable') : $value, naab_header_status($name, $value), [
             'id'        => 'sec.ref.' . str_replace('-', '_', $name),
             'reference' => $labelKey,
             'desc'      => $desc,
@@ -1343,17 +1468,28 @@ function naab_build_security(array $ctx)
 
     $selinux = $security['selinux'];
     $apparmor = $security['apparmor'];
+    $containerUnknown = empty($security['container']['isolated']) && !empty($security['container']['unknown']);
     $groups[] = naab_group('group.os_security', [
-        naab_item('sec.selinux', $selinux === null ? null : naab_t('sec.selinux_' . $selinux), $selinux === 'enforcing' ? NStatus::GOOD : NStatus::INFO, ['desc' => 'desc.selinux']),
-        naab_item('sec.apparmor', $apparmor === null ? null : naab_t('sec.apparmor_' . $apparmor), $apparmor === 'enabled' ? NStatus::GOOD : NStatus::INFO),
-        naab_item('sec.container_isolation', $security['container']['isolated'] ? naab_environment_label($security['container']) : naab_t('env.none_detected'), NStatus::INFO),
+        !empty($security['selinux_unknown'])
+            ? naab_item('sec.selinux', null, NStatus::UNKNOWN, ['desc' => 'desc.selinux', 'availability' => 'restricted'])
+            : naab_item('sec.selinux', $selinux === null ? null : naab_t('sec.selinux_' . $selinux), $selinux === 'enforcing' ? NStatus::GOOD : NStatus::INFO, ['desc' => 'desc.selinux']),
+        !empty($security['apparmor_unknown'])
+            ? naab_item('sec.apparmor', null, NStatus::UNKNOWN, ['availability' => 'restricted'])
+            : naab_item('sec.apparmor', $apparmor === null ? null : naab_t('sec.apparmor_' . $apparmor), $apparmor === 'enabled' ? NStatus::GOOD : NStatus::INFO),
+        $containerUnknown
+            ? naab_item('sec.container_isolation', null, NStatus::UNKNOWN, ['availability' => 'restricted'])
+            : naab_item('sec.container_isolation', $security['container']['isolated'] ? naab_environment_label($security['container']) : naab_t('env.none_detected'), NStatus::INFO),
         naab_item('sec.php_user', $security['php_user'], NStatus::INFO, [
             'id' => 'sec.php_user',
             'desc' => 'desc.php_user',
             'source' => isset($security['php_user_source']) ? $security['php_user_source'] : null,
         ]),
-        naab_item('sec.shadow_readable', $security['shadow_readable'] === null ? null : ($security['shadow_readable'] ? naab_t('ui.yes') : naab_t('ui.no')), $security['shadow_readable'] ? NStatus::WARNING : NStatus::GOOD, ['desc' => 'desc.shadow']),
-        naab_item('sec.passwd_readable', $security['passwd_readable'] === null ? null : ($security['passwd_readable'] ? naab_t('ui.yes') : naab_t('ui.no')), NStatus::INFO, ['desc' => 'desc.passwd_readable']),
+        $security['shadow_readable'] === null
+            ? naab_item('sec.shadow_readable', null, NStatus::UNKNOWN, ['desc' => 'desc.shadow', 'availability' => !empty($security['shadow_unknown']) ? 'restricted' : 'unknown'])
+            : naab_item('sec.shadow_readable', $security['shadow_readable'] ? naab_t('ui.yes') : naab_t('ui.no'), $security['shadow_readable'] ? NStatus::WARNING : NStatus::GOOD, ['desc' => 'desc.shadow']),
+        $security['passwd_readable'] === null
+            ? naab_item('sec.passwd_readable', null, NStatus::UNKNOWN, ['desc' => 'desc.passwd_readable', 'availability' => !empty($security['passwd_unknown']) ? 'restricted' : 'unknown'])
+            : naab_item('sec.passwd_readable', $security['passwd_readable'] ? naab_t('ui.yes') : naab_t('ui.no'), NStatus::INFO, ['desc' => 'desc.passwd_readable']),
         naab_item('sec.process_label', $security['process_label'] !== null ? $security['process_label'] : naab_t('ui.not_observable'), $security['process_label'] !== null ? NStatus::INFO : NStatus::UNKNOWN, [
             'desc' => $security['process_label'] !== null ? 'desc.process_label_unclassified' : 'desc.process_label_unavailable',
             'source' => '/proc/self/attr/current',
@@ -1367,15 +1503,23 @@ function naab_build_security(array $ctx)
 
     // Writable application code or web root increases the impact of a compromise.
     $riskPaths = [];
+    $riskUnknownPaths = [];
     if (isset($ctx['permissions']['paths'])) {
-        foreach (['script', 'script_dir', 'doc_root'] as $riskKey) {
-            if (!empty($ctx['permissions']['paths'][$riskKey]['risk'])) {
+        foreach (['script', 'script_dir', 'doc_root', 'ini_file'] as $riskKey) {
+            if (!isset($ctx['permissions']['paths'][$riskKey])) {
+                continue;
+            }
+            $riskValue = isset($ctx['permissions']['paths'][$riskKey]['risk'])
+                ? $ctx['permissions']['paths'][$riskKey]['risk'] : false;
+            if ($riskValue === true) {
                 $riskPaths[] = $riskKey;
+            } elseif ($riskValue === null && !empty($ctx['permissions']['paths'][$riskKey]['available'])) {
+                $riskUnknownPaths[] = $riskKey;
             }
         }
     }
-    if ($riskPaths) {
-        $riskLabels = ['script' => 'perm.script', 'script_dir' => 'perm.script_dir', 'doc_root' => 'perm.doc_root'];
+    if ($riskPaths || $riskUnknownPaths) {
+        $riskLabels = ['script' => 'perm.script', 'script_dir' => 'perm.script_dir', 'doc_root' => 'perm.doc_root', 'ini_file' => 'perm.ini_file'];
         $riskItems = [];
         foreach ($riskPaths as $riskKey) {
             $riskItems[] = naab_item($riskLabels[$riskKey], naab_t('ui.yes'), NStatus::WARNING, [
@@ -1386,6 +1530,16 @@ function naab_build_security(array $ctx)
                 'availability' => 'available',
             ]);
         }
+        foreach ($riskUnknownPaths as $riskKey) {
+            // Writability unobservable: reference the permissions primary
+            // (UNKNOWN there) instead of asserting safe or risky.
+            $riskItems[] = naab_item($riskLabels[$riskKey], null, NStatus::UNKNOWN, [
+                'id' => 'sec.writable.' . $riskKey,
+                'reference' => 'perm.' . $riskKey,
+                'desc' => 'desc.perm_writable_risk',
+                'availability' => 'restricted',
+            ]);
+        }
         $groups[] = naab_group('group.permissions_risk', $riskItems, 'note.perm_writable_risk');
     }
 
@@ -1394,6 +1548,12 @@ function naab_build_security(array $ctx)
     if ($isRoot) {
         $groups[] = naab_group('group.security_alert', [
             naab_item('sec.running_as_root', naab_t('ui.yes'), NStatus::CRITICAL, ['desc' => 'desc.running_as_root', 'rec' => 'rec.running_as_root']),
+        ]);
+    } elseif (!isset($security['php_euid']) || $security['php_euid'] === null) {
+        // EUID unobservable: the check must not vanish (which read as
+        // "not root"); report UNKNOWN instead.
+        $groups[] = naab_group('group.security_alert', [
+            naab_item('sec.running_as_root', null, NStatus::UNKNOWN, ['desc' => 'desc.running_as_root', 'availability' => 'restricted']),
         ]);
     }
 
@@ -1431,12 +1591,20 @@ function naab_build_permissions(array $ctx)
             ]);
             continue;
         }
-        $risk = !empty($p['risk']);
+        $risk = array_key_exists('risk', $p) ? $p['risk'] : false;
         // Directories PHP must write to (uploads, sessions, temp) are not
         // healthy when merely readable; files only need to be readable.
         $writeRequired = in_array($key, ['upload_tmp', 'session_path', 'sys_temp'], true);
-        $status = $risk ? NStatus::WARNING
-            : (($p['readable'] && (!$writeRequired || $p['writable'])) ? NStatus::GOOD : NStatus::WARNING);
+        $readable = isset($p['readable']) ? $p['readable'] : null;
+        $writable = isset($p['writable']) ? $p['writable'] : null;
+        $exists = array_key_exists('exists', $p) ? $p['exists'] : true;
+        if ($risk === true) {
+            $status = NStatus::WARNING;
+        } elseif ($risk === null || $readable === null || ($writeRequired && $writable === null) || $exists === null) {
+            $status = NStatus::UNKNOWN;
+        } else {
+            $status = ($readable && (!$writeRequired || $writable)) ? NStatus::GOOD : NStatus::WARNING;
+        }
         $details = [];
         $details[] = ['label' => 'details.mount_point', 'value' => isset($p['mount']['mount']) && $p['mount']['mount'] !== null ? naab_mask_path($p['mount']['mount']) : naab_t('ui.unknown')];
         if ($key === 'upload_tmp') {
@@ -1445,17 +1613,17 @@ function naab_build_permissions(array $ctx)
         $maskedPath = naab_mask_path($p['path']);
         $items[] = naab_item($labelKey, naab_t(isset($accessLabels[$p['effective_access']]) ? $accessLabels[$p['effective_access']] : 'perm.access_unknown'), $status, [
             'id'           => 'perm.' . $key,
-            'desc'         => $risk ? 'desc.perm_writable_risk' : 'desc.perm_scope',
-            'availability' => 'available',
-            'rec'          => $risk ? 'rec.perm_writable_risk' : null,
+            'desc'         => $risk === true ? 'desc.perm_writable_risk' : 'desc.perm_scope',
+            'availability' => $status === NStatus::UNKNOWN ? 'restricted' : ($exists === false ? 'not_available' : 'available'),
+            'rec'          => $risk === true ? 'rec.perm_writable_risk' : null,
             'details'      => $details,
             'cells'        => [
                 $label,
                 $maskedPath,
                 $p['type'] === 'dir' ? naab_t('perm.type_dir') : ($p['type'] === 'file' ? naab_t('perm.type_file') : naab_t('ui.unknown')),
-                $p['readable'] ? naab_t('ui.yes') : naab_t('ui.no'),
-                $p['writable'] ? naab_t('ui.yes') : naab_t('ui.no'),
-                $p['executable'] ? naab_t('ui.yes') : naab_t('ui.no'),
+                $readable === null ? naab_t('ui.unknown') : ($readable ? naab_t('ui.yes') : naab_t('ui.no')),
+                $writable === null ? naab_t('ui.unknown') : ($writable ? naab_t('ui.yes') : naab_t('ui.no')),
+                !isset($p['executable']) || $p['executable'] === null ? naab_t('ui.unknown') : ($p['executable'] ? naab_t('ui.yes') : naab_t('ui.no')),
                 $p['owner'] !== null ? $p['owner'] : naab_t('ui.unknown'),
                 $p['group'] !== null ? $p['group'] : naab_t('ui.unknown'),
                 $p['mode'] !== null ? $p['mode'] : naab_t('ui.unknown'),
@@ -1534,7 +1702,9 @@ function naab_build_datetime(array $ctx)
             $chronyStatus = NStatus::GOOD;
         } elseif ($ntp['chrony_synced'] === false) {
             $chronyValue = naab_t('time.chrony_not_synced');
-            $chronyStatus = NStatus::INFO;
+            // Same severity as time.synchronized=false: not synchronized
+            // is a warning whichever item reports it.
+            $chronyStatus = NStatus::WARNING;
         } else {
             $chronyValue = naab_t('time.chrony_state_unknown');
             $chronyStatus = NStatus::UNKNOWN;
@@ -1542,17 +1712,23 @@ function naab_build_datetime(array $ctx)
     } elseif (!empty($ntp['chrony_query_failed'])) {
         $chronyValue = naab_t('time.chrony_query_failed');
         $chronyStatus = NStatus::UNKNOWN;
-    } elseif ($ntp['chrony_binary'] !== null || $ntp['chrony_conf']) {
+    } elseif ($ntp['chrony_binary'] !== null || $ntp['chrony_conf'] === true) {
         $chronyValue = naab_t('time.chrony_installed_not_queried');
         $chronyStatus = NStatus::INFO;
+    } elseif ($ntp['chrony_conf'] === null || !empty($ntp['chrony_existence_unknown'])) {
+        $chronyValue = null;
+        $chronyStatus = NStatus::UNKNOWN;
     } else {
         $chronyValue = naab_t('ui.not_detected');
         $chronyStatus = NStatus::INFO;
     }
 
-    $timesyncdValue = $ntp['timesyncd_conf']
-        ? ($ntp['marker_synced'] === null ? naab_t('time.timesyncd_configured_no_marker') : ($ntp['marker_synced'] ? naab_t('time.timesyncd_synced') : naab_t('time.timesyncd_unsynced')))
-        : ($ntp['marker_synced'] === null ? naab_t('ui.not_detected') : naab_t('time.timesyncd_marker_only'));
+    $timesyncdConf = isset($ntp['timesyncd_conf']) ? $ntp['timesyncd_conf'] : null;
+    $timesyncdValue = $timesyncdConf === null && $ntp['marker_synced'] === null
+        ? null
+        : ($timesyncdConf
+            ? ($ntp['marker_synced'] === null ? naab_t('time.timesyncd_configured_no_marker') : ($ntp['marker_synced'] ? naab_t('time.timesyncd_synced') : naab_t('time.timesyncd_unsynced')))
+            : ($ntp['marker_synced'] === null ? naab_t('ui.not_detected') : naab_t('time.timesyncd_marker_only')));
 
     $groups[] = naab_group('group.time_sync', [
         naab_item('time.synchronized', $syncValue, $syncStatus, [
@@ -1561,9 +1737,11 @@ function naab_build_datetime(array $ctx)
             'availability' => $ntp['synced'] === null ? 'unknown' : 'available',
             'details' => $syncDetails,
         ]),
-        naab_item('time.chrony', $chronyValue, $chronyStatus, ['desc' => 'desc.time_chrony', 'availability' => ($ntp['chrony_binary'] !== null || $ntp['chrony_conf']) ? 'available' : 'not_detected']),
-        naab_item('time.timesyncd', $timesyncdValue, NStatus::INFO, ['availability' => ($ntp['timesyncd_conf'] || $ntp['marker_synced'] !== null) ? 'available' : 'not_detected']),
-        naab_item('time.ntp', $ntp['ntp_conf'] ? naab_t('ui.available') : naab_t('ui.not_detected'), NStatus::INFO, ['availability' => $ntp['ntp_conf'] ? 'available' : 'not_detected']),
+        naab_item('time.chrony', $chronyValue, $chronyStatus, ['desc' => 'desc.time_chrony', 'availability' => ($ntp['chrony_binary'] !== null || $ntp['chrony_conf'] === true) ? 'available' : ($chronyValue === null ? 'restricted' : 'not_detected')]),
+        naab_item('time.timesyncd', $timesyncdValue, $timesyncdValue === null ? NStatus::UNKNOWN : NStatus::INFO, ['availability' => ($timesyncdConf === true || $ntp['marker_synced'] !== null) ? 'available' : ($timesyncdValue === null ? 'restricted' : 'not_detected')]),
+        !isset($ntp['ntp_conf']) || $ntp['ntp_conf'] === null
+            ? naab_item('time.ntp', null, NStatus::UNKNOWN, ['availability' => 'restricted'])
+            : naab_item('time.ntp', $ntp['ntp_conf'] ? naab_t('ui.available') : naab_t('ui.not_detected'), NStatus::INFO, ['availability' => $ntp['ntp_conf'] ? 'available' : 'not_detected']),
         naab_item('time.clocksource', $ntp['clocksource'] !== null ? naab_safe_version(trim($ntp['clocksource'])) : null, NStatus::INFO),
     ], 'note.time_no_external');
 

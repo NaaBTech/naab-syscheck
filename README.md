@@ -3,7 +3,7 @@
 [![CI](https://github.com/NaaBTech/naab-syscheck/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/NaaBTech/naab-syscheck/actions/workflows/ci.yml)
 [![Security](https://github.com/NaaBTech/naab-syscheck/actions/workflows/security.yml/badge.svg?branch=main)](https://github.com/NaaBTech/naab-syscheck/actions/workflows/security.yml)
 [![Documentation lint](https://github.com/NaaBTech/naab-syscheck/actions/workflows/docs-lint.yml/badge.svg?branch=main)](https://github.com/NaaBTech/naab-syscheck/actions/workflows/docs-lint.yml)
-[![Version](https://img.shields.io/badge/version-1.2.0-informational.svg)](naab-syscheck.php)
+[![Version](https://img.shields.io/badge/version-1.2.2-informational.svg)](naab-syscheck.php)
 [![PHP](https://img.shields.io/badge/PHP-7.4%2B-777bb4.svg)](naab-syscheck.php)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL_3.0-blue.svg)](LICENSE)
 
@@ -14,10 +14,10 @@ hosting customers, developers and support teams. Upload one PHP file, open it in
 a browser, create a password, and get an authenticated, structured report about
 the machine your PHP code is actually running on.
 
-- Version: **1.2.0**
+- Version: **1.2.2**
 - Production file: **`naab-syscheck.php`** (the only file you upload)
-- Release size: **573,075 bytes**
-- SHA-256: **`ede3677f1580bf5e003e97b966d14db44d28606204dcb687c9a323e43ad75ebe`**
+- Release size: **659,905 bytes**
+- SHA-256: **`d14e770919ae0c0dd96c21077dda004c0af9dd7a006c3edaf3ab29a0025cd6cc`**
 - License: [AGPL-3.0-or-later](LICENSE)
 - Interface: **English, dark theme** (embedded NaaB monogram mark & SVG data-URI favicon)
 
@@ -50,9 +50,9 @@ The dashboard has 17 diagnostic sections:
 9. **PHP extensions** — every canonical module with version, type, function
    count and dynamic category grouping; aliases merge once and linked-library
    versions stay separate
-10. **PHP configuration** — 54 directives with current/master values,
-    directive-aware units (bytes, MB, seconds, counts, percentages, bitmasks)
-    and plain-language descriptions
+10. **PHP configuration** — 54 directives with current/master values and
+    directive-aware units (bytes, MB, seconds, counts, percentages, bitmasks);
+    most directives also carry a plain-language description
 11. **Software & services** — allow-listed binary detection with optional
     read-only version probes (disabled by default), banner parsing and upstream
     lifecycle status
@@ -72,11 +72,14 @@ The dashboard provides:
 
 - a professional dark interface from 320 px to 1920 px with the NaaB Tech monogram mark and inline SVG favicon;
 - collapsible diagnostic sections (Overview open by default; remaining sections expand on click, sidebar jump, search filter, or via **Expand all sections**);
-- full-text search over labels, values, descriptions and sources;
+- search over diagnostic rows (their labels, values, descriptions, sources
+  and detail rows); section headings and metric cards are not searched;
 - an “Only items needing attention” filter (warnings + critical);
 - per-section and total status counts, plus distinct unique checks and
   actionable findings — never a made-up health percentage;
-- expandable details, copy any value, copy the full text report;
+- expandable details, a copy button on each key/value row's value, and
+  **Copy visible report** for a plain-text copy of the rows currently
+  visible (collapsed/filtered-out rows are not included);
 - authenticated JSON export and an expanded, script-free print layout;
 - keyboard access (`/` focuses search), skip link and visible focus states.
 
@@ -315,13 +318,16 @@ scans the filesystem for executables, and never changes server state.
 2. Read the status tiles: **Good**, **Warning**, **Critical**, **Unknown**,
    **Total**. “Unknown” means “not readable in this environment”, not “disabled”
    and not zero.
-3. Use **Search** to filter all tables by label, value, description or source
-   (matching sections open automatically while filtering).
+3. Use **Search** to filter diagnostic rows by label, value, description,
+   source or detail text (matching sections open automatically while
+   filtering; headings and metric cards are not searched).
 4. Enable **Only items needing attention** to see warnings and criticals.
 5. Toggle sections with **Expand all sections / Collapse all sections**, or
    expand individual row **Details** with **Expand all details / Collapse all**.
-6. **Copy** an individual value, or **Copy full report** for a plain-text
-   snapshot of the visible report.
+6. **Copy** an individual key/value value with its copy button, or
+   **Copy visible report** for a plain-text snapshot of the rows currently
+   visible (expand sections / clear filters first for a complete copy, or
+   use **Export JSON** / **Print report** for the full report).
 7. **Refresh system information** collects a fresh snapshot.
 8. **Export JSON** downloads the authenticated report; **Print report** opens a
    clean, expanded, script-free print layout.
@@ -343,7 +349,7 @@ Top-level structure (`schema: "naab-syscheck.report/2"`; example values are illu
 ```jsonc
 {
   "app": "NaaB SysCheck",
-  "app_version": "1.2.0",
+  "app_version": "1.2.2",
   "schema": "naab-syscheck.report/2",
   "schema_version": 2,
   "generated_at": 1795940466,

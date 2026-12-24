@@ -654,6 +654,9 @@ $newKeys = [
     'sw.litespeed', 'sw.reason.spawn_failed', 'sw.reason.available', 'sw.reason.probe_budget_exhausted',
     'ui.collector_failed', 'desc.collector_failed', 'ui.collector_errors',
     'settings.err_password_changed_relogin',
+    'details.capacity', 'details.used', 'details.total', 'details.exists',
+    'details.truncated', 'details.cgroup_current_scope', 'details.cgroup_limit_scope',
+    'desc.truncated_list',
 ];
 $dict = naab_dictionary();
 foreach ($newKeys as $key) {
@@ -780,8 +783,9 @@ $zeroSwapSec = naab_build_memory(['memory' => [
     'php_usage' => 1024, 'php_peak' => 2048, 'php_limit' => 134217728, 'php_limit_raw' => '128M',
 ]]);
 $zeroSwapUsage = find_item(['sections' => [$zeroSwapSec]], 'mem.swap_usage');
-t_same('zero swap reports 0% info instead of Unknown', '0%', $zeroSwapUsage['value']);
-t_same('zero swap status is info', 'info', $zeroSwapUsage['status']);
+t_same('zero swap usage is not applicable, not a fabricated 0%', naab_t('ui.not_available'), $zeroSwapUsage['value']);
+t_same('zero swap usage is INFO/not_available, not UNKNOWN-counted', 'info', $zeroSwapUsage['status']);
+t_same('zero swap usage availability is not_available', 'not_available', $zeroSwapUsage['availability']);
 
 t_same('naab_label supports fallback for unknown keys', 'CustomRuntime', naab_label('env.custom_missing_key', 'CustomRuntime'));
 t_same('print view does not nest <main> tags', 1, substr_count($htmlPrint, '<main'));
@@ -943,6 +947,366 @@ if (!is_string($readmeText) || !preg_match('/Release size: \*\*([\d,]+) bytes\*\
     t_same('README release size matches the built file', (int) str_replace(',', '', $mSize[1]), filesize($builtFile));
     t_same('README SHA-256 matches the built file', $mSha[1], hash('sha256', file_get_contents($builtFile)));
 }
+
+/* --- Review-fix regressions (effective cgroup limits, header values,
+       resource thresholds, strict config, chrony leap states) --- */
+t_same('chrony insert-second is synchronized', true, naab_parse_chrony_tracking("Leap status : Insert second\n"));
+t_same('chrony delete-second is synchronized', true, naab_parse_chrony_tracking("Leap status : Delete second\n"));
+t_same('HSTS max-age=0 warns', 'warning', naab_header_status('strict-transport-security', 'max-age=0'));
+t_same('X-Frame-Options ALLOWALL warns', 'warning', naab_header_status('x-frame-options', 'ALLOWALL'));
+t_same('CSP unsafe-inline warns', 'warning', naab_header_status('content-security-policy', "default-src 'self'; script-src 'unsafe-inline'"));
+t_same('restrictive CSP is info', 'info', naab_header_status('content-security-policy', "default-src 'none'"));
+t_same('disk 99% is critical', 'critical', naab_usage_status(99.0, 85, 95));
+t_same('disk 50% is info', 'info', naab_usage_status(50.0, 85, 95));
+$strictCfg = naab_config_load(['allowed_ips' => '203.0.113.7', 'command_probes' => 'false', 'session_idle_timeout' => 99999999]);
+t_same('string allowlist is parsed, not dropped to allow-all', ['203.0.113.7'], $strictCfg['allowed_ips']);
+t_same("string 'false' does not enable command probes", false, $strictCfg['command_probes']);
+t_same('idle timeout is clamped above', 86400, $strictCfg['session_idle_timeout']);
+$badCfg = naab_config_load(['allowed_ips' => 'not-an-ip']);
+t_true('malformed allowlist fails closed', $badCfg['allowed_ips'] !== [] && !naab_ip_in_list('203.0.113.7', $badCfg['allowed_ips']));
+if (DIRECTORY_SEPARATOR !== '\\') {
+    $cgRoot = sys_get_temp_dir() . '/naab-cg-test-' . getmypid();
+    @mkdir($cgRoot . '/parent/leaf', 0700, true);
+    file_put_contents($cgRoot . '/cpu.max', "max 100000\n");
+    file_put_contents($cgRoot . '/parent/cpu.max', "50000 100000\n");
+    file_put_contents($cgRoot . '/parent/leaf/cpu.max', "max 100000\n");
+    file_put_contents($cgRoot . '/memory.max', "max\n");
+    file_put_contents($cgRoot . '/parent/memory.max', "1073741824\n");
+    file_put_contents($cgRoot . '/parent/leaf/memory.max', "max\n");
+    $effCpu = naab_cgroup_cpu_effective($cgRoot . '/parent/leaf', $cgRoot, 2);
+    t_same('leaf max under limited parent is 0.5 cores, not unlimited', 0.5, $effCpu['cores']);
+    t_same('limited ancestor means not unlimited', false, $effCpu['unlimited']);
+    $effMem = naab_cgroup_memory_effective($cgRoot . '/parent/leaf', $cgRoot, 2);
+    t_same('leaf max under 1GiB parent reports the parent limit', 1073741824.0, $effMem['limit']);
+    @unlink($cgRoot . '/parent/cpu.max');
+    $effUnknown = naab_cgroup_cpu_effective($cgRoot . '/parent/leaf', $cgRoot, 2);
+    t_same('unreadable ancestor does not claim unlimited', false, $effUnknown['unlimited']);
+    foreach (['/parent/leaf/cpu.max', '/parent/leaf/memory.max', '/cpu.max', '/memory.max', '/parent/memory.max'] as $f) {
+        @unlink($cgRoot . $f);
+    }
+    @rmdir($cgRoot . '/parent/leaf');
+    @rmdir($cgRoot . '/parent');
+    @rmdir($cgRoot);
+}
+t_same('max_input_time -1 is not displayed as unlimited', naab_t('ini.max_input_time_inherit'), naab_ini_format_value('max_input_time', '-1', 'seconds'));
+$unknownAvail = naab_item('hw.gpu_model', 'Unknown', 'unknown', ['availability' => 'unknown']);
+t_same('available boolean agrees with unknown availability', false, $unknownAvail['available']);
+
+
+/* --- Final-round backend regressions --- */
+
+// Config type-juggling fails closed without warnings/Errors.
+$objCfg = naab_config_load(['command_probes' => new stdClass(), 'show_sensitive_paths' => ['x'],
+    'session_idle_timeout' => new stdClass(), 'allowed_ips' => '203.0.113.7, not-an-ip']);
+t_same('object bool config is false', false, $objCfg['command_probes']);
+t_same('array bool config is false', false, $objCfg['show_sensitive_paths']);
+t_same('object timeout config falls back to default', 1800, $objCfg['session_idle_timeout']);
+t_same('allowed_ips string with any invalid entry denies all', ['invalid-config'], $objCfg['allowed_ips']);
+t_same('trusted proxy halves union to trust-all (v4)', [],
+    naab_sanitize_trusted_proxies(['0.0.0.0/1', '128.0.0.0/1']));
+t_same('trusted proxy halves union to trust-all (v6)', [],
+    naab_sanitize_trusted_proxies(['::/1', '8000::/1']));
+t_same('trusted proxy quarters union to trust-all', [],
+    naab_sanitize_trusted_proxies(['0.0.0.0/2', '64.0.0.0/2', '128.0.0.0/2', '192.0.0.0/2']));
+t_same('partial trusted proxy list is kept', ['10.0.0.0/8'],
+    naab_sanitize_trusted_proxies(['10.0.0.0/8']));
+list($unionSettings, $unionBad) = naab_settings_from_post(
+    ['allowed_ips' => '', 'trusted_proxies' => "0.0.0.0/1\n128.0.0.0/1", 'session_idle_timeout' => '1800'],
+    naab_config_load([])
+);
+t_same('settings reject union-covering proxy list', [], $unionSettings['trusted_proxies']);
+t_true('settings report union-covering proxies as bad', count($unionBad) >= 2);
+
+// Header value parsing.
+t_same('HSTS max-age=00 warns', 'warning', naab_header_status('strict-transport-security', 'max-age=00'));
+t_same('HSTS without max-age warns', 'warning', naab_header_status('strict-transport-security', 'includeSubDomains'));
+t_same('HSTS valid max-age is info', 'info', naab_header_status('strict-transport-security', 'max-age=31536000'));
+t_same('nosniff|sniff warns', 'warning', naab_header_status('x-content-type-options', 'nosniff|sniff'));
+t_same('exact nosniff is info', 'info', naab_header_status('x-content-type-options', 'nosniff'));
+t_same('CSP script-src * warns', 'warning', naab_header_status('content-security-policy', "default-src 'self'; script-src *"));
+t_same('CSP default-src https: does not warn', 'info', naab_header_status('content-security-policy', 'default-src https:'));
+t_same('Permissions-Policy camera=* warns', 'warning', naab_header_status('permissions-policy', 'camera=*, microphone=()'));
+t_same('Permissions-Policy camera=() is info', 'info', naab_header_status('permissions-policy', 'camera=(), microphone=()'));
+t_same('duplicate CSP default-src self | img-src * does not warn', 'info',
+    naab_header_status('content-security-policy', "default-src 'self' | img-src *"));
+t_same('duplicate CSP default-src self | script-src * warns', 'warning',
+    naab_header_status('content-security-policy', "default-src 'self' | script-src *"));
+t_same('duplicate Permissions-Policy second header wildcard warns', 'warning',
+    naab_header_status('permissions-policy', 'camera=() | microphone=*'));
+t_same('duplicate HSTS missing max-age in second header warns', 'warning',
+    naab_header_status('strict-transport-security', 'max-age=31536000 | includeSubDomains'));
+
+// Origin check rejects non-HTTP schemes and http->https downgrade, allows IPv6 authority.
+$savedServer = $_SERVER;
+$_SERVER['HTTP_HOST'] = 'example.com';
+$_SERVER['HTTPS'] = 'on';
+$_SERVER['HTTP_ORIGIN'] = 'http://example.com';
+t_same('origin rejects http:// on HTTPS request', false, naab_origin_ok());
+$_SERVER['HTTP_ORIGIN'] = 'ftp://example.com';
+t_same('origin rejects non-HTTP scheme', false, naab_origin_ok());
+$_SERVER['HTTP_ORIGIN'] = 'https://example.com';
+t_same('origin accepts matching https://', true, naab_origin_ok());
+$_SERVER['HTTP_HOST'] = '[::1]:8099';
+unset($_SERVER['HTTPS']);
+$_SERVER['HTTP_ORIGIN'] = 'http://[::1]:8099';
+t_same('origin accepts matching IPv6 authority', true, naab_origin_ok());
+$_SERVER = $savedServer;
+
+// cgroup v2 root omits cpu.max/memory.max by kernel design; child omits them
+// when parent subtree_control does not delegate that controller.
+$cgV2Root = sys_get_temp_dir() . '/naab-cg-v2root-' . getmypid();
+@mkdir($cgV2Root . '/slice/leaf', 0700, true);
+file_put_contents($cgV2Root . '/cgroup.subtree_control', "memory pids\n");
+file_put_contents($cgV2Root . '/slice/cgroup.subtree_control', "cpu memory\n");
+file_put_contents($cgV2Root . '/slice/memory.max', "max\n");
+file_put_contents($cgV2Root . '/slice/leaf/cpu.max', "200000 100000\n");
+file_put_contents($cgV2Root . '/slice/leaf/memory.max', "max\n");
+$effRootCpu = naab_cgroup_cpu_effective($cgV2Root . '/slice/leaf', $cgV2Root, 2);
+t_same('cgroup v2 root without cpu.max keeps finite leaf exact', 2.0, $effRootCpu['cores']);
+t_same('cgroup v2 root without cpu.max is not upper bound', false, $effRootCpu['upper_bound']);
+t_same('cgroup v2 root without cpu.max is known', true, $effRootCpu['known']);
+$effRootMem = naab_cgroup_memory_effective($cgV2Root . '/slice/leaf', $cgV2Root, 2);
+t_same('cgroup v2 root without memory.max allows unlimited', true, $effRootMem['unlimited']);
+foreach (['/slice/leaf/cpu.max', '/slice/leaf/memory.max', '/slice/memory.max', '/slice/cgroup.subtree_control', '/cgroup.subtree_control'] as $f) {
+    @unlink($cgV2Root . $f);
+}
+@rmdir($cgV2Root . '/slice/leaf');
+@rmdir($cgV2Root . '/slice');
+@rmdir($cgV2Root);
+
+// INI min/recommended alignment: below recommended is not GOOD.
+t_same('max_file_uploads 10 is warning', 'warning',
+    naab_ini_assess(ini_ctx(['max_file_uploads' => '10']), 'max_file_uploads')['status']);
+t_same('max_file_uploads 20 is good', 'good',
+    naab_ini_assess(ini_ctx(['max_file_uploads' => '20']), 'max_file_uploads')['status']);
+t_same('gc_maxlifetime 1000 is warning', 'warning',
+    naab_ini_assess(ini_ctx(['session.gc_maxlifetime' => '1000']), 'session.gc_maxlifetime')['status']);
+t_same('max_input_nesting_level 32 is warning', 'warning',
+    naab_ini_assess(ini_ctx(['max_input_nesting_level' => '32']), 'max_input_nesting_level')['status']);
+
+// INI registry is the single source for the fallback set.
+$registryNames = naab_ini_registry_names();
+sort($registryNames);
+$specNames = array_keys(naab_ini_specs());
+sort($specNames);
+t_same('INI fallback registry equals spec set', $specNames, $registryNames);
+$iniUnknown = naab_ini_assess(
+    ['php' => ['display_errors' => '0'], 'php_config' => ['directives' => [], 'ini_available' => false, 'source' => null]],
+    'memory_limit'
+);
+t_same('ini unobservable is unknown, not not_supported', 'unknown', $iniUnknown['availability']);
+t_same('ini unobservable display is Unknown', naab_t('ui.unknown'), $iniUnknown['display']);
+
+// Overview duplicates are references; only the composite kernel is counted.
+$overviewSec = find_section($report, 'overview');
+$overviewCounted = 0;
+foreach ($overviewSec['groups'] as $group) {
+    foreach ($group['items'] as $item) {
+        if (!empty($item['counted'])) {
+            $overviewCounted++;
+        }
+    }
+}
+t_same('overview counted items are only the unique kernel composite', 1, $overviewCounted);
+$overviewRam = find_item($report, 'overview.ram_usage');
+$memUsage = find_item($report, 'mem.usage');
+t_same('overview ram usage references mem.usage', 'mem.usage', $overviewRam['reference']);
+t_same('overview ram usage status copies primary', $memUsage['status'], $overviewRam['status']);
+
+// available boolean semantics.
+t_same('detected availability is available', true,
+    naab_item('sw.git', '1.0', 'info', ['availability' => 'detected'])['available']);
+t_same('installed availability is available', true,
+    naab_item('db.pdo', 'Available', 'good', ['availability' => 'installed'])['available']);
+t_same('name_only availability is available', true,
+    naab_item('net.iface.x', 'eth0', 'info', ['availability' => 'name_only'])['available']);
+t_same('not_configured availability is not available', false,
+    naab_item('php.open_basedir', 'Not configured', 'info', ['availability' => 'not_configured'])['available']);
+t_same('restricted availability is not available', false,
+    naab_item('cache.x', 'Restricted', 'info', ['availability' => 'restricted'])['available']);
+
+// Tri-state synthetic contexts: null facts are Unknown/restricted.
+$dbSec = naab_build_database(['database' => [
+    'pdo_drivers' => null, 'pdo_list' => [],
+    'items' => ['mysqli' => ['loaded' => null, 'version' => null, 'pdo_driver' => null]],
+]]);
+$dbItem = find_item(['sections' => [$dbSec]], 'db.mysqli');
+t_same('db loaded null is unknown', 'unknown', $dbItem['status']);
+t_same('db loaded null is restricted', 'restricted', $dbItem['availability']);
+t_same('db loaded null value is null', null, $dbItem['value']);
+
+$cacheSec = naab_build_cache(['cache' => [
+    'opcache' => null, 'opcache_loaded' => null,
+    'apcu' => ['enabled' => null, 'available' => null, 'version' => null],
+    'realpath' => ['enabled' => null, 'capacity' => null, 'size' => null, 'entries' => null],
+]]);
+t_same('opcache loaded null is unknown/restricted', 'restricted',
+    find_item(['sections' => [$cacheSec]], 'cache.opcache_available')['availability']);
+t_same('apcu available null is unknown', 'unknown',
+    find_item(['sections' => [$cacheSec]], 'cache.apcu_enabled')['status']);
+t_same('realpath enabled null is unknown', 'unknown',
+    find_item(['sections' => [$cacheSec]], 'cache.realpath_enabled')['status']);
+$hitSec = naab_build_cache(['cache' => [
+    'opcache' => ['enabled' => true, 'restricted' => false, 'hit_rate' => null, 'hits' => 0, 'misses' => 0,
+        'scripts' => 0, 'used_memory' => 0, 'free_memory' => 0, 'wasted_memory' => 0,
+        'restart_pending' => false, 'jit' => null],
+    'opcache_loaded' => true,
+    'apcu' => ['enabled' => false, 'available' => false, 'version' => null],
+    'realpath' => ['enabled' => true, 'capacity' => 4096, 'size' => 128, 'entries' => 3],
+]]);
+t_same('opcache hit rate n/a at zero lookups', 'not_available',
+    find_item(['sections' => [$hitSec]], 'cache.opcache_hit_rate')['availability']);
+t_true('realpath used vs capacity are labelled distinctly',
+    strpos(json_encode(find_item(['sections' => [$hitSec]], 'cache.realpath_size')['details']), 'capacity') !== false);
+
+$secCtx = naab_collect_security();
+$secCtx['shadow_readable'] = null;
+$secCtx['shadow_unknown'] = true;
+$secCtx['php_euid'] = null;
+$secCtx['php_user'] = null;
+$secSec = naab_build_security(['security' => $secCtx, 'web' => ['headers' => [], 'https' => false],
+    'php_config' => ['directives' => []], 'php' => ['display_errors' => '0'], 'permissions' => ['paths' => []]]);
+t_same('shadow unknown is restricted', 'restricted',
+    find_item(['sections' => [$secSec]], 'sec.shadow_readable')['availability']);
+$rootItem = find_item(['sections' => [$secSec]], 'sec.running_as_root');
+t_true('running_as_root does not vanish when euid unobservable',
+    $rootItem !== null && $rootItem['status'] === 'unknown');
+
+$permSec2 = naab_build_permissions(['permissions' => [
+    'process_user' => 'www-data', 'process_user_source' => 'test',
+    'paths' => ['ini_file' => ['available' => true, 'risk' => null, 'readable' => true, 'writable' => null,
+        'executable' => false, 'exists' => true, 'effective_access' => 'unknown', 'type' => 'file',
+        'path' => '/etc/php.ini', 'owner' => 'root', 'group' => 'root', 'mode' => '0644',
+        'mount' => ['mount' => null], 'upload_configured' => null]],
+]]);
+t_same('perm writable null is unknown', 'unknown',
+    find_item(['sections' => [$permSec2]], 'perm.ini_file')['status']);
+
+$netCtx = naab_collect_network();
+$netCtx['sockets'] = null;
+$netSec = naab_build_network(['network' => $netCtx]);
+t_same('net sockets null is unknown/restricted', 'restricted',
+    find_item(['sections' => [$netSec]], 'net.sockets')['availability']);
+
+// Chrony not-synced severity matches time.synchronized.
+$chronyWarnSec = time_section(['chrony_binary' => '/usr/bin/chronyc', 'chrony_conf' => true,
+    'chrony_tracking' => 'Leap status : Not synchronised', 'chrony_synced' => false,
+    'provider' => 'chrony', 'synced' => false, 'reason' => 'chrony_tracking_not_synced']);
+t_same('chrony not synchronized is warning', 'warning',
+    find_item($chronyWarnSec, 'time.chrony')['status']);
+
+// Software EOL dedup: php_cli at runtime version references php.version;
+// python/python3 same binary dedups; differing php version stays counted.
+$swEntry = function ($binary, $version) {
+    return ['binary' => $binary, 'version' => $version, 'version_source' => 'command',
+        'product' => null, 'utility_version' => null, 'version_kind' => 'utility_version',
+        'probe' => ['ran' => true, 'reason' => 'ok', 'exit' => 0, 'timed_out' => false, 'banner' => null],
+        'metadata_only' => false, 'request_metadata' => null, 'existence_unknown' => false];
+};
+$swItems = [];
+foreach (array_keys(naab_software_definitions()) as $swKey) {
+    $swItems[$swKey] = $swEntry(null, null);
+    $swItems[$swKey]['probe'] = ['ran' => false, 'reason' => 'not_found', 'exit' => null, 'timed_out' => false, 'banner' => null];
+}
+$swItems['php_cli'] = $swEntry('/usr/bin/php', PHP_VERSION);
+$swItems['python3'] = $swEntry('/usr/bin/python3', '3.12.0');
+$swItems['python'] = $swEntry('/usr/bin/python3', '3.12.0');
+$swSec2 = naab_build_software(['software' => ['items' => $swItems, 'probes_enabled' => true,
+    'probe_available' => true, 'probe_reason' => 'available'],
+    'php' => ['version' => PHP_VERSION]]);
+$phpCliItem = find_item(['sections' => [$swSec2]], 'sw.php_cli');
+t_same('php_cli at runtime version references php.version', 'php.version', $phpCliItem['reference']);
+t_same('php_cli reference is not counted', false, $phpCliItem['counted']);
+t_same('python same binary references python3', 'sw.python3',
+    find_item(['sections' => [$swSec2]], 'sw.python')['reference']);
+$swItems['php_cli'] = $swEntry('/usr/bin/php7.4', '7.4.33');
+$swSec3 = naab_build_software(['software' => ['items' => $swItems, 'probes_enabled' => true,
+    'probe_available' => true, 'probe_reason' => 'available'],
+    'php' => ['version' => PHP_VERSION]]);
+$phpCliOld = find_item(['sections' => [$swSec3]], 'sw.php_cli');
+t_true('php_cli differing EOL version stays counted warning',
+    empty($phpCliOld['reference']) && $phpCliOld['counted'] && $phpCliOld['status'] === 'warning');
+
+// cgroup finite limit with unreadable ancestor is an upper bound.
+if (DIRECTORY_SEPARATOR !== '\\') {
+    $cgRoot2 = sys_get_temp_dir() . '/naab-cg-upper-' . getmypid();
+    @mkdir($cgRoot2 . '/parent/leaf', 0700, true);
+    file_put_contents($cgRoot2 . '/cpu.max', "max 100000\n");
+    // parent/cpu.max deliberately absent (unreadable level)
+    file_put_contents($cgRoot2 . '/parent/leaf/cpu.max', "100000 100000\n");
+    file_put_contents($cgRoot2 . '/memory.max', "max\n");
+    file_put_contents($cgRoot2 . '/parent/leaf/memory.max', "2147483648\n");
+    $effUpper = naab_cgroup_cpu_effective($cgRoot2 . '/parent/leaf', $cgRoot2, 2);
+    t_same('finite quota with unreadable ancestor is upper bound', true, $effUpper['upper_bound']);
+    t_same('upper-bound quota is not exact/known', false, $effUpper['known']);
+    $effMemUpper = naab_cgroup_memory_effective($cgRoot2 . '/parent/leaf', $cgRoot2, 2);
+    t_same('finite memory limit with unreadable ancestor is upper bound', true, $effMemUpper['upper_bound']);
+    foreach (['/parent/leaf/cpu.max', '/parent/leaf/memory.max', '/cpu.max', '/memory.max'] as $f) {
+        @unlink($cgRoot2 . $f);
+    }
+    @rmdir($cgRoot2 . '/parent/leaf');
+    @rmdir($cgRoot2 . '/parent');
+    @rmdir($cgRoot2);
+}
+
+// Load denominator is min(quota, logical).
+$hwCtx = naab_collect_hardware();
+$hwCtx['logical_cores'] = 4;
+$hwCtx['quota_cores'] = 100.0;
+$hwCtx['quota_upper_bound'] = false;
+$hwCtx['quota_unlimited'] = false;
+$hwCtx['load'] = [10.0, 10.0, 10.0];
+$hwSec = naab_build_hardware(['hardware' => $hwCtx,
+    'os' => ['virtualization' => null, 'virt_evidence' => []]]);
+t_same('load ratio uses min(quota, logical) denominator', 'warning',
+    find_item(['sections' => [$hwSec]], 'hw.load_average')['status']);
+
+// disable_functions subprocess: status-bearing facts become Unknown/restricted.
+$disabledDriver = sys_get_temp_dir() . '/naab-disabled-driver-' . getmypid() . '.php';
+file_put_contents($disabledDriver, <<<'PHP'
+<?php
+define('NAAB_SYSCHECK_NO_BOOT', true);
+require $argv[1];
+$GLOBALS['NAAB_CONFIG'] = naab_config_load($GLOBALS['NAAB_SYSCHECK_CONFIG']);
+$report = naab_build_report();
+$out = [];
+foreach ($report['sections'] as $sec) {
+    foreach ($sec['groups'] as $g) {
+        foreach ($g['items'] as $it) {
+            $out[$it['id']] = [$it['value'], $it['status'], $it['availability']];
+        }
+    }
+}
+echo json_encode($out) . "\n";
+PHP
+);
+$disabledCmd = implode(' ', array_map('escapeshellarg', [
+    PHP_BINARY,
+    '-d', 'disable_functions=is_readable,is_writable,is_file,file_exists,is_dir,is_executable,extension_loaded,ini_get,ini_get_all,session_start',
+    $disabledDriver,
+    __DIR__ . '/../naab-syscheck.php',
+]));
+$disabledOut = [];
+$disabledCode = 0;
+$nullSink = DIRECTORY_SEPARATOR === '\\' ? ' 2>NUL' : ' 2>/dev/null';
+exec($disabledCmd . $nullSink, $disabledOut, $disabledCode);
+@unlink($disabledDriver);
+$disabledItems = $disabledOut ? json_decode(end($disabledOut), true) : null;
+t_true('disable_functions report builds', is_array($disabledItems) && $disabledCode === 0);
+if (is_array($disabledItems)) {
+    t_same('disabled is_readable: shadow unknown/' . (DIRECTORY_SEPARATOR !== '\\' ? 'restricted' : 'unknown'),
+        [null, 'unknown', DIRECTORY_SEPARATOR !== '\\' ? 'restricted' : 'unknown'],
+        isset($disabledItems['sec.shadow_readable']) ? $disabledItems['sec.shadow_readable'] : null);
+    t_same('disabled extension_loaded: sockets unknown/restricted', [null, 'unknown', 'restricted'],
+        isset($disabledItems['net.sockets']) ? $disabledItems['net.sockets'] : null);
+    t_same('disabled ini functions: directive unknown, not not_supported', 'unknown',
+        isset($disabledItems['ini.memory_limit'][2]) ? $disabledItems['ini.memory_limit'][2] : null);
+    t_same('disabled session_start: session support unknown/restricted', [null, 'unknown', 'restricted'],
+        isset($disabledItems['php.session_support']) ? $disabledItems['php.session_support'] : null);
+    t_same('disabled is_file: software existence unknown/restricted', 'restricted',
+        isset($disabledItems['sw.git'][2]) ? $disabledItems['sw.git'][2] : null);
+}
+
 
 echo "\nRESULT: $pass passed, $fail failed\n";
 if ($fail > 0) {

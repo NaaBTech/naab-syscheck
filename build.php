@@ -106,9 +106,20 @@ if (function_exists('token_get_all')) {
 }
 
 $target = $root . '/naab-syscheck.php';
-$tmp = $target . '.tmp-' . getmypid();
-$fp = @fopen($tmp, 'wb');
-if ($fp === false) {
+// Exclusive create ('xb') with a unique suffix: a pre-planted symlink at a
+// predictable temp path must never be followed into an arbitrary file.
+$tmp = null;
+$fp = false;
+for ($attempt = 0; $attempt < 20 && $fp === false; $attempt++) {
+    $suffix = getmypid() . '-' . $attempt . '-'
+        . (function_exists('random_bytes') ? bin2hex(random_bytes(6)) : uniqid('', true));
+    $candidate = $target . '.tmp-' . $suffix;
+    $fp = @fopen($candidate, 'xb');
+    if ($fp !== false) {
+        $tmp = $candidate;
+    }
+}
+if ($fp === false || $tmp === null) {
     fwrite($stderr, "Cannot write {$target}\n");
     exit(1);
 }
@@ -126,6 +137,14 @@ if ($written !== strlen($output) || $closed === false) {
     @unlink($tmp);
     fwrite($stderr, "Cannot write {$target} (" . ($written === false ? 0 : $written) . " of " . strlen($output) . " bytes)\n");
     exit(1);
+}
+// Preserve an existing artifact's POSIX mode (e.g. a deliberately
+// restricted 0600 install) instead of resetting it to the umask default.
+if (PHP_OS_FAMILY !== 'Windows' && file_exists($target)) {
+    $existingMode = @fileperms($target);
+    if ($existingMode !== false) {
+        @chmod($tmp, $existingMode & 0777);
+    }
 }
 if (!@rename($tmp, $target)) {
     @unlink($tmp);

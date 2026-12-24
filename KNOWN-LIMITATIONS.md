@@ -269,7 +269,14 @@ On Linux, many hardware details still require root or dedicated tools.
 ## 12. Browser and print limits
 
 - The interface is fully usable without JavaScript for reading; copy, search,
-  issues-only filter and expand/collapse are enhancements.
+  issues-only filter and expand/collapse are enhancements. Without
+  JavaScript, sections stay expanded under plain headings (no toggle
+  buttons) and password show/hide toggles and strength meters are hidden.
+- Search matches diagnostic rows only (label, value, description, source
+  and detail text); section headings and metric cards are not searched.
+  **Copy visible report** copies only currently visible rows, and
+  per-value copy buttons exist on key/value rows only — use JSON export
+  or the print view for a complete report.
 - Clipboard writes use the async Clipboard API with an `execCommand` fallback and
   a timeout. Some browsers deny clipboard access in background tabs or without a
   user gesture; the button then reports failure instead of falsely claiming

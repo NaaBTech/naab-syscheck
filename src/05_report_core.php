@@ -268,6 +268,101 @@ function naab_filesystem_type($path)
  * Overview
  * -------------------------------------------------------------------------*/
 
+/** Warning/critical status for a usage percentage (null = INFO). */
+function naab_usage_status($percent, $warnAt, $critAt)
+{
+    if ($percent === null || !is_numeric($percent)) {
+        return NStatus::INFO;
+    }
+    if ((float) $percent >= $critAt) {
+        return NStatus::CRITICAL;
+    }
+    if ((float) $percent >= $warnAt) {
+        return NStatus::WARNING;
+    }
+    return NStatus::INFO;
+}
+
+/** Status for an observed security header value (weakening values warn). */
+function naab_header_status($name, $value)
+{
+    if ($value === null) {
+        return NStatus::UNKNOWN;
+    }
+    $v = strtolower(trim((string) $value));
+    switch ($name) {
+        case 'strict-transport-security':
+            // Evaluate each duplicate header independently (joined by ' | '):
+            // max-age=00 is zero (disabled), and a missing max-age is invalid.
+            foreach (explode('|', $v) as $headerVal) {
+                $headerVal = trim($headerVal);
+                if (!preg_match_all('/max-age\s*=\s*(\d+)/', $headerVal, $m) || !$m[1]) {
+                    return NStatus::WARNING;
+                }
+                foreach ($m[1] as $age) {
+                    if ((int) $age <= 0) {
+                        return NStatus::WARNING;
+                    }
+                }
+            }
+            return NStatus::INFO;
+        case 'x-frame-options':
+            return (strpos($v, 'allowall') !== false || strpos($v, 'allow-from') !== false) ? NStatus::WARNING : NStatus::INFO;
+        case 'x-content-type-options':
+            // Exact token only: "nosniff|sniff" or "nosniff2" is not nosniff.
+            foreach (explode('|', $v) as $token) {
+                if (trim($token) !== 'nosniff') {
+                    return NStatus::WARNING;
+                }
+            }
+            return NStatus::INFO;
+        case 'referrer-policy':
+            return strpos($v, 'unsafe-url') !== false ? NStatus::WARNING : NStatus::INFO;
+        case 'content-security-policy':
+            // Duplicate CSP headers are joined with ' | ' and enforced
+            // independently; split policies before splitting directives.
+            foreach (explode('|', $v) as $policy) {
+                $policy = trim($policy);
+                if ($policy === '') {
+                    continue;
+                }
+                if (strpos($policy, "'unsafe-inline'") !== false || strpos($policy, "'unsafe-eval'") !== false) {
+                    return NStatus::WARNING;
+                }
+                foreach (explode(';', $policy) as $directive) {
+                    $tokens = preg_split('/\s+/', trim($directive));
+                    if (!$tokens || count($tokens) < 2) {
+                        continue;
+                    }
+                    $directiveName = $tokens[0];
+                    if ($directiveName !== 'script-src' && $directiveName !== 'default-src'
+                        && $directiveName !== 'script-src-elem' && $directiveName !== 'script-src-attr') {
+                        continue;
+                    }
+                    foreach (array_slice($tokens, 1) as $source) {
+                        // A bare * source allows any origin. A scheme source
+                        // such as https: is narrower and does not warn here.
+                        if ($source === '*') {
+                            return NStatus::WARNING;
+                        }
+                    }
+                }
+            }
+            return NStatus::INFO;
+        case 'permissions-policy':
+            // Evaluate each duplicate header independently (joined by ' | '):
+            // camera=* (or camera=(*)) grants the feature to every origin.
+            foreach (explode('|', $v) as $headerVal) {
+                if (preg_match('/(?:^|[,;])\s*[a-z][a-z0-9-]*\s*=\s*\(?\s*\*/', trim($headerVal))) {
+                    return NStatus::WARNING;
+                }
+            }
+            return NStatus::INFO;
+        default:
+            return NStatus::INFO;
+    }
+}
+
 function naab_build_overview(array $ctx)
 {
     $os = is_array($ctx['os']) ? $ctx['os'] : ['name' => null, 'source' => [], 'hostname' => null, 'uptime' => null, 'architecture' => null, 'container' => ['type' => null, 'evidence' => []], 'family' => null, 'kernel_name' => null, 'kernel_release' => null, 'virtualization' => null];
@@ -293,22 +388,33 @@ function naab_build_overview(array $ctx)
     $ramTotal = $hostMemoryVisible ? $mem['total'] : null;
     $ramAvail = $hostMemoryVisible ? $mem['available'] : null;
 
+    // Overview is a summary of primary checks elsewhere: every item that
+    // duplicates a primary is a reference to it (same value and status,
+    // counted once at the primary). Only the composite kernel string has
+    // no exact primary and remains counted here.
+    $containerUnknown = !empty($os['container']['unknown']) && empty($os['container']['type']);
+    $containerValue = $containerUnknown ? null : naab_environment_label($os['container']);
+    $containerStatus = $containerUnknown ? NStatus::UNKNOWN : NStatus::INFO;
+    $containerExtra = $containerUnknown ? ['availability' => 'restricted'] : [];
+    $virtUnknown = empty($os['virtualization']) && !empty($os['virt_unknown']);
+    $ramUsageStatus = ($hostMemoryVisible && $mem['usage_percent'] !== null)
+        ? naab_usage_status($mem['usage_percent'], 90, 97) : NStatus::INFO;
     $items = [
-        naab_item('overview.os', $os['name'], NStatus::INFO, ['source' => $os['source'] ? implode(', ', $os['source']) : null]),
-        naab_item('overview.hostname', $os['hostname'], NStatus::INFO),
-        naab_item('overview.cpu_model', $hw['cpu_model'], NStatus::INFO, ['source' => $hw['source'] ? implode(', ', $hw['source']) : null]),
-        naab_item('overview.cpu_cores', $cpuLogical !== null ? (string) $cpuLogical : null, NStatus::INFO, ['desc' => 'desc.cpu_cores_guest']),
-        naab_item('overview.ram_total', naab_fmt_bytes($ramTotal), NStatus::INFO, ['desc' => $hostMemoryVisible ? null : 'desc.host_ram_not_visible']),
-        naab_item('overview.ram_available', naab_fmt_bytes($ramAvail), NStatus::INFO),
+        naab_item('overview.os', $os['name'], NStatus::INFO, ['source' => $os['source'] ? implode(', ', $os['source']) : null, 'reference' => 'os.name']),
+        naab_item('overview.hostname', $os['hostname'], NStatus::INFO, ['reference' => 'os.hostname']),
+        naab_item('overview.cpu_model', $hw['cpu_model'], NStatus::INFO, ['source' => $hw['source'] ? implode(', ', $hw['source']) : null, 'reference' => 'hw.cpu_model']),
+        naab_item('overview.cpu_cores', $cpuLogical !== null ? (string) $cpuLogical : null, NStatus::INFO, ['desc' => 'desc.cpu_cores_guest', 'reference' => 'hw.cores_logical']),
+        naab_item('overview.ram_total', naab_fmt_bytes($ramTotal), NStatus::INFO, ['desc' => $hostMemoryVisible ? null : 'desc.host_ram_not_visible', 'reference' => 'mem.total']),
+        naab_item('overview.ram_available', naab_fmt_bytes($ramAvail), NStatus::INFO, ['reference' => 'mem.available']),
         naab_item(
             'overview.ram_usage',
             ($hostMemoryVisible && $mem['usage_percent'] !== null) ? $mem['usage_percent'] . '%' : null,
-            NStatus::INFO,
-            ['progress' => $hostMemoryVisible ? naab_progress($mem['usage_percent']) : null]
+            $ramUsageStatus,
+            ['progress' => $hostMemoryVisible ? naab_progress($mem['usage_percent']) : null, 'reference' => 'mem.usage']
         ),
-        naab_item('overview.disk_total', naab_fmt_bytes($appMount ? $appMount['total'] : null), NStatus::INFO, ['desc' => 'desc.disk_quota_note']),
-        naab_item('overview.disk_used', naab_fmt_bytes($appMount ? $appMount['used'] : null), NStatus::INFO),
-        naab_item('overview.disk_free', naab_fmt_bytes($appMount ? $appMount['free'] : null), NStatus::INFO),
+        naab_item('overview.disk_total', naab_fmt_bytes($appMount ? $appMount['total'] : null), NStatus::INFO, ['desc' => 'desc.disk_quota_note', 'reference' => 'storage.total']),
+        naab_item('overview.disk_used', naab_fmt_bytes($appMount ? $appMount['used'] : null), NStatus::INFO, ['reference' => 'storage.used']),
+        naab_item('overview.disk_free', naab_fmt_bytes($appMount ? $appMount['free'] : null), NStatus::INFO, ['reference' => 'storage.free']),
         naab_item('overview.php_version', $php['version'], $phpAssessment['status'], [
             'desc' => $phpAssessment['note'],
             'rec'  => isset($phpAssessment['eol']) ? 'rec.php_eol|' . $phpAssessment['eol'] : null,
@@ -316,15 +422,18 @@ function naab_build_overview(array $ctx)
             // counted there, referenced here so one EOL counts once.
             'reference' => 'php.version',
         ]),
-        naab_item('overview.php_sapi', $php['sapi'], NStatus::INFO),
-        naab_item('overview.web_server', $web['type'] !== null ? $web['type'] : $web['software'], NStatus::INFO),
-        naab_item('overview.uptime', naab_fmt_duration($os['uptime']), NStatus::INFO),
-        naab_item('overview.server_time', $time['php_time'], NStatus::INFO, ['desc' => 'desc.server_now']),
-        naab_item('overview.timezone', $time['php_timezone'], NStatus::INFO),
-        naab_item('overview.architecture', $os['architecture'], NStatus::INFO),
-        naab_item('overview.environment', naab_environment_label($os['container']), NStatus::INFO, [
-            'details' => $os['container']['evidence'] ? [['label' => 'details.evidence', 'value' => implode(', ', $os['container']['evidence'])]] : [],
+        naab_item('overview.php_sapi', $php['sapi'], NStatus::INFO, ['reference' => 'php.sapi']),
+        naab_item('overview.web_server', $web['type'] !== null ? $web['type'] : $web['software'], NStatus::INFO, [
+            'reference' => $web['type'] !== null ? 'web.type' : 'web.software',
         ]),
+        naab_item('overview.uptime', naab_fmt_duration($os['uptime']), NStatus::INFO, ['reference' => 'os.uptime']),
+        naab_item('overview.server_time', $time['php_time'], NStatus::INFO, ['desc' => 'desc.server_now', 'reference' => 'time.server_time']),
+        naab_item('overview.timezone', $time['php_timezone'], NStatus::INFO, ['reference' => 'time.php_timezone']),
+        naab_item('overview.architecture', $os['architecture'], NStatus::INFO, ['reference' => 'os.architecture']),
+        naab_item('overview.environment', $containerValue, $containerStatus, array_merge([
+            'reference' => 'os.container_type',
+            'details' => $os['container']['evidence'] ? [['label' => 'details.evidence', 'value' => implode(', ', $os['container']['evidence'])]] : [],
+        ], $containerExtra)),
     ];
 
     // Attach progress bars to disk items.
@@ -334,14 +443,21 @@ function naab_build_overview(array $ctx)
     }
 
     $groups[] = naab_group('group.overview_metrics', $items);
+    $quotaValue = $hw['quota_cores'] !== null
+        ? (!empty($hw['quota_upper_bound']) ? '≤ ' : '') . $hw['quota_cores'] . ' ' . naab_t('unit.cores')
+        : (!empty($hw['quota_unlimited']) ? naab_t('ui.unlimited') : null);
+    $memLimitRaw = isset($php['memory_limit']) ? trim((string) $php['memory_limit']) : '';
+    $memLimitValue = $memLimitRaw === '-1' ? (naab_t('ui.unlimited') . ' (-1)')
+        : naab_ini_display_value('memory_limit', isset($php['memory_limit']) ? $php['memory_limit'] : null);
     $groups[] = naab_group('group.overview_environment', [
-        naab_item('overview.os_family', $os['family'], NStatus::INFO),
+        naab_item('overview.os_family', $os['family'], NStatus::INFO, ['reference' => 'os.family']),
+        // Composite name+release has no exact primary: counted here.
         naab_item('overview.kernel', $os['kernel_name'] !== null ? trim($os['kernel_name'] . ' ' . (string) $os['kernel_release']) : null, NStatus::INFO),
-        naab_item('overview.container', naab_environment_label($os['container']), NStatus::INFO),
-        naab_item('overview.virtualization', $os['virtualization'] !== null ? naab_t('ui.detected') : naab_t('env.none_virt'), NStatus::INFO, ['desc' => 'desc.virtualization_evidence']),
-        naab_item('overview.cpu_quota', $hw['quota_cores'] !== null ? $hw['quota_cores'] . ' ' . naab_t('unit.cores') : (!empty($hw['quota_unlimited']) ? naab_t('ui.unlimited') : null), NStatus::INFO, ['desc' => 'desc.cpu_quota', 'source' => $hw['quota_raw']]),
-        naab_item('overview.php_memory_limit', $php['memory_limit'], NStatus::INFO),
-        naab_item('overview.disk_filesystem', $appMount ? naab_filesystem_type($appMount['real']) : null, NStatus::INFO, ['source' => '/proc/mounts']),
+        naab_item('overview.container', $containerValue, $containerStatus, array_merge(['reference' => 'os.container_type'], $containerExtra)),
+        naab_item('overview.virtualization', $virtUnknown ? null : ($os['virtualization'] !== null ? naab_t('ui.detected') : naab_t('env.none_detected')), $virtUnknown ? NStatus::UNKNOWN : NStatus::INFO, ['desc' => 'desc.virtualization_evidence', 'reference' => 'os.virtualization', 'availability' => $virtUnknown ? 'restricted' : 'available']),
+        naab_item('overview.cpu_quota', $quotaValue, NStatus::INFO, ['desc' => 'desc.cpu_quota', 'source' => $hw['quota_raw'], 'reference' => 'hw.cpu_quota']),
+        naab_item('overview.php_memory_limit', $memLimitValue, NStatus::INFO, ['reference' => 'php.memory_limit']),
+        naab_item('overview.disk_filesystem', $appMount ? naab_filesystem_type($appMount['real']) : null, NStatus::INFO, ['source' => '/proc/mounts', 'reference' => 'storage.filesystem']),
     ]);
 
     $metricIndexes = [0, 1, 2, 3, 4, 6, 7, 8, 10, 12, 13, 17];
@@ -402,9 +518,24 @@ function naab_build_hardware(array $ctx)
     }
     $groups[] = naab_group('group.cpu', $cpuItems, 'note.cpu_visibility');
 
+    // Denominator is min(quota, logical): a quota above the visible core
+    // count cannot be used, and an upper-bound quota is not exact, so the
+    // ratio then uses logical cores (a lower-bound severity only).
+    $loadCores = null;
+    if ($hw['logical_cores'] !== null && $hw['logical_cores'] > 0) {
+        $loadCores = (float) $hw['logical_cores'];
+    }
+    if ($hw['quota_cores'] !== null && $hw['quota_cores'] > 0 && empty($hw['quota_upper_bound'])) {
+        $loadCores = $loadCores === null ? (float) $hw['quota_cores'] : min($loadCores, (float) $hw['quota_cores']);
+    }
+    $loadStatus = NStatus::INFO;
+    if ($hw['load'] !== null && $loadCores !== null && isset($hw['load'][0])) {
+        $loadRatio = (float) $hw['load'][0] / $loadCores;
+        $loadStatus = $loadRatio >= 3 ? NStatus::CRITICAL : ($loadRatio >= 1.5 ? NStatus::WARNING : NStatus::INFO);
+    }
     $loadItems = [
-        naab_item('hw.load_average', $hw['load'] !== null ? implode(' / ', $hw['load']) : null, NStatus::INFO, ['desc' => 'desc.load_average', 'source' => $hw['load'] !== null ? 'sys_getloadavg()' : null]),
-        naab_item('hw.cpu_quota', $hw['quota_cores'] !== null ? $hw['quota_cores'] . ' ' . naab_t('unit.cores') : (!empty($hw['quota_unlimited']) ? naab_t('ui.unlimited') : null), NStatus::INFO, ['desc' => 'desc.cpu_quota', 'source' => $hw['quota_raw']]),
+        naab_item('hw.load_average', $hw['load'] !== null ? implode(' / ', $hw['load']) : null, $loadStatus, ['desc' => 'desc.load_average', 'source' => $hw['load'] !== null ? 'sys_getloadavg()' : null, 'rec' => $loadStatus !== NStatus::INFO ? 'rec.resource_pressure' : null]),
+        naab_item('hw.cpu_quota', $hw['quota_cores'] !== null ? (!empty($hw['quota_upper_bound']) ? '≤ ' : '') . $hw['quota_cores'] . ' ' . naab_t('unit.cores') : (!empty($hw['quota_unlimited']) ? naab_t('ui.unlimited') : null), NStatus::INFO, ['desc' => 'desc.cpu_quota', 'source' => $hw['quota_raw']]),
         naab_item('hw.cpu_available', $hw['logical_cores'] !== null ? (string) $hw['logical_cores'] : null, NStatus::INFO, ['desc' => 'desc.cpu_available']),
     ];
     $groups[] = naab_group('group.cpu_limits', $loadItems, 'note.cpu_container');
@@ -423,13 +554,16 @@ function naab_build_hardware(array $ctx)
     ], 'note.dmi_limits');
 
     $virtDetected = $osCtx['virtualization'] !== null;
+    $virtUnknown = !$virtDetected && !empty($osCtx['virt_unknown']);
+    $containerUnknown = $hw['container']['type'] === null && !empty($hw['container']['unknown']);
     $groups[] = naab_group('group.virtualization', [
-        naab_item('hw.virtualization', $virtDetected ? naab_t('ui.detected') : naab_t('env.none_virt'), NStatus::INFO, [
+        naab_item('hw.virtualization', $virtUnknown ? null : ($virtDetected ? naab_t('ui.detected') : naab_t('env.none_virt')), $virtUnknown ? NStatus::UNKNOWN : NStatus::INFO, [
             'desc' => 'desc.virtualization_evidence',
+            'availability' => $virtUnknown ? 'restricted' : 'available',
             'details' => $osCtx['virt_evidence'] ? [['label' => 'details.evidence', 'value' => implode(', ', $osCtx['virt_evidence'])]] : [],
         ]),
         naab_item('hw.hypervisor', null, NStatus::UNKNOWN, ['desc' => 'desc.hypervisor_visibility', 'availability' => 'not_available']),
-        naab_item('hw.container_type', $hw['container']['type'] !== null ? naab_environment_label($hw['container']) : naab_t('env.none_container'), NStatus::INFO),
+        naab_item('hw.container_type', $containerUnknown ? null : ($hw['container']['type'] !== null ? naab_environment_label($hw['container']) : naab_t('env.none_container')), $containerUnknown ? NStatus::UNKNOWN : NStatus::INFO, ['availability' => $containerUnknown ? 'restricted' : 'available']),
     ], 'note.virt_multi_indicator');
 
     return naab_section('hardware', 'section.hardware', 'cpu', $groups, ['note.hardware_limits']);
@@ -476,17 +610,27 @@ function naab_build_os(array $ctx)
     $isPodman = in_array('podman_marker', $ev, true) || strpos($ctype, 'podman') !== false;
     $isLxc    = in_array('cgroup_lxc', $ev, true) || in_array('self_cgroup_lxc', $ev, true) || strpos($ctype, 'lxc') !== false;
     $isKube   = in_array('kubernetes_env', $ev, true) || in_array('cgroup_kubepods', $ev, true) || in_array('self_cgroup_kubepods', $ev, true) || strpos($ctype, 'kubernetes') !== false;
+    $containerUnknown = $container['type'] === null && !empty($container['unknown']);
+    $detectedItem = function ($labelKey, $isDetected) use ($containerUnknown) {
+        if ($isDetected) {
+            return naab_item($labelKey, naab_t('ui.detected'), NStatus::INFO);
+        }
+        return $containerUnknown
+            ? naab_item($labelKey, null, NStatus::UNKNOWN, ['availability' => 'restricted'])
+            : naab_item($labelKey, naab_t('ui.not_detected'), NStatus::INFO);
+    };
     $groups[] = naab_group('group.container', [
-        naab_item('os.container_type', naab_environment_label($container), NStatus::INFO),
-        naab_item('os.docker', $isDocker ? naab_t('ui.detected') : naab_t('ui.not_detected'), NStatus::INFO),
-        naab_item('os.podman', $isPodman ? naab_t('ui.detected') : naab_t('ui.not_detected'), NStatus::INFO),
-        naab_item('os.lxc', $isLxc ? naab_t('ui.detected') : naab_t('ui.not_detected'), NStatus::INFO),
-        naab_item('os.kubernetes', $isKube ? naab_t('ui.detected') : naab_t('ui.not_detected'), NStatus::INFO),
+        naab_item('os.container_type', $containerUnknown ? null : naab_environment_label($container), $containerUnknown ? NStatus::UNKNOWN : NStatus::INFO, ['availability' => $containerUnknown ? 'restricted' : 'available']),
+        $detectedItem('os.docker', $isDocker),
+        $detectedItem('os.podman', $isPodman),
+        $detectedItem('os.lxc', $isLxc),
+        $detectedItem('os.kubernetes', $isKube),
         naab_item('os.container_evidence', $container['evidence'] ? implode(', ', $container['evidence']) : null, NStatus::INFO),
     ], 'note.container_detection');
 
+    $virtUnknown = $os['virtualization'] === null && !empty($os['virt_unknown']);
     $groups[] = naab_group('group.virtualization', [
-        naab_item('os.virtualization', $os['virtualization'] !== null ? naab_t('ui.detected') : naab_t('env.none_detected'), NStatus::INFO),
+        naab_item('os.virtualization', $virtUnknown ? null : ($os['virtualization'] !== null ? naab_t('ui.detected') : naab_t('env.none_detected')), $virtUnknown ? NStatus::UNKNOWN : NStatus::INFO, ['availability' => $virtUnknown ? 'restricted' : 'available']),
         naab_item('os.virt_evidence', $os['virt_evidence'] ? implode(', ', $os['virt_evidence']) : null, NStatus::INFO),
         naab_item('os.dmi_product', isset($os['dmi_product']) ? $os['dmi_product'] : null, NStatus::INFO),
         naab_item('os.dmi_vendor', isset($os['dmi_vendor']) ? $os['dmi_vendor'] : null, NStatus::INFO),
@@ -508,6 +652,10 @@ function naab_build_memory(array $ctx)
     $groups = [];
 
     $hostVisible = !empty($m['host_visible']);
+    // Thresholds use the unrounded ratio; rounding first could hide a
+    // 96.96% usage below the 97% critical line (displayed as 97.0%).
+    $usageRaw = ($m['used'] !== null && $m['total'] !== null && $m['total'] > 0)
+        ? ($m['used'] / $m['total']) * 100 : $m['usage_percent'];
     $host = [
         naab_item('mem.total', naab_fmt_bytes($m['total']), NStatus::INFO, ['source' => $hostVisible ? '/proc/meminfo' : null, 'desc' => $hostVisible ? null : 'desc.host_ram_not_visible']),
         naab_item('mem.free', naab_fmt_bytes($m['free']), NStatus::INFO),
@@ -515,19 +663,24 @@ function naab_build_memory(array $ctx)
         naab_item('mem.used', naab_fmt_bytes($m['used']), NStatus::INFO),
         naab_item('mem.buffers', naab_fmt_bytes($m['buffers']), NStatus::INFO),
         naab_item('mem.cached', naab_fmt_bytes($m['cached']), NStatus::INFO),
-        naab_item('mem.usage', $m['usage_percent'] !== null ? $m['usage_percent'] . '%' : null, NStatus::INFO, ['progress' => naab_progress($m['usage_percent'])]),
+        naab_item('mem.usage', $m['usage_percent'] !== null ? $m['usage_percent'] . '%' : null, naab_usage_status($usageRaw, 90, 97), ['progress' => naab_progress($m['usage_percent']), 'rec' => naab_usage_status($usageRaw, 90, 97) !== NStatus::INFO ? 'rec.resource_pressure' : null]),
     ];
     $groups[] = naab_group('group.memory_host', $host, $hostVisible ? 'note.memory_host_source' : 'note.memory_host_hidden');
 
     if ($m['swap_total'] !== null) {
-        $swapPercent = $m['swap_total'] > 0
-            ? ($m['swap_used'] !== null ? round(($m['swap_used'] / $m['swap_total']) * 100, 1) : null)
-            : 0.0;
+        $swapRaw = $m['swap_total'] > 0 && $m['swap_used'] !== null
+            ? ($m['swap_used'] / $m['swap_total']) * 100
+            : null;
+        $swapPercent = $swapRaw !== null ? round($swapRaw, 1) : null;
         $groups[] = naab_group('group.memory_swap', [
             naab_item('mem.swap_total', naab_fmt_bytes($m['swap_total']), NStatus::INFO),
             naab_item('mem.swap_used', naab_fmt_bytes($m['swap_used']), NStatus::INFO),
             naab_item('mem.swap_free', naab_fmt_bytes($m['swap_free']), NStatus::INFO),
-            naab_item('mem.swap_usage', $swapPercent !== null ? $swapPercent . '%' : null, NStatus::INFO, ['progress' => naab_progress($swapPercent)]),
+            // Zero swap is a known configuration, not an unknown: usage is
+            // not applicable (INFO/not_available), never UNKNOWN-counted.
+            $m['swap_total'] === 0 || $m['swap_total'] === 0.0
+                ? naab_item('mem.swap_usage', naab_t('ui.not_available'), NStatus::INFO, ['availability' => 'not_available'])
+                : naab_item('mem.swap_usage', $swapPercent !== null ? $swapPercent . '%' : null, naab_usage_status($swapRaw, 80, 95), ['progress' => naab_progress($swapPercent), 'rec' => naab_usage_status($swapRaw, 80, 95) !== NStatus::INFO ? 'rec.resource_pressure' : null]),
         ]);
     } else {
         $groups[] = naab_group('group.memory_swap', [
@@ -535,14 +688,26 @@ function naab_build_memory(array $ctx)
         ]);
     }
 
-    $cgroupPercent = null;
+    $cgroupRaw = null;
     if ($m['cgroup_limit'] !== null && $m['cgroup_current'] !== null && $m['cgroup_limit'] > 0) {
-        $cgroupPercent = round(($m['cgroup_current'] / $m['cgroup_limit']) * 100, 1);
+        $cgroupRaw = ($m['cgroup_current'] / $m['cgroup_limit']) * 100;
     }
+    $cgroupPercent = $cgroupRaw !== null ? round($cgroupRaw, 1) : null;
+    $limitUpper = !empty($m['cgroup_limit_upper_bound']);
     $groups[] = naab_group('group.memory_cgroup', [
-        naab_item('mem.cgroup_limit', !empty($m['cgroup_limit_unlimited']) ? naab_t('ui.unlimited') : naab_fmt_bytes($m['cgroup_limit']), NStatus::INFO, ['source' => $m['cgroup_source']]),
+        naab_item('mem.cgroup_limit', !empty($m['cgroup_limit_unlimited']) ? naab_t('ui.unlimited') : ($m['cgroup_limit'] !== null && $limitUpper ? '≤ ' . naab_fmt_bytes($m['cgroup_limit']) : naab_fmt_bytes($m['cgroup_limit'])), NStatus::INFO, ['source' => $m['cgroup_source']]),
         naab_item('mem.cgroup_current', naab_fmt_bytes($m['cgroup_current']), NStatus::INFO, ['source' => isset($m['cgroup_current_source']) && $m['cgroup_current_source'] !== null ? $m['cgroup_current_source'] : $m['cgroup_source']]),
-        naab_item('mem.cgroup_usage', $cgroupPercent !== null ? $cgroupPercent . '%' : null, NStatus::INFO, ['progress' => naab_progress($cgroupPercent)]),
+        // Current is the leaf counter; the limit is the effective ancestor
+        // minimum. With an upper-bound limit the percent is a lower bound
+        // (≥), and its status is at-least severity, never exact.
+        naab_item('mem.cgroup_usage', $cgroupPercent !== null ? ($limitUpper ? '≥ ' : '') . $cgroupPercent . '%' : null, naab_usage_status($cgroupRaw, 85, 95), [
+            'progress' => naab_progress($cgroupPercent),
+            'rec' => naab_usage_status($cgroupRaw, 85, 95) !== NStatus::INFO ? 'rec.resource_pressure' : null,
+            'details' => [
+                ['label' => 'details.cgroup_current_scope', 'value' => 'leaf cgroup counter'],
+                ['label' => 'details.cgroup_limit_scope', 'value' => $limitUpper ? 'effective limit (upper bound; an ancestor/other hierarchy was unreadable)' : 'effective limit incl. ancestors'],
+            ],
+        ]),
     ], 'note.cgroup_memory');
 
     $phpPercent = null;
@@ -582,7 +747,7 @@ function naab_build_storage(array $ctx)
             naab_item('storage.total', naab_fmt_bytes($primary['total']), NStatus::INFO, ['source' => 'disk_total_space()', 'desc' => 'desc.fs_capacity_note']),
             naab_item('storage.used', naab_fmt_bytes($primary['used']), NStatus::INFO),
             naab_item('storage.free', naab_fmt_bytes($primary['free']), NStatus::INFO),
-            naab_item('storage.usage', $primary['percent'] !== null ? $primary['percent'] . '%' : null, NStatus::INFO, ['progress' => naab_progress($primary['percent'])]),
+            naab_item('storage.usage', $primary['percent'] !== null ? $primary['percent'] . '%' : null, naab_usage_status(($primary['used'] !== null && $primary['total'] !== null && $primary['total'] > 0) ? ($primary['used'] / $primary['total']) * 100 : $primary['percent'], 85, 95), ['progress' => naab_progress($primary['percent']), 'rec' => naab_usage_status(($primary['used'] !== null && $primary['total'] !== null && $primary['total'] > 0) ? ($primary['used'] / $primary['total']) * 100 : $primary['percent'], 85, 95) !== NStatus::INFO ? 'rec.resource_pressure' : null]),
             naab_item('storage.filesystem', naab_filesystem_type($primary['real']), NStatus::INFO, ['source' => '/proc/mounts']),
             naab_item('storage.mount_point', isset($primary['mount']) ? naab_mask_path($primary['mount']) : null, NStatus::INFO, ['source' => '/proc/mounts', 'desc' => 'desc.mount_point']),
         ]);
@@ -613,8 +778,9 @@ function naab_build_storage(array $ctx)
                 ['label' => 'details.mount_point', 'value' => isset($p['mount']) && $p['mount'] !== null ? naab_mask_path($p['mount']) : naab_t('ui.unknown')],
                 ['label' => 'storage.shared_with', 'value' => $sharedWith !== null ? $sharedWith : naab_t('ui.none')],
                 ['label' => 'details.percent_used', 'value' => $p['percent'] !== null ? $p['percent'] . '%' : naab_t('ui.unknown')],
-                ['label' => 'details.readable', 'value' => $p['readable'] ? naab_t('ui.yes') : naab_t('ui.no')],
-                ['label' => 'details.writable', 'value' => $p['writable'] ? naab_t('ui.yes') : naab_t('ui.no')],
+                ['label' => 'details.readable', 'value' => $p['readable'] === null ? naab_t('ui.unknown') : ($p['readable'] ? naab_t('ui.yes') : naab_t('ui.no'))],
+                ['label' => 'details.writable', 'value' => $p['writable'] === null ? naab_t('ui.unknown') : ($p['writable'] ? naab_t('ui.yes') : naab_t('ui.no'))],
+                ['label' => 'details.exists', 'value' => !isset($p['exists']) || $p['exists'] === null ? naab_t('ui.unknown') : ($p['exists'] ? naab_t('ui.yes') : naab_t('ui.no'))],
             ],
         ]);
     }
@@ -629,10 +795,16 @@ function naab_build_storage(array $ctx)
         $groups[] = naab_group('group.storage_paths', $pathItems, $shared ? 'note.storage_shared_fs' : null);
     }
 
+    $triItem = function ($labelKey, $tri, $trueStatus, $falseStatus, $trueValue, $falseValue, $extra = []) {
+        if ($tri === null) {
+            return naab_item($labelKey, null, NStatus::UNKNOWN, array_merge(['availability' => 'restricted'], $extra));
+        }
+        return naab_item($labelKey, $tri ? $trueValue : $falseValue, $tri ? $trueStatus : $falseStatus, $extra);
+    };
     $groups[] = naab_group('group.storage_status', [
-        naab_item('storage.readable', $primary && $primary['readable'] ? naab_t('ui.yes') : ($primary ? naab_t('ui.no') : null), $primary && $primary['readable'] ? NStatus::GOOD : NStatus::WARNING),
-        naab_item('storage.writable', $primary && $primary['writable'] ? naab_t('ui.yes') : ($primary ? naab_t('ui.no') : null), $primary && $primary['writable'] ? NStatus::GOOD : NStatus::WARNING, ['desc' => 'desc.storage_writable']),
-        naab_item('storage.session_storage', isset($byKey['session_path']) ? ($byKey['session_path']['writable'] ? naab_t('ui.available') : naab_t('ui.not_available')) : null, isset($byKey['session_path']) && !$byKey['session_path']['writable'] ? NStatus::WARNING : NStatus::INFO),
+        $triItem('storage.readable', $primary ? $primary['readable'] : null, NStatus::GOOD, NStatus::WARNING, naab_t('ui.yes'), naab_t('ui.no')),
+        $triItem('storage.writable', $primary ? $primary['writable'] : null, NStatus::INFO, NStatus::INFO, naab_t('ui.yes'), naab_t('ui.no'), ['desc' => 'desc.storage_writable']),
+        $triItem('storage.session_storage', isset($byKey['session_path']) ? $byKey['session_path']['writable'] : null, NStatus::INFO, NStatus::WARNING, naab_t('ui.available'), naab_t('ui.not_available')),
     ], 'note.storage_quota');
 
     return naab_section('storage', 'section.storage', 'disk', $groups, ['note.no_temp_write']);
@@ -715,18 +887,33 @@ function naab_build_network(array $ctx)
     }
     if (!$ifaceItems) {
         $ifaceItems[] = naab_item('net.interfaces', null, NStatus::UNKNOWN, ['desc' => 'desc.interfaces_unavailable', 'availability' => 'not_available']);
+    } elseif (isset($n['interfaces_total']) && $n['interfaces_total'] !== null
+        && $n['interfaces_total'] > count($ifaceItems)) {
+        // Truncation indicator (reference, not a second counted check).
+        $ifaceItems[] = naab_item('net.interfaces_total', count($ifaceItems) . ' / ' . $n['interfaces_total'], NStatus::INFO, [
+            'id' => 'net.interfaces_truncated',
+            'reference' => $ifaceItems[0]['id'],
+            'desc' => 'desc.truncated_list',
+        ]);
     }
     $groups[] = naab_group('group.network_interfaces', $ifaceItems, 'note.interfaces');
 
+    $dnsTruncated = isset($n['dns_total']) && $n['dns_total'] !== null && $n['dns_total'] > count($n['dns']);
     $groups[] = naab_group('group.network_dns', [
-        naab_item('net.dns_resolvers', $n['dns'] ? implode(', ', $n['dns']) : null, NStatus::INFO, ['source' => $n['dns'] ? '/etc/resolv.conf' : null]),
+        naab_item('net.dns_resolvers', $n['dns'] ? implode(', ', $n['dns']) . ($dnsTruncated ? ' (+' . ($n['dns_total'] - count($n['dns'])) . ' more, ' . $n['dns_total'] . ' total)' : '') : null, NStatus::INFO, [
+            'source' => $n['dns'] ? '/etc/resolv.conf' : null,
+            'details' => isset($n['dns_total']) && $n['dns_total'] !== null
+                ? [['label' => 'details.total', 'value' => (string) $n['dns_total']]] : [],
+        ]),
     ]);
 
     $curlVal = $n['curl'] ? trim((string) $n['curl']['version'] . ' ' . (string) $n['curl']['ssl']) : '';
     $groups[] = naab_group('group.network_extensions', [
         naab_item('net.curl', $curlVal !== '' ? $curlVal : null, NStatus::INFO, ['desc' => 'desc.curl_version']),
         naab_item('net.openssl', $n['openssl'], NStatus::INFO),
-        naab_item('net.sockets', $n['sockets'] ? naab_t('ui.available') : naab_t('ui.not_available'), $n['sockets'] ? NStatus::GOOD : NStatus::INFO),
+        $n['sockets'] === null
+            ? naab_item('net.sockets', null, NStatus::UNKNOWN, ['availability' => 'restricted'])
+            : naab_item('net.sockets', $n['sockets'] ? naab_t('ui.available') : naab_t('ui.not_available'), $n['sockets'] ? NStatus::GOOD : NStatus::INFO),
     ]);
 
     return naab_section('network', 'section.network', 'network', $groups, ['note.no_scanning']);
@@ -771,7 +958,7 @@ function naab_build_web(array $ctx)
     $headerItems = [];
     foreach ($headerDefs as $name => $labelKey) {
         $value = isset($w['headers'][$name]) ? $w['headers'][$name] : null;
-        $status = $value !== null ? NStatus::INFO : NStatus::UNKNOWN;
+        $status = naab_header_status($name, $value);
         if ($name === 'x-powered-by' && $value !== null) {
             $status = NStatus::WARNING;
         }
@@ -784,9 +971,15 @@ function naab_build_web(array $ctx)
     $groups[] = naab_group('group.web_headers', $headerItems, 'note.header_visibility');
 
     if ($w['modules'] !== null) {
+        $modulesTotal = isset($w['modules_total']) && $w['modules_total'] !== null
+            ? (int) $w['modules_total'] : count($w['modules']);
+        $moduleDetails = [['label' => 'details.modules', 'value' => implode(', ', array_slice($w['modules'], 0, 60))]];
+        if ($modulesTotal > 60) {
+            $moduleDetails[] = ['label' => 'details.truncated', 'value' => 'showing 60 of ' . $modulesTotal . ' modules'];
+        }
         $groups[] = naab_group('group.web_modules', [
-            naab_item('web.modules', (string) count($w['modules']), NStatus::INFO, [
-                'details' => [['label' => 'details.modules', 'value' => implode(', ', array_slice($w['modules'], 0, 60))]],
+            naab_item('web.modules', (string) $modulesTotal, NStatus::INFO, [
+                'details' => $moduleDetails,
                 'source' => 'apache_get_modules()',
             ]),
         ]);

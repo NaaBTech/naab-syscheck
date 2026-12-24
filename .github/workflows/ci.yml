@@ -69,7 +69,7 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          python3 -m pip install --quiet yamllint
+          python3 -m pip install --quiet "yamllint==1.37.1"
           python3 -m yamllint -c .yamllint.yml .github/dependabot.yml .github/labeler.yml .github/release-drafter.yml .github/workflows/*.yml
 
       - name: Run build and diagnostic checks

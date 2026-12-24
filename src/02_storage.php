@@ -98,6 +98,23 @@ final class NaabStore
         }
 
         $expectedKey = self::installKey();
+        // Probe every candidate (both layouts) for existing state BEFORE any
+        // preparation creates directories. If an installation already exists
+        // anywhere, selecting a different empty backend/layout would
+        // resurrect unauthenticated first-run setup (e.g. home becomes
+        // writable after state was created in /tmp, or a squatted primary
+        // container is removed after the alternate layout was used).
+        $stateExistsSomewhere = false;
+        foreach ($candidates as $probeCandidate) {
+            // 'maybe' (own container/key-dir/base present but not
+            // traversable, so state.json cannot be stat'ed) counts exactly
+            // like 'exists': selecting an empty backend would resurrect
+            // unauthenticated setup over a merely permission-hidden state.
+            if (self::stateProbeAt($probeCandidate['path'], $expectedKey) !== 'none') {
+                $stateExistsSomewhere = true;
+                break;
+            }
+        }
         $skippedWithState = false;
         foreach ($candidates as $candidate) {
             $reason = null;
@@ -129,7 +146,14 @@ final class NaabStore
                 // installation but failed preparation this request, silently
                 // falling through to a backend without state would resurrect
                 // unauthenticated first-run setup. Fail closed instead.
-                if ($skippedWithState && !self::stateFileExistsAt($candidate['path'], $expectedKey)) {
+                $selectedHasState = function_exists('is_file')
+                    && @is_file($result['dir'] . DIRECTORY_SEPARATOR . 'state.json');
+                if (!$selectedHasState && ($skippedWithState || $stateExistsSomewhere)) {
+                    // State exists in another backend or layout but the
+                    // selected directory is empty: offering setup here would
+                    // hand the installation to the first visitor. Fail closed;
+                    // the administrator must restore/remove the old state
+                    // directory deliberately (see README recovery section).
                     self::$error = 'backend_changed';
                     self::$candidates = $report;
                     return false;
@@ -153,7 +177,7 @@ final class NaabStore
                 return false;
             }
             self::$error = $reason;
-            if (!$skippedWithState && self::stateFileExistsAt($candidate['path'], $expectedKey)) {
+            if (!$skippedWithState && self::stateProbeAt($candidate['path'], $expectedKey) !== 'none') {
                 $skippedWithState = true;
             }
         }
@@ -286,18 +310,116 @@ final class NaabStore
     /** Cheap existence probe for a candidate base without preparing it. */
     private static function stateFileExistsAt($base, $key)
     {
-        if (!is_string($base) || $base === '' || !function_exists('is_file')) {
-            return false;
+        return self::stateProbeAt($base, $key) === 'exists';
+    }
+
+    /** Owner uid of a path, or null when unobservable. */
+    private static function ownerUid($path)
+    {
+        if (!function_exists('fileowner')) {
+            return null;
         }
-        $baseTrimmed = rtrim($base, '/\\');
-        $primary = $baseTrimmed . DIRECTORY_SEPARATOR . '.naab-syscheck' . DIRECTORY_SEPARATOR
-            . $key . DIRECTORY_SEPARATOR . 'state.json';
-        if (@is_file($primary)) {
+        try {
+            $owner = @fileowner($path);
+        } catch (Throwable $e) {
+            return null;
+        }
+        return $owner === false ? null : (int) $owner;
+    }
+
+    /** Path presence via lstat/file_exists/is_link (no traversal of it). */
+    private static function pathPresent($path)
+    {
+        if (self::isLinkPath($path)) {
             return true;
         }
-        // Alternate (anti-squatting) layout: key-suffixed container.
-        $alternate = $baseTrimmed . DIRECTORY_SEPARATOR . '.naab-syscheck-' . $key . DIRECTORY_SEPARATOR . 'state.json';
-        return @is_file($alternate);
+        if (function_exists('lstat')) {
+            return @lstat($path) !== false;
+        }
+        return function_exists('file_exists') && @file_exists($path);
+    }
+
+    /**
+     * Tri-state state probe for one candidate base: 'exists' (state.json
+     * stat'ed), 'maybe' (our own container/key-dir/base is present but not
+     * traversable, so a state file may be hidden behind permissions), or
+     * 'none' (provably no state: absent, or a squatter's symlink/file/
+     * other-owner container, which the alternate layout safely bypasses).
+     */
+    private static function stateProbeAt($base, $key)
+    {
+        if (!is_string($base) || $base === '') {
+            return 'none';
+        }
+        $baseTrimmed = rtrim($base, '/\\');
+        $layouts = [
+            ['container' => $baseTrimmed . DIRECTORY_SEPARATOR . '.naab-syscheck',
+             'keyDir' => $baseTrimmed . DIRECTORY_SEPARATOR . '.naab-syscheck' . DIRECTORY_SEPARATOR . $key],
+            ['container' => $baseTrimmed . DIRECTORY_SEPARATOR . '.naab-syscheck-' . $key,
+             'keyDir' => null],
+        ];
+        foreach ($layouts as $layout) {
+            $stateDir = $layout['keyDir'] !== null ? $layout['keyDir'] : $layout['container'];
+            if (function_exists('is_file') && @is_file($stateDir . DIRECTORY_SEPARATOR . 'state.json')) {
+                return 'exists';
+            }
+        }
+        if (DIRECTORY_SEPARATOR === '\\') {
+            return 'none'; // POSIX mode/owner reasoning does not apply.
+        }
+        $expectedUid = self::expectedUid();
+        // Own base that cannot be traversed hides everything below it.
+        // An other-owner non-traversable base (e.g. /root seen by www-data)
+        // is just an unusable candidate, not hidden state of ours.
+        if (self::pathPresent($baseTrimmed) && function_exists('is_dir') && @is_dir($baseTrimmed)
+            && function_exists('is_executable') && !@is_executable($baseTrimmed)) {
+            $baseOwner = self::ownerUid($baseTrimmed);
+            if ($expectedUid !== null && $baseOwner !== null && $baseOwner === $expectedUid) {
+                return 'maybe';
+            }
+            if ($expectedUid === null || $baseOwner === null) {
+                // Ownership unobservable and traversal impossible: only a
+                // container we can still stat below could prove 'none'.
+                if (!self::pathPresent($layouts[0]['container']) && !self::pathPresent($layouts[1]['container'])) {
+                    return 'maybe';
+                }
+            }
+        }
+        foreach ($layouts as $layout) {
+            $container = $layout['container'];
+            if (!self::pathPresent($container)) {
+                continue;
+            }
+            if (self::isLinkPath($container) || !(function_exists('is_dir') && @is_dir($container))) {
+                continue; // squatter symlink/file: alternate layout is safe
+            }
+            $containerOwner = self::ownerUid($container);
+            if ($expectedUid !== null && $containerOwner !== null && $containerOwner !== $expectedUid) {
+                continue; // other-owner squat: alternate layout is safe
+            }
+            // Own (or owner-unobservable) container.
+            if (!function_exists('is_executable') || !@is_executable($container)) {
+                return 'maybe'; // cannot stat children: state may be hidden
+            }
+            if ($layout['keyDir'] !== null && self::pathPresent($layout['keyDir'])) {
+                $keyDir = $layout['keyDir'];
+                if (self::isLinkPath($keyDir) || !(function_exists('is_dir') && @is_dir($keyDir))) {
+                    // A non-directory inside our own container is not a
+                    // squat we can bypass; fail closed.
+                    return 'maybe';
+                }
+                $keyOwner = self::ownerUid($keyDir);
+                if ($expectedUid !== null && $keyOwner !== null && $keyOwner !== $expectedUid) {
+                    return 'maybe';
+                }
+                if (!function_exists('is_executable') || !@is_executable($keyDir)) {
+                    return 'maybe';
+                }
+                // Traversable key-dir and state.json stat'ed absent above:
+                // provably no state in this layout.
+            }
+        }
+        return 'none';
     }
 
     /** Symlink check tolerant of a disabled is_link(). */
@@ -539,8 +661,17 @@ final class NaabStore
             $expectedUidEarly = self::expectedUid();
             if ($expectedUidEarly !== null && !self::sameOwner($primaryContainer, $expectedUidEarly)) {
                 $primaryUnusable = true;
-            } elseif (function_exists('is_writable') && !@is_writable($primaryContainer)) {
-                $primaryUnusable = true;
+            } elseif ((function_exists('is_writable') && !@is_writable($primaryContainer))
+                || (DIRECTORY_SEPARATOR !== '\\' && function_exists('is_executable') && !@is_executable($primaryContainer))) {
+                // Our own container, merely permission-inaccessible
+                // (chmod 000/0500): state may exist inside it. Falling
+                // back to the empty alternate layout would resurrect
+                // unauthenticated setup, so fail this candidate instead;
+                // init() sees the probe's exists/maybe and fails closed.
+                // (Other-owner containers above remain squats -> alternate.
+                // Owner-unobservable + inaccessible also fails closed.)
+                $reason = 'not_writable';
+                return null;
             } elseif (!self::permissionsPrivate($primaryContainer, true)) {
                 @chmod($primaryContainer, 0700);
                 clearstatcache(true, $primaryContainer);
@@ -645,8 +776,16 @@ final class NaabStore
             }
         }
         $dirReal = @realpath($dir);
-        if ($dirReal === false || !@is_dir($dirReal) || !@is_writable($dirReal)) {
+        if ($dirReal === false || !@is_dir($dirReal)) {
             $reason = 'create_failed';
+            return null;
+        }
+        if (!@is_writable($dirReal)
+            || (DIRECTORY_SEPARATOR !== '\\' && function_exists('is_executable') && !@is_executable($dirReal))) {
+            // Own key-dir present but inaccessible (chmod 000): candidate
+            // fails; the probe reports maybe/exists so no empty backend
+            // is selected over the hidden state.
+            $reason = 'not_writable';
             return null;
         }
         if (self::isWithin($dirReal, $excludeRoot)) {
@@ -767,24 +906,32 @@ final class NaabStore
 
         $tmp = self::$dir . DIRECTORY_SEPARATOR . '.state-' . bin2hex(random_bytes(6)) . '.tmp';
         $ok = false;
+        $flushFailed = false;
         try {
             if (function_exists('fopen') && function_exists('fwrite')) {
                 $fp = @fopen($tmp, 'x');
                 if (is_resource($fp)) {
+                    if (function_exists('chmod')) {
+                        @chmod($tmp, 0600);
+                    }
                     $written = @fwrite($fp, $json);
                     $ok = $written === strlen($json);
-                    if ($ok && function_exists('fflush')) {
-                        @fflush($fp);
+                    if ($ok && function_exists('fflush') && @fflush($fp) !== true) {
+                        // Buffered data may never reach disk: the rename
+                        // must not publish a possibly-empty state file.
+                        $ok = false;
+                        $flushFailed = true;
                     }
                     if ($ok && function_exists('fsync')) {
                         @fsync($fp);
                     }
-                    if (function_exists('fclose')) {
-                        @fclose($fp);
+                    if (function_exists('fclose') && @fclose($fp) !== true && $ok) {
+                        $ok = false;
+                        $flushFailed = true;
                     }
                 }
             }
-            if (!$ok && function_exists('file_put_contents')) {
+            if (!$ok && !$flushFailed && function_exists('file_put_contents')) {
                 $ok = @file_put_contents($tmp, $json, LOCK_EX) === strlen($json);
             }
         } catch (Throwable $e) {
@@ -793,6 +940,17 @@ final class NaabStore
         if ($ok) {
             if (function_exists('chmod')) {
                 @chmod($tmp, 0600);
+                clearstatcache(true, $tmp);
+            }
+            if (!self::permissionsPrivate($tmp, false)) {
+                // Verify the mode BEFORE the rename: reporting failure after
+                // the new state is already in effect would tell the admin
+                // setup/password-change failed while the new password works.
+                self::$error = 'state_permissions_not_restrictive';
+                if (function_exists('unlink')) {
+                    @unlink($tmp);
+                }
+                return false;
             }
             $renamed = function_exists('rename') ? @rename($tmp, $path) : false;
             if (!$renamed) {
@@ -822,19 +980,18 @@ final class NaabStore
                 @chmod($path, 0600);
             }
             if (!self::permissionsPrivate($path, false)) {
-                // A filesystem that cannot represent 0600 (mode bits ignored)
-                // must not silently keep the password hash world-readable
-                // beyond what the verified 0700 directory already enforces.
-                // permissionsPrivate() always passes on Windows (ACLs), and
-                // the directory check in prepare() has already validated the
-                // container, so only a genuinely lax file mode lands here.
+                // The new state is already live (renamed/written): reporting
+                // failure now would tell the admin setup/password-change
+                // failed while the new password works. Retry chmod, then
+                // only log; the verified 0700 directory still enforces
+                // privacy, and the pre-rename check already gated the mode
+                // the temp file carried into place.
                 if (function_exists('chmod')) {
                     @chmod($path, 0600);
                     clearstatcache(true, $path);
                 }
-                if (!self::permissionsPrivate($path, false)) {
-                    self::$error = 'state_permissions_not_restrictive';
-                    $ok = false;
+                if (!self::permissionsPrivate($path, false) && function_exists('naab_log_error')) {
+                    naab_log_error('naab-syscheck: state file permissions not restrictive after write');
                 }
             }
         } else {

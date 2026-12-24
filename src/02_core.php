@@ -3,7 +3,7 @@
  * ==========================================================================*/
 
 if (!defined('NAAB_SYSCHECK_VERSION')) {
-    define('NAAB_SYSCHECK_VERSION', '1.2.0');
+    define('NAAB_SYSCHECK_VERSION', '1.2.2');
 }
 
 /** Diagnostic states. */
@@ -41,15 +41,39 @@ function naab_config_load(array $raw)
 
     $config = array_merge($defaults, $raw);
 
-    $config['allowed_ips']          = is_array($config['allowed_ips']) ? array_values($config['allowed_ips']) : [];
+    // Fail closed on malformed types: a string allowlist must not silently
+    // become "allow everyone", and the string 'false' must not enable probes.
+    if (is_string($config['allowed_ips']) && trim($config['allowed_ips']) !== '') {
+        list($parsedIps, $badIps) = naab_parse_ip_list($config['allowed_ips']);
+        // Any invalid entry poisons the whole list: keeping the valid
+        // remainder would silently widen/narrow the intended allowlist.
+        $config['allowed_ips'] = ($parsedIps !== [] && $badIps === []) ? $parsedIps : ['invalid-config'];
+    } elseif (!is_array($config['allowed_ips'])) {
+        $config['allowed_ips'] = empty($config['allowed_ips']) ? [] : ['invalid-config'];
+    } else {
+        $config['allowed_ips'] = array_values($config['allowed_ips']);
+        foreach ($config['allowed_ips'] as $allowedEntry) {
+            if (!is_string($allowedEntry)) {
+                $config['allowed_ips'] = ['invalid-config'];
+                break;
+            }
+            list($oneParsed, $oneBad) = naab_parse_ip_list($allowedEntry);
+            if ($oneBad !== [] || count($oneParsed) !== 1) {
+                $config['allowed_ips'] = ['invalid-config'];
+                break;
+            }
+        }
+    }
     // Trust-all proxy ranges are stripped here so no configuration source
     // (file defaults or persisted settings) can re-enable header spoofing.
     $config['trusted_proxies']      = naab_sanitize_trusted_proxies(is_array($config['trusted_proxies']) ? array_values($config['trusted_proxies']) : []);
-    $config['command_probes']       = (bool) $config['command_probes'];
-    $config['show_sensitive_paths'] = (bool) $config['show_sensitive_paths'];
-    $config['session_idle_timeout'] = max(60, (int) $config['session_idle_timeout']);
-    $config['login_max_attempts']   = max(3, min(20, (int) $config['login_max_attempts']));
-    $config['login_lockout_seconds'] = max(30, min(86400, (int) $config['login_lockout_seconds']));
+    $config['command_probes']       = is_bool($config['command_probes']) ? $config['command_probes'] : naab_ini_bool($config['command_probes']) === true;
+    $config['show_sensitive_paths'] = is_bool($config['show_sensitive_paths']) ? $config['show_sensitive_paths'] : naab_ini_bool($config['show_sensitive_paths']) === true;
+    // Non-scalar values (array/object from a malformed config) must fall
+    // back to defaults, never raise a cast warning/Error.
+    $config['session_idle_timeout'] = max(60, min(86400, is_scalar($config['session_idle_timeout']) ? (int) $config['session_idle_timeout'] : $defaults['session_idle_timeout']));
+    $config['login_max_attempts']   = max(3, min(20, is_scalar($config['login_max_attempts']) ? (int) $config['login_max_attempts'] : $defaults['login_max_attempts']));
+    $config['login_lockout_seconds'] = max(30, min(86400, is_scalar($config['login_lockout_seconds']) ? (int) $config['login_lockout_seconds'] : $defaults['login_lockout_seconds']));
 
     return $config;
 }
@@ -99,6 +123,14 @@ function naab_settings_from_post(array $input, array $base)
             continue;
         }
         $keptProxies[] = $proxy;
+    }
+    if (naab_ip_list_covers_family($keptProxies)) {
+        // Individually harmless ranges (e.g. 0.0.0.0/1 + 128.0.0.0/1) can
+        // union to the whole address family: same spoofing hole as /0.
+        $badProxies = array_merge($badProxies, array_map(function ($proxy) {
+            return naab_truncate($proxy, 60);
+        }, $keptProxies));
+        $keptProxies = [];
     }
     $settings['allowed_ips'] = $ips;
     $settings['trusted_proxies'] = $keptProxies;
@@ -213,6 +245,11 @@ function naab_ini_bool($value)
     }
     if ($value === null) {
         return null;
+    }
+    if (!is_scalar($value)) {
+        // Array/object config values are never "on"; casting them would
+        // raise warnings (object) or fabricate true (non-empty array).
+        return false;
     }
     $v = strtolower(trim((string) $value));
     if (in_array($v, ['1', 'on', 'yes', 'true'], true)) {
@@ -397,7 +434,7 @@ function naab_truncate($value, $max = 400)
 function naab_is_sensitive_name($name)
 {
     $n = strtolower((string) $name);
-    foreach (['pass', 'secret', 'token', 'apikey', 'api_key', 'private', 'credential', 'cookie', 'auth', 'salt', 'dsn', 'pwd'] as $needle) {
+    foreach (['pass', 'secret', 'token', 'apikey', 'api_key', 'private', 'credential', 'cookie', 'auth', 'salt', 'dsn', 'pwd', 'bearer', 'jwt', 'session', 'signature', 'csrf'] as $needle) {
         if (strpos($n, $needle) !== false) {
             return true;
         }
@@ -563,10 +600,15 @@ function naab_https_context()
     $forwarded = !empty($_SERVER['HTTP_X_FORWARDED_PROTO']) || !empty($_SERVER['HTTP_X_FORWARDED_SSL']);
     if ($forwarded && $remote !== '' && naab_trusted_proxy($remote)) {
         if (!empty($_SERVER['HTTP_X_FORWARDED_PROTO'])) {
-            $proto = strtolower(trim(explode(',', (string) $_SERVER['HTTP_X_FORWARDED_PROTO'])[0]));
+            // Rightmost value = nearest trusted proxy. The leftmost entry is
+            // client-supplied whenever the proxy appends instead of
+            // overwriting, and must not strip Secure/HSTS.
+            $parts = explode(',', (string) $_SERVER['HTTP_X_FORWARDED_PROTO']);
+            $proto = strtolower(trim((string) end($parts)));
             return ['https' => $proto === 'https', 'source' => 'trusted_proxy'];
         }
-        return ['https' => strtolower((string) $_SERVER['HTTP_X_FORWARDED_SSL']) === 'on', 'source' => 'trusted_proxy'];
+        $sslParts = explode(',', (string) $_SERVER['HTTP_X_FORWARDED_SSL']);
+        return ['https' => strtolower(trim((string) end($sslParts))) === 'on', 'source' => 'trusted_proxy'];
     }
     if ($forwarded) {
         return ['https' => false, 'source' => 'untrusted_forwarded_ignored'];
@@ -589,8 +631,14 @@ function naab_mount_info($path)
     if (!is_string($path) || $path === '' || DIRECTORY_SEPARATOR === '\\') {
         return $out;
     }
-    $mounts = naab_read_file('/proc/mounts', 524288);
-    if ($mounts === null) {
+    // Parse /proc/mounts once per request; storage/permissions/overview
+    // ask for many paths and re-reading/re-splitting it each time is waste.
+    static $mountLines = null;
+    if ($mountLines === null) {
+        $mounts = naab_read_file('/proc/mounts', 524288);
+        $mountLines = $mounts === null ? [] : preg_split('/\r?\n/', $mounts);
+    }
+    if ($mountLines === []) {
         return $out;
     }
     $real = function_exists('realpath') ? @realpath($path) : false;
@@ -598,7 +646,7 @@ function naab_mount_info($path)
         $real = $path;
     }
     $bestLen = -1;
-    foreach (preg_split('/\r?\n/', $mounts) as $line) {
+    foreach ($mountLines as $line) {
         $parts = preg_split('/\s+/', trim($line));
         if (count($parts) < 3) {
             continue;
@@ -642,7 +690,7 @@ function naab_upload_tmp_info()
     return [
         'explicit' => $explicit,
         'path' => $path !== null && $path !== '' ? $path : null,
-        'writable' => $path !== null && $path !== '' ? naab_fs_is_writable($path) : null,
+        'writable' => $path !== null && $path !== '' ? naab_fs_is_writable_tri($path) : null,
     ];
 }
 
@@ -734,6 +782,16 @@ function naab_ip_bin($ip)
 function naab_extension_loaded($name)
 {
     return function_exists('extension_loaded') ? (bool) @extension_loaded($name) : false;
+}
+
+/**
+ * Tri-state variant: null when extension_loaded() itself is disabled, so
+ * "cannot observe" is never reported as a definite "not loaded". The bool
+ * helper above stays for auth/storage paths that must fail closed.
+ */
+function naab_extension_loaded_tri($name)
+{
+    return function_exists('extension_loaded') ? (bool) @extension_loaded($name) : null;
 }
 
 /** Validate an IP literal without requiring filter_var(). */
@@ -835,6 +893,60 @@ function naab_fs_is_executable($path)
 function naab_fs_file_exists($path)
 {
     return is_string($path) && $path !== '' && function_exists('file_exists') && (bool) @file_exists($path);
+}
+
+/*
+ * Tri-state filesystem predicates for status-bearing report facts: null
+ * when the underlying function is disabled (unobservable), bool otherwise.
+ * Collectors/builders map null to Unknown/restricted instead of asserting
+ * a definite false fact. Auth/storage keep using the bool helpers above.
+ */
+function naab_fs_is_file_tri($path)
+{
+    if (!is_string($path) || $path === '' || !function_exists('is_file')) {
+        return null;
+    }
+    return (bool) @is_file($path);
+}
+
+function naab_fs_is_dir_tri($path)
+{
+    if (!is_string($path) || $path === '' || !function_exists('is_dir')) {
+        return null;
+    }
+    return (bool) @is_dir($path);
+}
+
+function naab_fs_is_readable_tri($path)
+{
+    if (!is_string($path) || $path === '' || !function_exists('is_readable')) {
+        return null;
+    }
+    return (bool) @is_readable($path);
+}
+
+function naab_fs_is_writable_tri($path)
+{
+    if (!is_string($path) || $path === '' || !function_exists('is_writable')) {
+        return null;
+    }
+    return (bool) @is_writable($path);
+}
+
+function naab_fs_is_executable_tri($path)
+{
+    if (!is_string($path) || $path === '' || !function_exists('is_executable')) {
+        return null;
+    }
+    return (bool) @is_executable($path);
+}
+
+function naab_fs_file_exists_tri($path)
+{
+    if (!is_string($path) || $path === '' || !function_exists('file_exists')) {
+        return null;
+    }
+    return (bool) @file_exists($path);
 }
 
 function naab_fs_realpath($path)
@@ -982,7 +1094,109 @@ function naab_sanitize_trusted_proxies(array $list)
             $out[] = $entry;
         }
     }
+    // A set of ranges whose union covers a whole family (0.0.0.0/1 +
+    // 128.0.0.0/1, ::/1 + 8000::/1, or any finer tiling) is trust-all by
+    // instalments: drop the whole list rather than honour any of it.
+    if (naab_ip_list_covers_family($out)) {
+        return [];
+    }
     return $out;
+}
+
+/** Increment a binary string by one; null on overflow past all-ones. */
+function naab_bin_increment($bin)
+{
+    for ($i = strlen($bin) - 1; $i >= 0; $i--) {
+        $byte = ord($bin[$i]);
+        if ($byte < 255) {
+            $bin[$i] = chr($byte + 1);
+            return $bin;
+        }
+        $bin[$i] = "\x00";
+    }
+    return null;
+}
+
+/**
+ * True when the union of the given IP/CIDR entries covers every address
+ * of the IPv4 family or every address of the IPv6 family. General
+ * interval-union check per family (IPv4-mapped IPv6 entries with a
+ * prefix >= 96 count toward IPv4, matching naab_ip_in_cidr()).
+ */
+function naab_ip_list_covers_family(array $list)
+{
+    $intervals = [4 => [], 16 => []];
+    foreach ($list as $entry) {
+        if (!is_string($entry) || trim($entry) === '') {
+            continue;
+        }
+        $entry = trim($entry);
+        $subnet = $entry;
+        $bits = null;
+        if (strpos($entry, '/') !== false) {
+            list($subnet, $bitsRaw) = explode('/', $entry, 2);
+            $subnet = trim($subnet);
+            $bitsRaw = trim($bitsRaw);
+            if ($bitsRaw === '' || !ctype_digit($bitsRaw)) {
+                continue;
+            }
+            $bits = (int) $bitsRaw;
+        }
+        $mapped = naab_unmap_ipv4($subnet);
+        if ($mapped !== null && ($bits === null || $bits >= 96)) {
+            $subnet = $mapped;
+            $bits = $bits === null ? 32 : $bits - 96;
+        }
+        $bin = naab_ip_bin($subnet);
+        if ($bin === false) {
+            continue;
+        }
+        $len = strlen($bin);
+        if ($bits === null) {
+            $bits = $len * 8;
+        }
+        if ($bits < 0 || $bits > $len * 8) {
+            continue;
+        }
+        $start = '';
+        $end = '';
+        for ($i = 0; $i < $len; $i++) {
+            $byteBits = max(0, min(8, $bits - $i * 8));
+            $mask = $byteBits === 0 ? 0 : (0xFF << (8 - $byteBits)) & 0xFF;
+            $start .= chr(ord($bin[$i]) & $mask);
+            $end .= chr((ord($bin[$i]) & $mask) | (~$mask & 0xFF));
+        }
+        $intervals[$len][] = [$start, $end];
+    }
+    foreach ($intervals as $len => $set) {
+        if ($set === []) {
+            continue;
+        }
+        usort($set, function ($a, $b) {
+            $cmp = strcmp($a[0], $b[0]);
+            return $cmp !== 0 ? $cmp : strcmp($a[1], $b[1]);
+        });
+        $curStart = $set[0][0];
+        $curEnd = $set[0][1];
+        $covered = true;
+        foreach (array_slice($set, 1) as $interval) {
+            $nextAfterEnd = naab_bin_increment($curEnd);
+            if ($nextAfterEnd === null || strcmp($interval[0], $nextAfterEnd) <= 0) {
+                if (strcmp($interval[1], $curEnd) > 0) {
+                    $curEnd = $interval[1];
+                }
+            } else {
+                $covered = false;
+                break;
+            }
+        }
+        if ($covered
+            && $curStart === str_repeat("\x00", $len)
+            && $curEnd === str_repeat("\xff", $len)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 function naab_trusted_proxy($ip)
@@ -1210,6 +1424,42 @@ final class NaabSession
         // install key; pre-upgrade cookies are ignored (one re-login).
         $name = 'NAAB' . substr(NaabStore::installKey(), 0, 10);
         $hadSessionCookie = isset($_COOKIE[$name]) && is_string($_COOKIE[$name]);
+        if (naab_session_is_active()) {
+            // A session started elsewhere (session.auto_start, a host app)
+            // may carry insecure cookie flags that regeneration would keep
+            // reissuing. Validate against the required profile and restart
+            // hardened on any mismatch instead of inheriting it.
+            $params = function_exists('session_get_cookie_params') ? @session_get_cookie_params() : null;
+            $secureWanted = naab_is_https();
+            // A pre-active (host-started) session must match the full
+            // profile: a Domain attribute would share the cookie with
+            // sibling subdomains, a non-zero lifetime makes it persistent,
+            // and trans_sid / non-strict / non-cookie modes reopen fixation.
+            // Unreadable ini (ini_get disabled) cannot prove the profile,
+            // so the foreign session is discarded and restarted hardened.
+            $iniProfileOk = function_exists('ini_get')
+                && naab_ini_bool(naab_safe_ini_get('session.use_only_cookies')) === true
+                && naab_ini_bool(naab_safe_ini_get('session.use_trans_sid')) === false
+                && naab_ini_bool(naab_safe_ini_get('session.use_strict_mode')) === true;
+            $profileOk = is_array($params)
+                && function_exists('session_name') && @session_name() === $name
+                && !empty($params['httponly'])
+                && isset($params['samesite']) && strcasecmp((string) $params['samesite'], 'Lax') === 0
+                && (!empty($params['secure']) === $secureWanted)
+                && isset($params['path']) && (string) $params['path'] === naab_session_cookie_path()
+                && isset($params['domain']) && (string) $params['domain'] === ''
+                && isset($params['lifetime']) && (int) $params['lifetime'] === 0
+                && $iniProfileOk;
+            if (!$profileOk) {
+                $_SESSION = [];
+                if (function_exists('session_destroy')) {
+                    @session_destroy();
+                }
+                if (function_exists('session_id')) {
+                    @session_id('');
+                }
+            }
+        }
         if (!naab_session_is_active()) {
             if (!function_exists('session_start')) {
                 self::$error = 'session_extension_unavailable';
@@ -1243,6 +1493,15 @@ final class NaabSession
             naab_ini_set_safe('session.cookie_httponly', '1');
             naab_ini_set_safe('session.cookie_secure', $secure ? '1' : '0');
             naab_ini_set_safe('session.cookie_samesite', 'Lax');
+            // When session_set_cookie_params() is disabled the fresh start
+            // would otherwise inherit ini cookie_domain/lifetime/path.
+            naab_ini_set_safe('session.cookie_domain', '');
+            naab_ini_set_safe('session.cookie_path', naab_session_cookie_path());
+            naab_ini_set_safe('session.cookie_lifetime', '0');
+            // Host GC must not delete sessions before the app idle timeout
+            // (PHP default gc_maxlifetime 1440 < default idle 1800).
+            $gcLifetime = max(1440, (int) (isset($config['session_idle_timeout']) ? $config['session_idle_timeout'] : 1800));
+            naab_ini_set_safe('session.gc_maxlifetime', (string) $gcLifetime);
             // The same hardening is also passed as session_start() options,
             // which still apply when ini_set() itself is disabled.
             $sessionOptions = [
@@ -1252,6 +1511,10 @@ final class NaabSession
                 'cookie_httponly'    => 1,
                 'cookie_secure'      => $secure ? 1 : 0,
                 'cookie_samesite'    => 'Lax',
+                'cookie_domain'      => '',
+                'cookie_path'        => naab_session_cookie_path(),
+                'cookie_lifetime'    => 0,
+                'gc_maxlifetime'     => max(1440, (int) (isset($config['session_idle_timeout']) ? $config['session_idle_timeout'] : 1800)),
             ];
             // PHP 8.4 deprecated changing these settings and now defaults to a
             // 32-character hexadecimal session ID. Keep the longer ID only where
@@ -1267,12 +1530,46 @@ final class NaabSession
             }
         }
 
+        // Re-read the effective profile after any start (fresh or kept):
+        // disabled session_name()/session_set_cookie_params() or a host
+        // ini override must not silently widen the cookie. Fail closed.
+        // The ini trio is only checked when ini_get() can observe it; the
+        // session_start() options above set it even when ini_set() cannot.
+        $effectiveParams = function_exists('session_get_cookie_params') ? @session_get_cookie_params() : null;
+        $effectiveOk = is_array($effectiveParams)
+            && function_exists('session_name') && @session_name() === $name
+            && !empty($effectiveParams['httponly'])
+            && isset($effectiveParams['samesite']) && strcasecmp((string) $effectiveParams['samesite'], 'Lax') === 0
+            && (!empty($effectiveParams['secure']) === naab_is_https())
+            && isset($effectiveParams['path']) && (string) $effectiveParams['path'] === naab_session_cookie_path()
+            && isset($effectiveParams['domain']) && (string) $effectiveParams['domain'] === ''
+            && isset($effectiveParams['lifetime']) && (int) $effectiveParams['lifetime'] === 0;
+        if ($effectiveOk && function_exists('ini_get')) {
+            $effectiveOk = naab_ini_bool(naab_safe_ini_get('session.use_only_cookies')) === true
+                && naab_ini_bool(naab_safe_ini_get('session.use_trans_sid')) === false
+                && naab_ini_bool(naab_safe_ini_get('session.use_strict_mode')) === true;
+        }
+        if (!$effectiveOk) {
+            $_SESSION = [];
+            if (function_exists('session_destroy')) {
+                @session_destroy();
+            }
+            self::$error = 'session_start_failed';
+            return false;
+        }
+
         $ua = isset($_SERVER['HTTP_USER_AGENT']) ? substr((string) $_SERVER['HTTP_USER_AGENT'], 0, 255) : '';
         $uaHash = hash('sha256', $ua);
+        // Capture newness BEFORE backfilling naab_created; testing isset()
+        // after the backfill made the rotation branch below dead code.
+        $isNewSession = !isset($_SESSION['naab_ua'])
+            && (!isset($_SESSION['naab_created']) || (int) $_SESSION['naab_created'] <= 0);
+        if (!isset($_SESSION['naab_created']) || (int) $_SESSION['naab_created'] <= 0) {
+            $_SESSION['naab_created'] = time();
+        }
         if (!isset($_SESSION['naab_ua'])) {
             $_SESSION['naab_ua'] = $uaHash;
-            if (!isset($_SESSION['naab_created'])) {
-                $_SESSION['naab_created'] = time();
+            if ($isNewSession) {
                 // A brand-new session already has a fresh ID. Only rotate an
                 // ID supplied by the client, which is the fixation case.
                 if ($hadSessionCookie && !naab_session_regenerate()) {
@@ -1376,6 +1673,8 @@ final class NaabThrottle
     /** Set by bump(): the just-reserved attempt exceeded a bucket budget. */
     private $reserveExceeded = false;
     private $lockDegraded = false;
+    /** True when this instance's reservation incremented the global bucket. */
+    private $reservedGlobal = false;
     /** Identity (seed + client key) the session mirror belongs to. */
     private $sessionKey = '';
 
@@ -1398,6 +1697,7 @@ final class NaabThrottle
                 'file'      => $this->bucketFile($seed . '|' . $ipKey),
                 'threshold' => $this->maxAttempts,
                 'primary'   => true,
+                'global'    => false,
             ];
         }
         // Install-wide bucket with a higher threshold: address rotation
@@ -1408,6 +1708,7 @@ final class NaabThrottle
             'file'      => $this->bucketFile($seed . '|__global__'),
             'threshold' => max(40, $this->maxAttempts * 8),
             'primary'   => $ipKey === '',
+            'global'    => true,
         ];
     }
 
@@ -1421,11 +1722,53 @@ final class NaabThrottle
     {
         $until = $this->sessionUntil();
         foreach ($this->buckets as $bucket) {
+            // Persist the clamped ceiling: a planted far-future until that
+            // is only clamped on read would re-clamp to now+86400 on every
+            // read and the lockout would never expire.
+            $this->clampBucketUntilLocked($bucket['file']);
             $state = $this->readBucket($bucket['file']);
             $until = max($until, (int) $state['until']);
         }
         $left = $until - time();
         return $left > 0 ? $left : 0;
+    }
+
+    /** Rewrite a far-future bucket until at the 24h ceiling, under lock. */
+    private function clampBucketUntilLocked($file)
+    {
+        if (!is_string($file) || $file === '' || (function_exists('is_link') && @is_link($file))) {
+            return;
+        }
+        if (!function_exists('is_file') || !@is_file($file)) {
+            return;
+        }
+        $ceiling = time() + 86400;
+        $raw = function_exists('file_get_contents') ? @file_get_contents($file, false, null, 0, 2048) : false;
+        $decoded = is_string($raw) && function_exists('json_decode') ? @json_decode($raw, true) : null;
+        if (!is_array($decoded) || !isset($decoded['until']) || (int) $decoded['until'] <= $ceiling) {
+            return;
+        }
+        if (!function_exists('fopen') || !function_exists('flock')) {
+            return;
+        }
+        try {
+            $fp = @fopen($file, 'c+');
+            if (!is_resource($fp) || !@flock($fp, LOCK_EX)) {
+                if (is_resource($fp) && function_exists('fclose')) {
+                    @fclose($fp);
+                }
+                return;
+            }
+            $locked = $this->readBucket($file, $fp);
+            $locked['until'] = min((int) $locked['until'], time() + 86400);
+            $this->writeBucket($file, $locked, $fp);
+            @flock($fp, LOCK_UN);
+            if (function_exists('fclose')) {
+                @fclose($fp);
+            }
+        } catch (Throwable $e) {
+            // Read-side clamping still bounds this request.
+        }
     }
 
     /** Count a failure (with the small increasing delay) and return primary fails. */
@@ -1483,6 +1826,13 @@ final class NaabThrottle
                 // login: clearing it would re-arm the distributed-guessing
                 // budget that address rotation is supposed to remain bounded
                 // by. It decays on its own via the normal decay window.
+                // But this attempt's own reservation is not a failure:
+                // refund exactly that one count, or 40 successful logins /
+                // settings saves would lock the administrator out. Prior
+                // failures recorded by anyone stay counted.
+                if ($this->reservedGlobal && !empty($bucket['global'])) {
+                    $this->decrementBucketLocked($bucket);
+                }
                 continue;
             }
             // Reset under the bucket lock instead of unlinking: a concurrent
@@ -1491,6 +1841,47 @@ final class NaabThrottle
             $this->resetBucketLocked($bucket['file']);
         }
         $this->reserveExceeded = false;
+        $this->reservedGlobal = false;
+    }
+
+    /** Refund one reservation from a bucket while holding its lock. */
+    private function decrementBucketLocked(array $bucket)
+    {
+        $file = $bucket['file'];
+        if (function_exists('is_link') && @is_link($file)) {
+            return;
+        }
+        try {
+            if (function_exists('fopen') && function_exists('flock')) {
+                $fp = @fopen($file, 'c+');
+                if (is_resource($fp)) {
+                    if (@flock($fp, LOCK_EX)) {
+                        $state = $this->readBucket($file, $fp);
+                        $state['fails'] = max(0, (int) $state['fails'] - 1);
+                        if ($state['fails'] < (int) $bucket['threshold']) {
+                            $state['until'] = 0;
+                        }
+                        $this->writeBucket($file, $state, $fp);
+                        @flock($fp, LOCK_UN);
+                        if (function_exists('fclose')) {
+                            @fclose($fp);
+                        }
+                        return;
+                    }
+                    if (function_exists('fclose')) {
+                        @fclose($fp);
+                    }
+                }
+            }
+        } catch (Throwable $e) {
+            // Fall through to the locked rewrite below.
+        }
+        $state = $this->readBucket($file);
+        $state['fails'] = max(0, (int) $state['fails'] - 1);
+        if ($state['fails'] < (int) $bucket['threshold']) {
+            $state['until'] = 0;
+        }
+        $this->writeBucket($file, $state, null);
     }
 
     /** Zero one bucket file while holding its lock (race-free reset). */
@@ -1573,10 +1964,44 @@ final class NaabThrottle
             return (int) $state['fails'];
         }
 
-        foreach ($this->buckets as $bucket) {
+        // Peek both buckets first: an attempt refused because one bucket
+        // was already locked must not be counted against the other bucket
+        // either (a 12-request burst from one IP previously added 12 to
+        // the install-wide bucket although only 5 were ever verified).
+        $peeked = [];
+        $anyLocked = false;
+        foreach ($this->buckets as $idx => $bucket) {
+            $peekState = $this->readBucket($bucket['file']);
+            if (!empty($bucket['primary'])) {
+                $peekSession = $this->sessionState();
+                $peekState['fails'] = max($peekState['fails'], $peekSession['fails']);
+                $peekState['until'] = max($peekState['until'], $peekSession['until']);
+                $peekState['last'] = max($peekState['last'], $peekSession['last']);
+            }
+            if ($peekState['last'] > 0 && ($now - $peekState['last']) > $decayWindow && $peekState['until'] <= $now) {
+                $peekState = ['fails' => 0, 'until' => 0, 'last' => 0];
+            }
+            $peeked[$idx] = $peekState;
+            if ((int) $peekState['until'] > $now) {
+                $anyLocked = true;
+            }
+        }
+        foreach ($this->buckets as $idx => $bucket) {
+            if ($anyLocked && (int) $peeked[$idx]['until'] <= $now) {
+                // Refused by the other bucket's lock: count nothing here.
+                $this->reserveExceeded = true;
+                if (!empty($bucket['primary'])) {
+                    $primaryFails = (int) $peeked[$idx]['fails'];
+                    $this->syncSession($peeked[$idx]);
+                }
+                continue;
+            }
             $state = $this->bumpBucket($bucket, $now, $decayWindow);
             $bucketLocked = !empty($state['_locked']);
-            unset($state['_locked']);
+            if (!empty($bucket['global']) && !empty($state['_incremented'])) {
+                $this->reservedGlobal = true;
+            }
+            unset($state['_locked'], $state['_incremented']);
             // Exhaustion is set inside bumpBucket() only when the bucket was
             // already locked at bump time (parallel burst). A post-expiry
             // attempt that increments past the threshold is verified.
@@ -1645,6 +2070,7 @@ final class NaabThrottle
             $state = ['fails' => 0, 'until' => 0, 'last' => 0];
         }
         $threshold = (int) $bucket['threshold'];
+        $incremented = false;
         if ((int) $state['until'] > $now) {
             // Already locked when this attempt was counted (a parallel burst
             // that passed the pre-check together): do not verify it, and do
@@ -1652,9 +2078,16 @@ final class NaabThrottle
             $this->reserveExceeded = true;
         } else {
             $state['fails']++;
+            $incremented = true;
             $state['last'] = $now;
             if ($state['fails'] >= $threshold) {
-                $state['until'] = $now + min($this->lockoutSeconds * (1 + ($state['fails'] - $threshold)), 86400);
+                // The install-wide bucket never escalates: one poke per
+                // window must not sustain a growing (up to 24 h) lockout
+                // against the administrator. Per-address buckets escalate.
+                $duration = !empty($bucket['global'])
+                    ? $this->lockoutSeconds
+                    : min($this->lockoutSeconds * (1 + ($state['fails'] - $threshold)), 86400);
+                $state['until'] = $now + $duration;
             }
             // fails > threshold here means the lockout already expired and
             // this is the first attempt of a new window: still verified.
@@ -1673,6 +2106,7 @@ final class NaabThrottle
             }
         }
         $state['_locked'] = $locked;
+        $state['_incremented'] = $incremented;
         return $state;
     }
 
@@ -1698,9 +2132,11 @@ final class NaabThrottle
         if (is_string($raw) && $raw !== '' && function_exists('json_decode')) {
             $decoded = @json_decode($raw, true);
             if (is_array($decoded)) {
-                $state['fails'] = isset($decoded['fails']) ? (int) $decoded['fails'] : 0;
-                $state['until'] = isset($decoded['until']) ? (int) $decoded['until'] : 0;
-                $state['last'] = isset($decoded['last']) ? (int) $decoded['last'] : 0;
+                // Clamp planted/corrupt values: negative fails would grant
+                // extra guesses, a far-future until would lock forever.
+                $state['fails'] = isset($decoded['fails']) ? max(0, min(100000, (int) $decoded['fails'])) : 0;
+                $state['until'] = isset($decoded['until']) ? max(0, min(time() + 86400, (int) $decoded['until'])) : 0;
+                $state['last'] = isset($decoded['last']) ? max(0, min(time() + 300, (int) $decoded['last'])) : 0;
             }
         }
         return $state;
@@ -1762,11 +2198,22 @@ final class NaabThrottle
             // this throttle instance (cross-IP/session poisoning).
             return ['fails' => 0, 'until' => 0, 'last' => 0];
         }
-        return [
-            'fails' => isset($_SESSION['naab_fails']) ? (int) $_SESSION['naab_fails'] : 0,
-            'until' => isset($_SESSION['naab_until']) ? (int) $_SESSION['naab_until'] : 0,
-            'last'  => isset($_SESSION['naab_fails_last']) ? (int) $_SESSION['naab_fails_last'] : 0,
+        // Clamp planted/corrupt mirror values exactly like bucket files,
+        // and write the clamped ceiling back: re-clamping a far-future
+        // until to now+86400 on every read would never let it expire.
+        $state = [
+            'fails' => isset($_SESSION['naab_fails']) ? max(0, min(100000, (int) $_SESSION['naab_fails'])) : 0,
+            'until' => isset($_SESSION['naab_until']) ? max(0, min(time() + 86400, (int) $_SESSION['naab_until'])) : 0,
+            'last'  => isset($_SESSION['naab_fails_last']) ? max(0, min(time() + 300, (int) $_SESSION['naab_fails_last'])) : 0,
         ];
+        if ((isset($_SESSION['naab_until']) && (int) $_SESSION['naab_until'] !== $state['until'])
+            || (isset($_SESSION['naab_fails']) && (int) $_SESSION['naab_fails'] !== $state['fails'])
+            || (isset($_SESSION['naab_fails_last']) && (int) $_SESSION['naab_fails_last'] !== $state['last'])) {
+            $_SESSION['naab_fails'] = $state['fails'];
+            $_SESSION['naab_until'] = $state['until'];
+            $_SESSION['naab_fails_last'] = $state['last'];
+        }
+        return $state;
     }
 
     private function sessionUntil()
@@ -1861,6 +2308,12 @@ final class NaabThrottle
                 }
             }
             if ((int) $state['until'] > $now) {
+                if ((int) $state['until'] > $now + 86400) {
+                    // Persist the ceiling so the lockout can actually expire
+                    // instead of being re-clamped forward on every read.
+                    $state['until'] = $now + 86400;
+                    $this->writeBucket($path, $state, $fp);
+                }
                 @flock($fp, LOCK_UN);
                 @fclose($fp);
                 return 'kept'; // still locked (escalated lockout): leave it alone
@@ -1975,6 +2428,7 @@ final class NaabAuth
         }
         $_SESSION['naab_auth'] = true;
         $_SESSION['naab_auth_version'] = NaabStore::authVersion();
+        $_SESSION['naab_created'] = time();
         $_SESSION['naab_last'] = time();
         $_SESSION['naab_fails'] = 0;
         naab_csrf_rotate();
@@ -2012,6 +2466,7 @@ final class NaabAuth
         }
         $_SESSION['naab_auth'] = true;
         $_SESSION['naab_auth_version'] = NaabStore::authVersion();
+        $_SESSION['naab_created'] = time();
         $_SESSION['naab_last'] = time();
         naab_csrf_rotate();
         return 'ok';
@@ -2049,6 +2504,12 @@ final class NaabAuth
  * Bounded command execution (allow-listed, shell disabled, short timeout)
  * -------------------------------------------------------------------------*/
 
+/** Reset the per-report command-probe budget (called by naab_collect_all). */
+function naab_reset_probe_budget()
+{
+    $GLOBALS['NAAB_PROBE_BUDGET_END'] = null;
+}
+
 function naab_run_command(array $command, $timeoutMs = 800, $maxOutput = 4096)
 {
     if (!naab_config('command_probes', false)) {
@@ -2082,11 +2543,12 @@ function naab_run_command(array $command, $timeoutMs = 800, $maxOutput = 4096)
 
     // Total budget for every probe spawned during one report, so a hanging
     // allow-listed binary cannot hold a worker for dozens of timeouts.
-    static $budgetEnd = null;
-    if ($budgetEnd === null) {
-        $budgetEnd = microtime(true) + 5.0;
+    // Held in a global (not a static) so naab_collect_all() can reset it
+    // per report; a static would starve every later report in the process.
+    if (!isset($GLOBALS['NAAB_PROBE_BUDGET_END']) || $GLOBALS['NAAB_PROBE_BUDGET_END'] === null) {
+        $GLOBALS['NAAB_PROBE_BUDGET_END'] = microtime(true) + 5.0;
     }
-    $remainingMs = (int) round(($budgetEnd - microtime(true)) * 1000);
+    $remainingMs = (int) round(($GLOBALS['NAAB_PROBE_BUDGET_END'] - microtime(true)) * 1000);
     if ($remainingMs <= 0) {
         return ['ok' => false, 'reason' => 'probe_budget_exhausted', 'stdout' => '', 'stderr' => '', 'exit' => null];
     }
@@ -2108,12 +2570,26 @@ function naab_run_command(array $command, $timeoutMs = 800, $maxOutput = 4096)
     // Non-writable cwd and a minimal environment: wrapper binaries must not
     // pick up configuration or hooks from the web process environment/cwd.
     $cwd = $isWindows ? (naab_getenv('SystemRoot') ?: 'C:\\') : '/';
-    $env = [];
-    foreach (['PATH', 'SystemRoot', 'TEMP', 'TMP', 'TMPDIR', 'HOME', 'USERPROFILE', 'LANG', 'LC_ALL'] as $envName) {
-        $envValue = naab_getenv($envName);
-        if (is_string($envValue) && $envValue !== '') {
-            $env[$envName] = $envValue;
-        }
+    // Fixed PATH/HOME: several allowlisted probes are scripts with
+    // "#!/usr/bin/env node|php" shebangs, so an inherited tenant PATH would
+    // decide what actually executes despite the fixed argv[0]. Inherited
+    // HOME likewise lets npm/Composer config/plugins influence probes.
+    if ($isWindows) {
+        $systemRoot = naab_getenv('SystemRoot') ?: 'C:\\Windows';
+        $env = [
+            'SystemRoot' => $systemRoot,
+            'PATH' => $systemRoot . '\\system32;' . $systemRoot,
+            'TEMP' => naab_getenv('TEMP') ?: $systemRoot . '\\Temp',
+            'TMP' => naab_getenv('TMP') ?: $systemRoot . '\\Temp',
+        ];
+    } else {
+        $env = [
+            'PATH' => '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+            'HOME' => '/',
+            'TMPDIR' => '/tmp',
+            'LANG' => 'C.UTF-8',
+            'LC_ALL' => 'C.UTF-8',
+        ];
     }
 
     $pipes = [];

@@ -14,14 +14,26 @@
 function naab_item($labelKey, $value, $status = NStatus::INFO, array $extra = [])
 {
     $available = array_key_exists('available', $extra) ? (bool) $extra['available'] : ($value !== null);
-    if (!$available) {
-        $status = NStatus::UNKNOWN;
-    } elseif ($value === null) {
-        $status = NStatus::UNKNOWN;
-    }
     $availability = isset($extra['availability']) ? (string) $extra['availability'] : ($available ? 'available' : 'not_available');
     if ($value === null && $availability === 'available') {
         $availability = 'unknown';
+    }
+    // The boolean must agree with the classification. Semantics: available
+    // means the thing is present/usable. 'detected' and 'installed' are
+    // present (true); 'name_only' is present-but-partial (true: the
+    // interface exists, only its addresses are unobserved);
+    // 'not_configured' (a setting with a displayed default is not itself
+    // configured), 'restricted', 'not_detected', 'not_available',
+    // 'not_installed', 'not_supported', 'not_observable', 'disabled' and
+    // 'unknown' are not available (false), even when a sentinel display
+    // value ("Unknown", "Not configured") is shown. Status is untouched
+    // here: known absence is legitimately INFO.
+    $available = in_array($availability, ['available', 'detected', 'installed', 'name_only'], true)
+        && $value !== null;
+    if (array_key_exists('available', $extra) && !$extra['available']) {
+        $status = NStatus::UNKNOWN;
+    } elseif ($value === null) {
+        $status = NStatus::UNKNOWN;
     }
     return [
         'id'           => isset($extra['id']) ? (string) $extra['id'] : (string) $labelKey,
@@ -71,12 +83,21 @@ function naab_parse_os_release()
             continue;
         }
         list($k, $v) = explode('=', $line, 2);
+        $k = trim($k);
+        if (!preg_match('/^[A-Za-z0-9_]+$/', $k)) {
+            continue;
+        }
         $v = trim($v);
         $len = strlen($v);
         if ($len >= 2 && ($v[0] === '"' || $v[0] === "'") && $v[$len - 1] === $v[0]) {
             $v = substr($v, 1, -1);
         }
-        $out[trim($k)] = $v;
+        // os-release is host-controlled text: strip control/escape bytes
+        // before any value reaches the report or exports.
+        $v = naab_safe_text($v, 200);
+        if ($v !== null) {
+            $out[$k] = $v;
+        }
     }
     return $out;
 }
@@ -116,7 +137,28 @@ function naab_dmi_value($raw, $max = 160)
  * Count processor entries in /proc/cpuinfo by streaming, so core counts on
  * many-core hosts are not silently truncated by the bounded in-memory read.
  */
+/** /proc/cpuinfo read once per request (OS + hardware collectors share). */
+function naab_cpuinfo_raw()
+{
+    static $cached = false;
+    if ($cached === false) {
+        $cached = naab_read_file('/proc/cpuinfo', 131072);
+    }
+    return $cached;
+}
+
 function naab_count_cpuinfo_processors()
+{
+    static $cached = false;
+    if ($cached !== false) {
+        return $cached;
+    }
+    $result = naab_count_cpuinfo_processors_uncached();
+    $cached = $result;
+    return $result;
+}
+
+function naab_count_cpuinfo_processors_uncached()
 {
     if (!function_exists('fopen') || !function_exists('fgets') || !function_exists('feof')) {
         return null;
@@ -152,16 +194,29 @@ function naab_count_cpuinfo_processors()
 
 function naab_detect_container()
 {
+    static $cached = null;
+    if ($cached !== null) {
+        return $cached;
+    }
     $evidence = [];
     $type = null;
+    // Positive evidence is definite; no evidence plus an unobservable
+    // marker predicate is unknown, never a definite "not a container".
+    $unknown = false;
 
-    if (naab_fs_file_exists('/.dockerenv')) {
+    $dockerMarker = naab_fs_file_exists_tri('/.dockerenv');
+    if ($dockerMarker === true) {
         $evidence[] = 'docker_marker';
         $type = 'docker';
+    } elseif ($dockerMarker === null) {
+        $unknown = true;
     }
-    if (naab_fs_file_exists('/run/.containerenv')) {
+    $podmanMarker = naab_fs_file_exists_tri('/run/.containerenv');
+    if ($podmanMarker === true) {
         $evidence[] = 'podman_marker';
         $type = $type ? $type : 'podman';
+    } elseif ($podmanMarker === null) {
+        $unknown = true;
     }
     $containerEnv = naab_getenv('container');
     if (is_string($containerEnv) && $containerEnv !== '') {
@@ -210,11 +265,13 @@ function naab_detect_container()
         }
     }
 
-    return [
+    $cached = [
         'type'     => $type,
         'evidence' => array_values(array_unique($evidence)),
         'isolated' => $type !== null,
+        'unknown'  => $type === null && $unknown,
     ];
+    return $cached;
 }
 
 /**
@@ -281,6 +338,214 @@ function naab_cgroup_v1_base($controller)
         }
     }
     return $default;
+}
+
+
+/**
+ * Ancestor chain of a cgroup directory, leaf first, up to and including the
+ * hierarchy root. Effective limits are the minimum over the whole chain: a
+ * leaf "max" under a limited parent is limited, not unlimited.
+ */
+function naab_cgroup_ancestors($base, $root)
+{
+    $base = rtrim((string) $base, '/');
+    $root = rtrim((string) $root, '/');
+    if ($base === '' || strpos($base . '/', $root . '/') !== 0) {
+        return [$base];
+    }
+    $chain = [];
+    $cur = $base;
+    while (true) {
+        $chain[] = $cur;
+        if ($cur === $root) {
+            break;
+        }
+        $parent = dirname($cur);
+        if ($parent === $cur || strpos($parent . '/', $root . '/') !== 0) {
+            break;
+        }
+        $cur = $parent;
+    }
+    return $chain;
+}
+
+/**
+ * Effective CPU quota in cores over a cgroup chain.
+ * Returns ['cores' => ?float, 'unlimited' => bool, 'known' => bool, 'raw' => ?string]
+ * known=false when no finite limit was found but some level was unreadable,
+ * so "unlimited" must not be claimed.
+ */
+function naab_cgroup_cpu_effective($base, $root, $version)
+{
+    $finite = null;
+    $raw = null;
+    $sawAny = false;
+    $unknown = false;
+    foreach (naab_cgroup_ancestors($base, $root) as $dir) {
+        if ($version === 2) {
+            $file = $dir . '/cpu.max';
+            $content = naab_read_file($file, 128);
+            if ($content === null) {
+                if (naab_fs_is_dir($dir)) {
+                    // On cgroup v2, the root directory never has cpu.max, and
+                    // child directories omit it when parent subtree_control
+                    // does not delegate the cpu controller.
+                    if (naab_fs_is_file_tri($file) === false) {
+                        if ($dir === $root) {
+                            continue;
+                        }
+                        $subtree = naab_read_file(dirname($dir) . '/cgroup.subtree_control', 256);
+                        if ($subtree !== null) {
+                            $controllers = preg_split('/\s+/', trim($subtree));
+                            if (!in_array('cpu', $controllers, true)) {
+                                continue;
+                            }
+                        }
+                    }
+                    $unknown = true;
+                }
+                continue;
+            }
+            $sawAny = true;
+            $parts = preg_split('/\s+/', trim($content));
+            if (count($parts) >= 1 && strtolower($parts[0]) === 'max') {
+                continue;
+            }
+            if (count($parts) >= 2 && is_numeric($parts[0]) && is_numeric($parts[1]) && (float) $parts[1] > 0 && (float) $parts[0] > 0) {
+                $cores = (float) $parts[0] / (float) $parts[1];
+                if ($finite === null || $cores < $finite) {
+                    $finite = $cores;
+                    $raw = trim($content);
+                }
+            } else {
+                $unknown = true;
+            }
+        } else {
+            $quota = naab_read_file($dir . '/cpu.cfs_quota_us', 64);
+            $period = naab_read_file($dir . '/cpu.cfs_period_us', 64);
+            if ($quota === null) {
+                if (naab_fs_is_dir($dir)) {
+                    $unknown = true;
+                }
+                continue;
+            }
+            $sawAny = true;
+            if (trim($quota) === '-1') {
+                continue;
+            }
+            if ($period !== null && is_numeric(trim($quota)) && is_numeric(trim($period)) && (float) trim($quota) > 0 && (float) trim($period) > 0) {
+                $cores = (float) trim($quota) / (float) trim($period);
+                if ($finite === null || $cores < $finite) {
+                    $finite = $cores;
+                    $raw = trim($quota) . ' / ' . trim($period);
+                }
+            } else {
+                $unknown = true;
+            }
+        }
+    }
+    return [
+        'cores' => $finite !== null ? round($finite, 4) : null,
+        'unlimited' => $finite === null && $sawAny && !$unknown,
+        // known/exact only when every level was readable: a finite limit
+        // with an unreadable ancestor/other level is an upper bound (the
+        // true limit may be lower), never an exact quota.
+        'known' => $sawAny && !$unknown,
+        'exact' => $sawAny && !$unknown,
+        'upper_bound' => $finite !== null && $unknown,
+        'raw' => $raw,
+    ];
+}
+
+/** Effective memory limit (bytes, float-safe) over a cgroup chain. Same shape as CPU helper with 'limit'. */
+function naab_cgroup_memory_effective($base, $root, $version)
+{
+    $finite = null;
+    $sawAny = false;
+    $unknown = false;
+    foreach (naab_cgroup_ancestors($base, $root) as $dir) {
+        if ($version === 2) {
+            $file = $dir . '/memory.max';
+            $content = naab_read_file($file, 64);
+            if ($content === null) {
+                if (naab_fs_is_dir($dir)) {
+                    // On cgroup v2, the root directory never has memory.max,
+                    // and child directories omit it when parent
+                    // subtree_control does not delegate the memory controller.
+                    if (naab_fs_is_file_tri($file) === false) {
+                        if ($dir === $root) {
+                            continue;
+                        }
+                        $subtree = naab_read_file(dirname($dir) . '/cgroup.subtree_control', 256);
+                        if ($subtree !== null) {
+                            $controllers = preg_split('/\s+/', trim($subtree));
+                            if (!in_array('memory', $controllers, true)) {
+                                continue;
+                            }
+                        }
+                    }
+                    $unknown = true;
+                }
+                continue;
+            }
+            $sawAny = true;
+            $max = trim($content);
+            if (strtolower($max) === 'max') {
+                continue;
+            }
+            if (ctype_digit($max)) {
+                $value = (float) $max;
+                if ($finite === null || $value < $finite) {
+                    $finite = $value;
+                }
+            } else {
+                $unknown = true;
+            }
+        } else {
+            $content = naab_read_file($dir . '/memory.limit_in_bytes', 64);
+            if ($content === null) {
+                if (naab_fs_is_dir($dir)) {
+                    $unknown = true;
+                }
+                continue;
+            }
+            $sawAny = true;
+            if (ctype_digit(trim($content))) {
+                $value = (float) trim($content);
+                if ($value > 0 && $value < 4611686018427387904.0) {
+                    if ($finite === null || $value < $finite) {
+                        $finite = $value;
+                    }
+                }
+            } else {
+                $unknown = true;
+            }
+        }
+    }
+    return [
+        'limit' => $finite,
+        'unlimited' => $finite === null && $sawAny && !$unknown,
+        'known' => $sawAny && !$unknown,
+        'exact' => $sawAny && !$unknown,
+        'upper_bound' => $finite !== null && $unknown,
+    ];
+}
+
+/** Tri-state: true when a cgroup-v2 hierarchy is mounted/present, false
+ *  when provably absent, null when the predicate is unobservable. */
+function naab_cgroup_v2_present()
+{
+    $unknown = false;
+    foreach (['cgroup.controllers', 'cpu.max', 'memory.max'] as $name) {
+        $r = naab_fs_is_file_tri('/sys/fs/cgroup/' . $name);
+        if ($r === true) {
+            return true;
+        }
+        if ($r === null) {
+            $unknown = true;
+        }
+    }
+    return $unknown ? null : false;
 }
 
 function naab_collect_os()
@@ -361,7 +626,8 @@ function naab_collect_os()
     }
 
     // Virtualization indicators (never a single-source definitive claim).
-    $cpuInfo = naab_read_file('/proc/cpuinfo', 131072);
+    $cpuInfo = naab_cpuinfo_raw();
+    $os['virt_unknown'] = !function_exists('is_readable') || !function_exists('file_get_contents') || !function_exists('is_file');
     if ($cpuInfo !== null && preg_match('/^flags\s*:.*\bhypervisor\b/mi', $cpuInfo)) {
         $os['virt_evidence'][] = 'cpuinfo_hypervisor_flag';
     }
@@ -410,6 +676,7 @@ function naab_collect_hardware()
         'load'            => null,
         'quota_cores'     => null,
         'quota_unlimited' => false,
+        'quota_upper_bound' => false,
         'quota_raw'       => null,
         'host_cpu_visible'=> null,
         'hypervisor'      => null,
@@ -423,7 +690,7 @@ function naab_collect_hardware()
         'notes'           => [],
     ];
 
-    $cpuInfo = naab_read_file('/proc/cpuinfo', 131072);
+    $cpuInfo = naab_cpuinfo_raw();
     if ($cpuInfo !== null) {
         $h['source'][] = '/proc/cpuinfo';
         $h['cpu_source'] = '/proc/cpuinfo';
@@ -563,42 +830,50 @@ function naab_collect_hardware()
         }
     }
 
-    // Container CPU quota (cgroup v2 then v1). "max" / -1 means unlimited,
-    // which is a known value and must not collapse into Unknown. The
-    // process's own cgroup is resolved first (see naab_cgroup_v2_base()).
+    // Container CPU quota: effective limit is the minimum over the whole
+    // ancestor chain and over both hierarchies on hybrid mounts. A leaf
+    // "max" under a limited parent is limited; an unreadable ancestor makes
+    // "unlimited" unclaimable (Unknown instead).
     $cgV2Base = naab_cgroup_v2_base();
-    $cpuMaxPath = $cgV2Base . '/cpu.max';
-    $cpuMax = naab_read_file($cpuMaxPath, 128);
-    if ($cpuMax !== null) {
-        $parts = preg_split('/\s+/', trim($cpuMax));
-        if (count($parts) >= 1 && strtolower($parts[0]) === 'max') {
-            $h['quota_unlimited'] = true;
-            $h['quota_raw'] = trim($cpuMax);
-            $h['source'][] = $cpuMaxPath;
-        } elseif (count($parts) >= 2 && is_numeric($parts[0]) && is_numeric($parts[1]) && (float) $parts[1] > 0) {
-            // Keep enough precision that a small positive quota never
-            // rounds down to a displayed "0 cores".
-            $h['quota_cores'] = round(((float) $parts[0]) / ((float) $parts[1]), 4);
-            $h['quota_raw'] = trim($cpuMax);
-            $h['source'][] = $cpuMaxPath;
-        }
+    // A hierarchy that is not mounted is known-absent, not unknown: on a
+    // v1-only host the missing v2 files must not veto a v1 unlimited, and
+    // vice versa.
+    $cpuV2Present = naab_cgroup_v2_present();
+    $cpuV2 = $cpuV2Present === true
+        ? naab_cgroup_cpu_effective($cgV2Base, '/sys/fs/cgroup', 2)
+        : ['cores' => null, 'unlimited' => false, 'known' => $cpuV2Present === false, 'exact' => $cpuV2Present === false, 'upper_bound' => false, 'raw' => null];
+    $cgCpuBase = naab_cgroup_v1_base('cpu');
+    // v1 root = /sys/fs/cgroup/<controller-or-combined>
+    $cpuV1Parts = explode('/', trim($cgCpuBase, '/'));
+    $cpuV1Root = '/' . implode('/', array_slice($cpuV1Parts, 0, 4));
+    $cpuV1Present = naab_fs_is_dir_tri($cgCpuBase);
+    $cpuV1 = $cpuV1Present === true
+        ? naab_cgroup_cpu_effective($cgCpuBase, $cgCpuBase === $cpuV1Root || strpos($cgCpuBase . '/', $cpuV1Root . '/') === 0 ? $cpuV1Root : $cgCpuBase, 1)
+        : ['cores' => null, 'unlimited' => false, 'known' => $cpuV1Present === false, 'exact' => $cpuV1Present === false, 'upper_bound' => false, 'raw' => null];
+    $finiteQuotas = [];
+    if ($cpuV2['cores'] !== null) {
+        $finiteQuotas[] = $cpuV2['cores'];
     }
-    if ($h['quota_cores'] === null && !$h['quota_unlimited']) {
-        $cgCpuBase = naab_cgroup_v1_base('cpu');
-        $quota  = naab_read_file($cgCpuBase . '/cpu.cfs_quota_us', 64);
-        $period = naab_read_file($cgCpuBase . '/cpu.cfs_period_us', 64);
-        if ($quota !== null && trim($quota) === '-1') {
+    if ($cpuV1['cores'] !== null) {
+        $finiteQuotas[] = $cpuV1['cores'];
+    }
+    if ($finiteQuotas !== []) {
+        $h['quota_cores'] = min($finiteQuotas);
+        $h['quota_raw'] = $cpuV2['cores'] !== null && $cpuV2['cores'] <= $h['quota_cores'] ? $cpuV2['raw'] : $cpuV1['raw'];
+        // Upper bound when any present hierarchy had an unreadable level
+        // or an unobserved hierarchy could hide a lower limit.
+        $h['quota_upper_bound'] = !empty($cpuV2['upper_bound']) || !empty($cpuV1['upper_bound'])
+            || ($cpuV2['cores'] === null && empty($cpuV2['known']))
+            || ($cpuV1['cores'] === null && empty($cpuV1['known']));
+        $h['source'][] = 'cgroup cpu quota (effective, incl. ancestors)';
+    } elseif ($cpuV2['unlimited'] || $cpuV1['unlimited']) {
+        // Unlimited only when at least one hierarchy is fully known-unlimited
+        // and neither hierarchy has an unreadable level hiding a limit.
+        $otherUnknown = ($cpuV2['unlimited'] && !$cpuV1['known'])
+            || ($cpuV1['unlimited'] && !$cpuV2['known']);
+        if (!$otherUnknown) {
             $h['quota_unlimited'] = true;
-            $h['quota_raw'] = trim($quota) . ' / ' . ($period !== null ? trim($period) : '');
-            $h['source'][] = $cgCpuBase;
-        } elseif ($quota !== null && $period !== null && is_numeric(trim($quota)) && is_numeric(trim($period))) {
-            $q = (float) trim($quota);
-            $p = (float) trim($period);
-            if ($q > 0 && $p > 0) {
-                $h['quota_cores'] = round($q / $p, 4);
-                $h['quota_raw'] = trim($quota) . ' / ' . trim($period);
-                $h['source'][] = $cgCpuBase;
-            }
+            $h['source'][] = 'cgroup cpu quota (effective, incl. ancestors)';
         }
     }
 
@@ -656,6 +931,7 @@ function naab_collect_memory()
         'container_type' => null,
         'cgroup_limit'   => null,
         'cgroup_limit_unlimited' => false,
+        'cgroup_limit_upper_bound' => false,
         'cgroup_current' => null,
         'cgroup_current_source' => null,
         'cgroup_source'  => null,
@@ -673,8 +949,9 @@ function naab_collect_memory()
         foreach (preg_split('/\r?\n/', $memInfo) as $line) {
             if (preg_match('/^([A-Za-z0-9_()]+):\s+(\d+)\s*kB/i', trim($line), $mm)) {
                 $bytes = (float) $mm[2] * 1024;
-                // Clamp instead of wrapping on 32-bit builds.
-                $values[$mm[1]] = $bytes > (float) PHP_INT_MAX ? PHP_INT_MAX : (int) $bytes;
+                // Float beyond PHP_INT_MAX (32-bit builds) instead of
+                // clamping, which fabricated used=0 / 0% on large hosts.
+                $values[$mm[1]] = $bytes > (float) PHP_INT_MAX ? $bytes : (int) $bytes;
             }
         }
         if (isset($values['MemTotal'])) {
@@ -701,60 +978,65 @@ function naab_collect_memory()
         }
     }
 
-    // cgroup v2: "max" is an explicit unlimited limit, and memory.current
-    // is read independently of whether memory.max was readable. The
-    // process's own cgroup is resolved first (see naab_cgroup_v2_base()).
+    // Effective cgroup memory limit: minimum over ancestors and over both
+    // hierarchies on hybrid mounts. Current usage is the leaf counter.
+    // Source names are generic: full cgroup paths can embed pod/container
+    // identifiers that must not leak when path display is masked.
     $cgV2Base = naab_cgroup_v2_base();
-    $v2maxPath = $cgV2Base . '/memory.max';
-    $v2curPath = $cgV2Base . '/memory.current';
-    $v2max = naab_read_file($v2maxPath, 64);
-    $v2cur = naab_read_file($v2curPath, 64);
-    $sawV2 = false;
-    if ($v2max !== null || $v2cur !== null) {
-        $sawV2 = true;
-        $m['container_type'] = 'cgroup_v2';
-        if ($v2max !== null) {
-            $max = trim($v2max);
-            if (strtolower($max) === 'max') {
-                $m['cgroup_limit_unlimited'] = true;
-                $m['cgroup_source'] = $v2maxPath;
-            } elseif (ctype_digit($max)) {
-                $m['cgroup_limit'] = (int) $max;
-                $m['cgroup_source'] = $v2maxPath;
-            }
-        }
-        if ($v2cur !== null && ctype_digit(trim($v2cur))) {
-            $m['cgroup_current'] = (int) trim($v2cur);
-            $m['cgroup_current_source'] = $v2curPath;
+    $memV2Present = naab_cgroup_v2_present();
+    $memV2 = $memV2Present === true
+        ? naab_cgroup_memory_effective($cgV2Base, '/sys/fs/cgroup', 2)
+        : ['limit' => null, 'unlimited' => false, 'known' => $memV2Present === false, 'exact' => $memV2Present === false, 'upper_bound' => false];
+    $v2cur = naab_read_file($cgV2Base . '/memory.current', 64);
+    $cgMemBase = naab_cgroup_v1_base('memory');
+    $memV1Parts = explode('/', trim($cgMemBase, '/'));
+    $memV1Root = '/' . implode('/', array_slice($memV1Parts, 0, 4));
+    $memV1Present = naab_fs_is_dir_tri($cgMemBase);
+    $memV1 = $memV1Present === true
+        ? naab_cgroup_memory_effective($cgMemBase, $memV1Root, 1)
+        : ['limit' => null, 'unlimited' => false, 'known' => $memV1Present === false, 'exact' => $memV1Present === false, 'upper_bound' => false];
+    $finiteLimits = [];
+    if ($memV2['limit'] !== null) {
+        $finiteLimits[] = $memV2['limit'];
+    }
+    if ($memV1['limit'] !== null) {
+        $finiteLimits[] = $memV1['limit'];
+    }
+    if ($finiteLimits !== []) {
+        $effective = min($finiteLimits);
+        // Keep int when safely representable; float beyond PHP_INT_MAX
+        // (32-bit builds) instead of saturating to a wrong value.
+        $m['cgroup_limit'] = $effective <= (float) PHP_INT_MAX ? (int) $effective : $effective;
+        $m['cgroup_limit_upper_bound'] = !empty($memV2['upper_bound']) || !empty($memV1['upper_bound'])
+            || ($memV2['limit'] === null && empty($memV2['known']))
+            || ($memV1['limit'] === null && empty($memV1['known']));
+        $m['cgroup_source'] = 'cgroup memory limit (effective, incl. ancestors)';
+        $m['container_type'] = $memV2['limit'] !== null ? 'cgroup_v2' : 'cgroup_v1';
+    } elseif ($memV2['unlimited'] || $memV1['unlimited']) {
+        $otherUnknown = ($memV2['unlimited'] && !$memV1['known'])
+            || ($memV1['unlimited'] && !$memV2['known']);
+        if (!$otherUnknown) {
+            $m['cgroup_limit_unlimited'] = true;
+            $m['cgroup_source'] = 'cgroup memory limit (effective, incl. ancestors)';
+            $m['container_type'] = $memV2['unlimited'] ? 'cgroup_v2' : 'cgroup_v1';
         }
     }
-    // cgroup v1 (only when no v2 file was seen, so hybrid mounts keep the
-    // v2 current usage instead of being overwritten by the v1 counter).
-    if (!$sawV2) {
-        $cgMemBase = naab_cgroup_v1_base('memory');
-        $v1maxPath = $cgMemBase . '/memory.limit_in_bytes';
-        $v1curPath = $cgMemBase . '/memory.usage_in_bytes';
-        $v1max = naab_read_file($v1maxPath, 64);
-        $v1cur = naab_read_file($v1curPath, 64);
-        if ($v1max !== null && ctype_digit(trim($v1max))) {
-            // Compare as float first: on 32-bit builds (int) saturates at
-            // 2^31-1, which would misclassify the unlimited sentinel.
-            $limitFloat = (float) trim($v1max);
-            $limit = (int) trim($v1max);
-            // Values at/above ~2^62 mean "unlimited" in cgroup v1.
-            if ($limitFloat > 0 && $limitFloat < 4611686018427387904.0) {
-                $m['cgroup_limit'] = $limit;
-                $m['cgroup_source'] = $v1maxPath;
-                $m['container_type'] = 'cgroup_v1';
-            } elseif ($limitFloat > 0) {
-                $m['cgroup_limit_unlimited'] = true;
-                $m['cgroup_source'] = $v1maxPath;
+    if ($v2cur !== null && ctype_digit(trim($v2cur))) {
+        $curFloat = (float) trim($v2cur);
+        $m['cgroup_current'] = $curFloat <= (float) PHP_INT_MAX ? (int) $curFloat : $curFloat;
+        $m['cgroup_current_source'] = 'cgroup v2 memory.current';
+        if ($m['container_type'] === null) {
+            $m['container_type'] = 'cgroup_v2';
+        }
+    } else {
+        $v1cur = naab_read_file($cgMemBase . '/memory.usage_in_bytes', 64);
+        if ($v1cur !== null && ctype_digit(trim($v1cur))) {
+            $curFloat = (float) trim($v1cur);
+            $m['cgroup_current'] = $curFloat <= (float) PHP_INT_MAX ? (int) $curFloat : $curFloat;
+            $m['cgroup_current_source'] = 'cgroup v1 memory.usage_in_bytes';
+            if ($m['container_type'] === null) {
                 $m['container_type'] = 'cgroup_v1';
             }
-        }
-        if ($v1cur !== null && ctype_digit(trim($v1cur))) {
-            $m['cgroup_current'] = (int) trim($v1cur);
-            $m['cgroup_current_source'] = $v1curPath;
         }
     }
 
@@ -794,9 +1076,9 @@ function naab_collect_storage()
             'kind'     => $kind,
             'total'    => $totalSpace === false ? null : $totalSpace,
             'free'     => $freeSpace === false ? null : $freeSpace,
-            'readable' => naab_fs_is_readable($path),
-            'writable' => naab_fs_is_writable($path),
-            'exists'   => naab_fs_file_exists($path),
+            'readable' => naab_fs_is_readable_tri($path),
+            'writable' => naab_fs_is_writable_tri($path),
+            'exists'   => naab_fs_file_exists_tri($path),
             'mount'    => $mount['mount'],
             'device'   => $mount['device'],
             'fs'       => $mount['fs'],
@@ -850,8 +1132,11 @@ function naab_collect_network()
     // (or bracketed IPv6 literal) is reflected into the report.
     $rawHost = naab_server('HTTP_HOST');
     $requestHost = null;
-    if (is_string($rawHost) && preg_match('/^(?:[A-Za-z0-9._\-]+|\[[0-9A-Fa-f:]+\])(?::\d{1,5})?$/', trim($rawHost))) {
-        $requestHost = naab_safe_text(trim($rawHost), 253);
+    if (is_string($rawHost) && preg_match('/^(?:[A-Za-z0-9._\-]+|\[[0-9A-Fa-f:]+\])(?::(\d{1,5}))?$/', trim($rawHost), $hostMatch)) {
+        // A syntactically numeric but out-of-range port is not a valid host.
+        if (!isset($hostMatch[1]) || $hostMatch[1] === '' || ((int) $hostMatch[1] >= 1 && (int) $hostMatch[1] <= 65535)) {
+            $requestHost = naab_safe_text(trim($rawHost), 253);
+        }
     }
     $n = [
         'server_addr'   => naab_safe_text(naab_server('SERVER_ADDR'), 60),
@@ -869,7 +1154,7 @@ function naab_collect_network()
         'client_ip'     => naab_client_ip(),
         'curl'          => null,
         'openssl'       => defined('OPENSSL_VERSION_TEXT') ? naab_safe_version(OPENSSL_VERSION_TEXT) : null,
-        'sockets'       => naab_extension_loaded('sockets'),
+        'sockets'       => naab_extension_loaded_tri('sockets'),
         'ipv4'          => null,
         'ipv6'          => null,
         'ipv4_interface' => null,
@@ -885,8 +1170,10 @@ function naab_collect_network()
     } elseif ($n['https_source'] !== 'untrusted_forwarded_ignored') {
         $requestScheme = isset($_SERVER['REQUEST_SCHEME']) && is_string($_SERVER['REQUEST_SCHEME'])
             ? strtolower(trim($_SERVER['REQUEST_SCHEME'])) : '';
+        // Scheme must agree with the HTTPS verdict: REQUEST_SCHEME=https
+        // with https=No is contradictory evidence, reported unknown.
         // No evidence of a scheme must stay unknown, not fabricated "http".
-        $n['scheme'] = in_array($requestScheme, ['http', 'https'], true) ? $requestScheme : null;
+        $n['scheme'] = $requestScheme === 'http' ? 'http' : null;
     }
 
     if (function_exists('gethostname')) {
@@ -921,9 +1208,11 @@ function naab_collect_network()
     // Interface names and addresses. net_get_interfaces() is the portable, read-only
     // source; sysfs supplies names/state when it is unavailable.
     $interfaceMap = [];
+    $n['interfaces_total'] = null;
     if (function_exists('net_get_interfaces')) {
         $raw = @net_get_interfaces();
         if (is_array($raw)) {
+            $n['interfaces_total'] = count($raw);
             $n['interface_source'] = 'net_get_interfaces()';
             $n['source'][] = 'net_get_interfaces()';
             foreach ($raw as $name => $entry) {
@@ -978,7 +1267,17 @@ function naab_collect_network()
             }
         }
     }
-    $ifaces = naab_list_dir('/sys/class/net', 20);
+    $ifacesAll = naab_list_dir('/sys/class/net', 500);
+    if ($ifacesAll !== null && $n['interfaces_total'] === null) {
+        $validIfaces = 0;
+        foreach ($ifacesAll as $ifaceName) {
+            if (preg_match('/^[A-Za-z0-9_.:@-]{1,32}$/', $ifaceName)) {
+                $validIfaces++;
+            }
+        }
+        $n['interfaces_total'] = $validIfaces;
+    }
+    $ifaces = $ifacesAll !== null ? array_slice($ifacesAll, 0, 20) : null;
     if ($ifaces !== null) {
         if ($n['interface_source'] === null) {
             $n['interface_source'] = '/sys/class/net';
@@ -1014,6 +1313,9 @@ function naab_collect_network()
     }
     ksort($interfaceMap);
     $n['interfaces'] = array_values($interfaceMap);
+    if ($n['interfaces_total'] !== null && $n['interfaces_total'] < count($n['interfaces'])) {
+        $n['interfaces_total'] = count($n['interfaces']);
+    }
 
     // Derive a visible IPv4/IPv6 address from the interface list only when the
     // web server did not provide SERVER_ADDR. Link-local and loopback
@@ -1126,9 +1428,11 @@ function naab_collect_network()
         }
     }
 
+    $n['dns_total'] = null;
     $resolv = naab_read_file('/etc/resolv.conf', 8192);
     if ($resolv !== null) {
         $n['source'][] = '/etc/resolv.conf';
+        $n['dns_total'] = 0;
         foreach (preg_split('/\r?\n/', $resolv) as $line) {
             if (preg_match('/^\s*nameserver\s+(\S+)/i', $line, $m)) {
                 // Link-local resolvers may carry a zone id (fe80::1%eth0),
@@ -1136,10 +1440,10 @@ function naab_collect_network()
                 // keep the resolver token as written.
                 $addrBase = strpos($m[1], '%') !== false ? substr($m[1], 0, strpos($m[1], '%')) : $m[1];
                 if (naab_valid_ip($addrBase)) {
-                    $n['dns'][] = $m[1];
-                }
-                if (count($n['dns']) >= 5) {
-                    break;
+                    $n['dns_total']++;
+                    if (count($n['dns']) < 5) {
+                        $n['dns'][] = $m[1];
+                    }
                 }
             }
         }

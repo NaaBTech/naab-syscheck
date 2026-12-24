@@ -122,6 +122,42 @@ function naab_hidden_fields($csrf, $action)
     return '<input type="hidden" name="action" value="' . naab_e($action) . '">' . naab_csrf_field($csrf);
 }
 
+/**
+ * Show/hide toggle for one password field. The accessible name is unique
+ * per field ("Show: Create password") and changes with state, so no
+ * aria-pressed is used (name-change and pressed state would be redundant).
+ * data-aria-show/hide carry the full names for the JS toggle update; the
+ * visible text stays the short Show/Hide.
+ */
+function naab_pw_toggle($fieldId, $fieldLabelKey)
+{
+    $fieldLabel = naab_label($fieldLabelKey);
+    $showName = naab_label('ui.show_password') . ': ' . $fieldLabel;
+    $hideName = naab_label('ui.hide_password') . ': ' . $fieldLabel;
+    return '<button type="button" class="pw-toggle" aria-controls="' . naab_e($fieldId) . '"'
+        . ' aria-label="' . naab_e($showName) . '"'
+        . ' data-toggle-password="' . naab_e($fieldId) . '"'
+        . ' data-label-show="' . naab_e(naab_label('ui.show_password')) . '"'
+        . ' data-label-hide="' . naab_e(naab_label('ui.hide_password')) . '"'
+        . ' data-aria-show="' . naab_e($showName) . '"'
+        . ' data-aria-hide="' . naab_e($hideName) . '">'
+        . naab_e(naab_label('ui.show_password')) . '</button>';
+}
+
+/** Strength meter markup: a real meter for AT, updated by JS. */
+function naab_strength_meter($fieldId)
+{
+    return '<div class="strength" id="strength-' . naab_e($fieldId) . '" role="meter"'
+        . ' aria-label="' . naab_e(naab_label('ui.password_strength')) . '"'
+        . ' aria-valuemin="0" aria-valuemax="4" aria-valuenow="0"'
+        . ' data-strength-for="' . naab_e($fieldId) . '"'
+        . ' data-label-weak="' . naab_e(naab_label('setup.strength_weak')) . '"'
+        . ' data-label-fair="' . naab_e(naab_label('setup.strength_fair')) . '"'
+        . ' data-label-good="' . naab_e(naab_label('setup.strength_good')) . '"'
+        . ' data-label-strong="' . naab_e(naab_label('setup.strength_strong')) . '">'
+        . '<span class="strength-track"><i></i></span><span class="strength-text" aria-live="polite"></span></div>';
+}
+
 function naab_badge($status)
 {
     $map = [
@@ -145,7 +181,7 @@ function naab_item_search_text(array $item)
         $bits[] = naab_recommendation_text($item['rec']);
     }
     foreach ($item['details'] as $detail) {
-        $bits[] = $detail['label'] . ' ' . $detail['value'];
+        $bits[] = naab_label($detail['label']) . ' ' . $detail['value'];
     }
     return naab_e(naab_lower(implode(' ', $bits)));
 }
@@ -185,7 +221,7 @@ function naab_render_item_row(array $item, $print = false)
     } else {
         $html .= '<span class="val">' . naab_e($item['value']) . '</span>';
         if (!$print) {
-            $html .= '<button type="button" class="copy js-copy" data-copy="' . naab_e($item['value']) . '" data-fail="' . naab_e(naab_label('ui.copy_failed')) . '" data-copied="' . naab_e(naab_label('ui.copied')) . '" aria-label="' . naab_e(naab_label('ui.copy')) . ': ' . naab_e(naab_label($item['label'])) . '" title="' . naab_e(naab_label('ui.copy')) . '">' . naab_icon('copy') . '</button>';
+            $html .= '<button type="button" class="copy js-copy js-only" data-copy="' . naab_e($item['value']) . '" data-fail="' . naab_e(naab_label('ui.copy_failed')) . '" data-copied="' . naab_e(naab_label('ui.copied')) . '" aria-label="' . naab_e(naab_label('ui.copy')) . ': ' . naab_e(naab_label($item['label'])) . '" title="' . naab_e(naab_label('ui.copy')) . '">' . naab_icon('copy') . '</button>';
         }
     }
     $html .= '</div>';
@@ -333,13 +369,16 @@ function naab_render_section(array $section, $print = false)
         $html .= '<h2 id="h-' . $secId . '" class="sec-title">' . naab_e(naab_label($section['label'])) . '</h2>';
         $html .= $metaHtml . '</div>';
     } else {
+        // No-JS: a plain heading, nothing dead-focusable. The dashboard
+        // script upgrades this span into the toggle <button> (with
+        // aria-expanded/aria-controls) when it runs.
         $html .= '<div class="section-head"><h2 id="h-' . $secId . '" class="sec-heading">';
-        $html .= '<button type="button" class="section-toggle" aria-expanded="' . ($isDefaultOpen ? 'true' : 'false') . '" aria-controls="sec-body-' . $secId . '">';
+        $html .= '<span class="section-toggle section-toggle-static" data-section-toggle>';
         $html .= '<span class="sec-icon">' . naab_icon($section['icon']) . '</span>';
         $html .= '<span class="sec-title">' . naab_e(naab_label($section['label'])) . '</span>';
         $html .= $metaHtml;
         $html .= '<span class="sec-chevron" aria-hidden="true">' . naab_icon('chevron') . '</span>';
-        $html .= '</button></h2></div>';
+        $html .= '</span></h2></div>';
     }
 
     $html .= '<div class="section-body" id="sec-body-' . $secId . '">';
@@ -412,7 +451,7 @@ function naab_render_actions($csrf)
     $html .= '<form class="inline" method="post" action="' . naab_e($self . '?action=refresh') . '">' . naab_hidden_fields($csrf, 'refresh');
     $html .= '<button class="btn" type="submit" title="' . naab_e(naab_label('ui.refresh')) . '" aria-label="' . naab_e(naab_label('ui.refresh')) . '">' . naab_icon('refresh') . '<span class="lbl">' . naab_e(naab_label('ui.refresh')) . '</span></button></form>';
 
-    $html .= '<button class="btn" type="button" id="copy-report" data-copied="' . naab_e(naab_label('ui.copied')) . '" data-failed="' . naab_e(naab_label('ui.copy_failed')) . '" title="' . naab_e(naab_label('ui.copy_report')) . '" aria-label="' . naab_e(naab_label('ui.copy_report')) . '">' . naab_icon('copy') . '<span class="lbl">' . naab_e(naab_label('ui.copy_report')) . '</span></button>';
+    $html .= '<button class="btn js-only" type="button" id="copy-report" data-copied="' . naab_e(naab_label('ui.copied')) . '" data-failed="' . naab_e(naab_label('ui.copy_failed')) . '" title="' . naab_e(naab_label('ui.copy_report')) . '" aria-label="' . naab_e(naab_label('ui.copy_report')) . '">' . naab_icon('copy') . '<span class="lbl">' . naab_e(naab_label('ui.copy_report')) . '</span></button>';
 
     $html .= '<form class="inline" method="post" action="' . naab_e($self . '?action=export') . '">' . naab_hidden_fields($csrf, 'export');
     $html .= '<button class="btn" type="submit" title="' . naab_e(naab_label('ui.export_json')) . '" aria-label="' . naab_e(naab_label('ui.export_json')) . '">' . naab_icon('download') . '<span class="lbl">' . naab_e(naab_label('ui.export_json')) . '</span></button></form>';
@@ -440,7 +479,7 @@ function naab_render_dashboard(array $report, $csrf, $nonce, $print = false)
         $html .= '</div></header>';
     } else {
         $html .= '<div class="shell print-shell">';
-        $html .= '<div class="print-head"><h1>' . naab_e(naab_label('app.name')) . '</h1><p>' . naab_e(naab_label('app.tagline')) . '</p></div>';
+        $html .= '<div class="print-head"><h1>' . naab_e(naab_label('app.name')) . '</h1><p>' . naab_e(naab_label('app.tagline')) . ' · v' . naab_e($report['app_version']) . ' · ' . naab_e(naab_label('ui.generated_at')) . ' ' . naab_e(date('Y-m-d H:i:s T', $report['generated_at'])) . '</p></div>';
     }
 
     if (!$print) {
@@ -467,11 +506,15 @@ function naab_render_dashboard(array $report, $csrf, $nonce, $print = false)
         $html .= '<div class="nav-sep"></div>';
         $html .= '<a href="' . naab_e(naab_self_url() . '?view=settings') . '">' . naab_icon('sliders') . '<span>' . naab_e(naab_label('ui.settings')) . '</span></a>';
         $html .= '</nav>';
-        $html .= '<div class="side-foot"><span>' . naab_e(naab_label('ui.generated_at')) . '</span><span>' . naab_e(date('Y-m-d H:i:s', $report['generated_at'])) . '</span><span>v' . naab_e($report['app_version']) . '</span></div>';
+        $html .= '<div class="side-foot"><span>' . naab_e(naab_label('ui.generated_at')) . '</span><span>' . naab_e(date('Y-m-d H:i:s T', $report['generated_at'])) . '</span><span>v' . naab_e($report['app_version']) . '</span></div>';
         $html .= '</aside>';
     }
 
     $html .= '<main class="main" id="main" tabindex="-1">';
+
+    if (!$print && NaabStore::isTemporary()) {
+        $html .= '<div class="alert error" role="alert">' . naab_icon('alert') . '<span>' . naab_e(naab_label('ui.tmp_storage_banner')) . '</span></div>';
+    }
 
     $html .= '<div class="hero">';
     // The server print view already has its own <h1> in .print-head; the
@@ -509,7 +552,7 @@ function naab_render_dashboard(array $report, $csrf, $nonce, $print = false)
 
     if (!$print) {
         $html .= '<div class="toolbar">';
-        $html .= '<label class="search js-only">' . naab_icon('search') . '<span class="sr-only">' . naab_e(naab_label('ui.search')) . '</span><input id="diagnostic-search" type="search" autocomplete="off" placeholder="' . naab_e(naab_label('ui.search_placeholder')) . '"></label>';
+        $html .= '<label class="search js-only">' . naab_icon('search') . '<span class="sr-only">' . naab_e(naab_label('ui.search')) . '</span><input id="diagnostic-search" type="search" autocomplete="off" placeholder="' . naab_e(naab_label('ui.search_placeholder')) . '" aria-keyshortcuts="/"></label>';
         $html .= '<label class="toggle js-only"><input type="checkbox" id="issues-only">' . naab_e(naab_label('ui.issues_only')) . '</label>';
         $html .= '<button type="button" class="btn" id="toggle-sections" data-label-expand="' . naab_e(naab_label('ui.expand_sections')) . '" data-label-collapse="' . naab_e(naab_label('ui.collapse_sections')) . '">' . naab_icon('layers') . '<span>' . naab_e(naab_label('ui.expand_sections')) . '</span></button>';
         $html .= '<button type="button" class="btn" id="expand-all" data-label-expand="' . naab_e(naab_label('ui.expand_all')) . '" data-label-collapse="' . naab_e(naab_label('ui.collapse_all')) . '">' . naab_icon('chevron') . '<span>' . naab_e(naab_label('ui.expand_all')) . '</span></button>';
@@ -549,7 +592,7 @@ function naab_render_dashboard(array $report, $csrf, $nonce, $print = false)
 
 function naab_render_auth_layout($title, $nonce, $contentHtml)
 {
-    $html = naab_render_document_head($title, $nonce, 'auth-body', false);
+    $html = naab_render_document_head($title, $nonce, 'auth-body', true);
     $html .= '<a class="skip" href="#main">' . naab_e(naab_label('ui.skip')) . '</a>';
     $html .= '<main class="auth-wrap" id="main" tabindex="-1">';
     $html .= '<div class="auth-card">';
@@ -563,14 +606,37 @@ function naab_render_auth_layout($title, $nonce, $contentHtml)
     return $html;
 }
 
+function naab_http_warning_html()
+{
+    if (naab_is_https()) {
+        return '';
+    }
+    // Suppress only for a genuinely local client: the resolved client IP
+    // (trusted-proxy aware) is loopback AND no forwarding headers are
+    // present. REMOTE_ADDR loopback alone is also true behind a local
+    // reverse proxy serving remote users over plain HTTP, and a
+    // SERVER_NAME of "localhost" proves nothing about the client.
+    $forwarded = false;
+    foreach (['HTTP_X_FORWARDED_FOR', 'HTTP_X_FORWARDED_PROTO', 'HTTP_X_FORWARDED_SSL', 'HTTP_FORWARDED', 'HTTP_X_REAL_IP'] as $header) {
+        if (!empty($_SERVER[$header])) {
+            $forwarded = true;
+            break;
+        }
+    }
+    if (!$forwarded && naab_ip_in_list(naab_client_ip(), ['127.0.0.0/8', '::1'])) {
+        return '';
+    }
+    return '<div class="alert error" role="alert">' . naab_icon('alert') . '<span>' . naab_e(naab_label('ui.http_warning')) . '</span></div>';
+}
+
 function naab_render_login($csrf, $nonce, $errorKey = null, $lockedSeconds = 0)
 {
-    $content = '';
+    $content = naab_http_warning_html();
     $hasLoginError = $lockedSeconds > 0 || $errorKey !== null;
     if ($lockedSeconds > 0) {
-        $content .= '<div class="alert error" id="login-error" role="alert">' . naab_icon('lock') . '<span>' . naab_e(naab_label('ui.login_locked')) . ' ' . (int) $lockedSeconds . ' ' . naab_e(naab_label('ui.login_locked_wait')) . '</span></div>';
+        $content .= '<div class="alert error" id="login-error" role="alert" tabindex="-1" data-focus>' . naab_icon('lock') . '<span>' . naab_e(naab_label('ui.login_locked')) . ' ' . (int) $lockedSeconds . ' ' . naab_e(naab_label('ui.login_locked_wait')) . '</span></div>';
     } elseif ($errorKey !== null) {
-        $content .= '<div class="alert error" id="login-error" role="alert">' . naab_icon('alert') . '<span>' . naab_e(naab_label($errorKey)) . '</span></div>';
+        $content .= '<div class="alert error" id="login-error" role="alert" tabindex="-1" data-focus>' . naab_icon('alert') . '<span>' . naab_e(naab_label($errorKey)) . '</span></div>';
     }
     $content .= '<h2>' . naab_e(naab_label('ui.login')) . '</h2><p class="auth-sub">' . naab_e(naab_label('ui.login_hint')) . '</p>';
     $content .= '<form method="post" action="' . naab_e(naab_self_url() . '?action=login') . '" autocomplete="off">';
@@ -580,7 +646,7 @@ function naab_render_login($csrf, $nonce, $errorKey = null, $lockedSeconds = 0)
     // and the field is programmatically associated with the message.
     $pwAttrs = $hasLoginError ? ' aria-invalid="true" aria-describedby="login-error"' : ' autofocus';
     $content .= '<div class="pw-wrap"><input id="pw" name="password" type="password" required' . $pwAttrs . ' maxlength="1024" autocomplete="current-password" spellcheck="false">';
-    $content .= '<button type="button" class="pw-toggle" aria-pressed="false" data-toggle-password="pw" data-label-show="' . naab_e(naab_label('ui.show_password')) . '" data-label-hide="' . naab_e(naab_label('ui.hide_password')) . '">' . naab_e(naab_label('ui.show_password')) . '</button></div></div>';
+    $content .= naab_pw_toggle('pw', 'ui.password') . '</div></div>';
     $content .= '<button class="btn btn-primary auth-btn" type="submit">' . naab_icon('lock') . naab_e(naab_label('ui.sign_in')) . '</button>';
     $content .= '</form>';
     $content .= '<details class="recovery"><summary>' . naab_e(naab_label('login.recovery_title')) . '</summary>';
@@ -594,23 +660,25 @@ function naab_render_login($csrf, $nonce, $errorKey = null, $lockedSeconds = 0)
 
 function naab_render_setup($csrf, $nonce, $errorKey = null)
 {
-    $content = '';
+    $content = naab_http_warning_html();
     if ($errorKey !== null) {
-        $content .= '<div class="alert error" role="alert">' . naab_icon('alert') . '<span>' . naab_e(naab_label($errorKey)) . '</span></div>';
+        $content .= '<div class="alert error" role="alert" tabindex="-1" data-focus>' . naab_icon('alert') . '<span>' . naab_e(naab_label($errorKey)) . '</span></div>';
     }
     $content .= '<h2>' . naab_e(naab_label('setup.welcome')) . '</h2>';
     $content .= '<p class="auth-sub">' . naab_e(naab_label('setup.intro')) . '</p>';
     $content .= '<form method="post" action="' . naab_e(naab_self_url() . '?action=setup') . '" autocomplete="off">';
     $content .= naab_hidden_fields($csrf, 'setup');
     $content .= '<div class="field"><label for="setup-pw">' . naab_e(naab_label('setup.create_password')) . '</label>';
-    $content .= '<div class="pw-wrap"><input id="setup-pw" name="password" type="password" required minlength="12" maxlength="1024" autocomplete="new-password" spellcheck="false">';
-    $content .= '<button type="button" class="pw-toggle" aria-pressed="false" data-toggle-password="setup-pw" data-label-show="' . naab_e(naab_label('ui.show_password')) . '" data-label-hide="' . naab_e(naab_label('ui.hide_password')) . '">' . naab_e(naab_label('ui.show_password')) . '</button></div>';
-    $content .= '<p class="field-hint">' . naab_e(naab_label('setup.password_hint')) . '</p>';
-    $content .= '<div class="strength" data-strength-for="setup-pw" data-label-weak="' . naab_e(naab_label('setup.strength_weak')) . '" data-label-fair="' . naab_e(naab_label('setup.strength_fair')) . '" data-label-good="' . naab_e(naab_label('setup.strength_good')) . '" data-label-strong="' . naab_e(naab_label('setup.strength_strong')) . '">';
-    $content .= '<span class="strength-track"><i></i></span><span class="strength-text" aria-live="polite"></span></div></div>';
+    // Autofocus only with no error, consistent with login: an error alert
+    // (focused via data-focus) must not be skipped.
+    $setupPwAttrs = $errorKey === null ? ' autofocus' : '';
+    $content .= '<div class="pw-wrap"><input id="setup-pw" name="password" type="password" required' . $setupPwAttrs . ' minlength="12" maxlength="1024" autocomplete="new-password" spellcheck="false" aria-describedby="setup-pw-hint strength-setup-pw">';
+    $content .= naab_pw_toggle('setup-pw', 'setup.create_password') . '</div>';
+    $content .= '<p class="field-hint" id="setup-pw-hint">' . naab_e(naab_label('setup.password_hint')) . '</p>';
+    $content .= naab_strength_meter('setup-pw') . '</div>';
     $content .= '<div class="field"><label for="setup-pw2">' . naab_e(naab_label('setup.confirm_password')) . '</label>';
     $content .= '<div class="pw-wrap"><input id="setup-pw2" name="password_confirm" type="password" required minlength="12" maxlength="1024" autocomplete="new-password" spellcheck="false">';
-    $content .= '<button type="button" class="pw-toggle" aria-pressed="false" data-toggle-password="setup-pw2" data-label-show="' . naab_e(naab_label('ui.show_password')) . '" data-label-hide="' . naab_e(naab_label('ui.hide_password')) . '">' . naab_e(naab_label('ui.show_password')) . '</button></div></div>';
+    $content .= naab_pw_toggle('setup-pw2', 'setup.confirm_password') . '</div></div>';
     $content .= '<button class="btn btn-primary auth-btn" type="submit">' . naab_icon('shield') . naab_e(naab_label('setup.submit')) . '</button>';
     $content .= '</form>';
     $content .= '<p class="auth-foot">' . naab_e(naab_label('setup.once_note')) . '</p>';
@@ -627,14 +695,14 @@ function naab_render_setup($csrf, $nonce, $errorKey = null)
 function naab_render_settings($csrf, $nonce, array $settings, array $messages = [])
 {
     $self = naab_self_url();
-    $html = naab_render_document_head(naab_label('settings.title') . ' — ' . naab_label('app.name'), $nonce, '', false);
+    $html = naab_render_document_head(naab_label('settings.title') . ' — ' . naab_label('app.name'), $nonce, '', true);
     $html .= '<a class="skip" href="#main">' . naab_e(naab_label('ui.skip')) . '</a>';
     $html .= '<header class="topbar"><div class="topbar-in">';
     $html .= '<div class="brand"><span class="brand-mark">' . naab_logo_svg('settings') . '</span><div><div class="brand-name">' . naab_e(naab_label('app.name')) . '</div><div class="brand-sub">' . naab_e(naab_label('app.tagline')) . '</div></div></div>';
     $html .= '<div class="top-actions">';
-    $html .= '<a class="btn" href="' . naab_e($self) . '">' . naab_icon('grid') . '<span class="lbl">' . naab_e(naab_label('ui.dashboard')) . '</span></a>';
+    $html .= '<a class="btn" href="' . naab_e($self) . '" title="' . naab_e(naab_label('ui.dashboard')) . '" aria-label="' . naab_e(naab_label('ui.dashboard')) . '">' . naab_icon('grid') . '<span class="lbl">' . naab_e(naab_label('ui.dashboard')) . '</span></a>';
     $html .= '<form class="inline" method="post" action="' . naab_e($self . '?action=logout') . '" data-confirm="' . naab_e(naab_label('ui.logout_confirm')) . '">' . naab_hidden_fields($csrf, 'logout');
-    $html .= '<button class="btn btn-quiet" type="submit">' . naab_icon('logout') . '<span class="lbl">' . naab_e(naab_label('ui.logout')) . '</span></button></form>';
+    $html .= '<button class="btn btn-quiet" type="submit" title="' . naab_e(naab_label('ui.logout')) . '" aria-label="' . naab_e(naab_label('ui.logout')) . '">' . naab_icon('logout') . '<span class="lbl">' . naab_e(naab_label('ui.logout')) . '</span></button></form>';
     $html .= '</div></div></header>';
 
     $html .= '<main class="settings-shell" id="main" tabindex="-1">';
@@ -647,7 +715,7 @@ function naab_render_settings($csrf, $nonce, array $settings, array $messages = 
         if (!empty($message['extra'])) {
             $text .= ' ' . $message['extra'];
         }
-        $roleAttr = $type === 'error' ? ' role="alert"' : ($type === 'ok' ? ' role="status"' : '');
+        $roleAttr = $type === 'error' ? ' role="alert" tabindex="-1" data-focus' : ($type === 'ok' ? ' role="status"' : '');
         $html .= '<div class="alert ' . $type . '"' . $roleAttr . '>' . naab_icon($icon) . '<span>' . naab_e($text) . '</span></div>';
     }
 
@@ -692,7 +760,7 @@ function naab_render_settings($csrf, $nonce, array $settings, array $messages = 
     $html .= '<section class="settings-card">';
     $html .= '<div class="field"><label for="set-confirm-pw">' . naab_e(naab_label('settings.current_password')) . '</label>';
     $html .= '<div class="pw-wrap"><input id="set-confirm-pw" name="current_password" type="password" maxlength="1024" autocomplete="current-password" spellcheck="false" aria-describedby="hint-stepup">';
-    $html .= '<button type="button" class="pw-toggle" aria-pressed="false" data-toggle-password="set-confirm-pw" data-label-show="' . naab_e(naab_label('ui.show_password')) . '" data-label-hide="' . naab_e(naab_label('ui.hide_password')) . '">' . naab_e(naab_label('ui.show_password')) . '</button></div>';
+    $html .= naab_pw_toggle('set-confirm-pw', 'settings.current_password_stepup') . '</div>';
     $html .= '<p class="field-hint" id="hint-stepup">' . naab_e(naab_label('settings.stepup_hint')) . '</p></div>';
     $html .= '</section>';
 
@@ -706,14 +774,14 @@ function naab_render_settings($csrf, $nonce, array $settings, array $messages = 
     $html .= '<div class="settings-grid">';
     $html .= '<div class="field"><label for="cur-pw">' . naab_e(naab_label('settings.current_password')) . '</label>';
     $html .= '<div class="pw-wrap"><input id="cur-pw" name="current_password" type="password" required maxlength="1024" autocomplete="current-password" spellcheck="false">';
-    $html .= '<button type="button" class="pw-toggle" aria-pressed="false" data-toggle-password="cur-pw" data-label-show="' . naab_e(naab_label('ui.show_password')) . '" data-label-hide="' . naab_e(naab_label('ui.hide_password')) . '">' . naab_e(naab_label('ui.show_password')) . '</button></div></div>';
+    $html .= naab_pw_toggle('cur-pw', 'settings.current_password_change') . '</div></div>';
     $html .= '<div class="field"><label for="new-pw">' . naab_e(naab_label('settings.new_password')) . '</label>';
-    $html .= '<div class="pw-wrap"><input id="new-pw" name="new_password" type="password" required minlength="12" maxlength="1024" autocomplete="new-password" spellcheck="false">';
-    $html .= '<button type="button" class="pw-toggle" aria-pressed="false" data-toggle-password="new-pw" data-label-show="' . naab_e(naab_label('ui.show_password')) . '" data-label-hide="' . naab_e(naab_label('ui.hide_password')) . '">' . naab_e(naab_label('ui.show_password')) . '</button></div>';
-    $html .= '<div class="strength" data-strength-for="new-pw" data-label-weak="' . naab_e(naab_label('setup.strength_weak')) . '" data-label-fair="' . naab_e(naab_label('setup.strength_fair')) . '" data-label-good="' . naab_e(naab_label('setup.strength_good')) . '" data-label-strong="' . naab_e(naab_label('setup.strength_strong')) . '"><span class="strength-track"><i></i></span><span class="strength-text" aria-live="polite"></span></div></div>';
+    $html .= '<div class="pw-wrap"><input id="new-pw" name="new_password" type="password" required minlength="12" maxlength="1024" autocomplete="new-password" spellcheck="false" aria-describedby="strength-new-pw">';
+    $html .= naab_pw_toggle('new-pw', 'settings.new_password') . '</div>';
+    $html .= naab_strength_meter('new-pw') . '</div>';
     $html .= '<div class="field"><label for="new-pw2">' . naab_e(naab_label('setup.confirm_password')) . '</label>';
     $html .= '<div class="pw-wrap"><input id="new-pw2" name="new_password_confirm" type="password" required minlength="12" maxlength="1024" autocomplete="new-password" spellcheck="false">';
-    $html .= '<button type="button" class="pw-toggle" aria-pressed="false" data-toggle-password="new-pw2" data-label-show="' . naab_e(naab_label('ui.show_password')) . '" data-label-hide="' . naab_e(naab_label('ui.hide_password')) . '">' . naab_e(naab_label('ui.show_password')) . '</button></div></div>';
+    $html .= naab_pw_toggle('new-pw2', 'setup.confirm_password') . '</div></div>';
     $html .= '</div>';
     $html .= '<div class="settings-actions"><button class="btn" type="submit">' . naab_icon('key') . naab_e(naab_label('settings.change_password')) . '</button></div>';
     $html .= '</form></section>';
@@ -769,12 +837,12 @@ function naab_render_error_page($titleKey, $messageKey, $nonce, $statusCode = 40
 
 function naab_self_url()
 {
-    $script = isset($_SERVER['SCRIPT_NAME']) ? str_replace(["\r", "\n", "\0"], '', (string) $_SERVER['SCRIPT_NAME']) : '';
+    $script = isset($_SERVER['SCRIPT_NAME']) ? str_replace(["\r", "\n", "\0", "\t"], '', (string) $_SERVER['SCRIPT_NAME']) : '';
     // Normalise Windows-style separators so a backslash-led path can never
     // be interpreted by a browser as a protocol-relative redirect.
     $script = str_replace('\\', '/', $script);
     if ($script === '' || $script[0] !== '/') {
-        $script = '/' . basename(isset($_SERVER['SCRIPT_FILENAME']) ? str_replace(["\r", "\n", "\0"], '', (string) $_SERVER['SCRIPT_FILENAME']) : 'naab-syscheck.php');
+        $script = '/' . basename(isset($_SERVER['SCRIPT_FILENAME']) ? str_replace(["\r", "\n", "\0", "\t"], '', (string) $_SERVER['SCRIPT_FILENAME']) : 'naab-syscheck.php');
     }
     if (strpos($script, '//') === 0) {
         $script = '/' . ltrim($script, '/');

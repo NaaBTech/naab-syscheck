@@ -8,8 +8,17 @@ function naab_auth_js()
 (function () {
     'use strict';
     var doc = document;
+    // Defence in depth, as on the dashboard: if the head flag script was
+    // blocked but this script runs, JS-only controls must still appear.
+    doc.documentElement.classList.add('has-js');
     function all(selector) {
         return Array.prototype.slice.call(doc.querySelectorAll(selector));
+    }
+    // Server-rendered form errors (setup/login/settings) take focus so
+    // keyboard and screen-reader users land on the alert, not past it.
+    var alertToFocus = doc.querySelector('[role="alert"][data-focus]');
+    if (alertToFocus && alertToFocus.focus) {
+        alertToFocus.focus();
     }
     all('[data-toggle-password]').forEach(function (button) {
         var input = doc.getElementById(button.getAttribute('data-toggle-password'));
@@ -17,10 +26,15 @@ function naab_auth_js()
         button.addEventListener('click', function () {
             var show = input.type === 'password';
             input.type = show ? 'text' : 'password';
+            // Name-change model: visible text and the unique accessible
+            // name both flip; no aria-pressed (it would be redundant).
             button.textContent = show
                 ? (button.getAttribute('data-label-hide') || 'Hide')
                 : (button.getAttribute('data-label-show') || 'Show');
-            button.setAttribute('aria-pressed', show ? 'true' : 'false');
+            var ariaName = button.getAttribute(show ? 'data-aria-hide' : 'data-aria-show');
+            if (ariaName) {
+                button.setAttribute('aria-label', ariaName);
+            }
         });
     });
     function score(value) {
@@ -47,6 +61,12 @@ function naab_auth_js()
             var value = input.value || '';
             var level = score(value);
             meter.className = 'strength' + (level ? ' score-' + level : '');
+            meter.setAttribute('aria-valuenow', String(level));
+            if (level) {
+                meter.setAttribute('aria-valuetext', labels[level]);
+            } else {
+                meter.removeAttribute('aria-valuetext');
+            }
             if (text) { text.textContent = level ? labels[level] : ''; }
         }
         input.addEventListener('input', update);
@@ -95,7 +115,12 @@ function naab_js()
         area.style.top = '-1000px';
         area.style.opacity = '0';
         doc.body.appendChild(area);
+        try { area.focus(); } catch (e) { /* focus is best-effort */ }
         area.select();
+        try {
+            // iOS Safari ignores select() alone for the copy command.
+            area.setSelectionRange(0, text.length);
+        } catch (e) { /* selection range is best-effort */ }
         var ok = false;
         try {
             ok = doc.execCommand('copy');
@@ -179,6 +204,22 @@ function naab_js()
         button.setAttribute('data-copy-timer', String(timer));
     }
 
+    function announceCopy(message) {
+        var feedback = doc.getElementById('copy-feedback');
+        if (!feedback) {
+            return;
+        }
+        // Clear first, then set on the next frame: re-setting the same
+        // text ("Copied" twice in a row) is otherwise not re-announced.
+        feedback.textContent = '';
+        var set = function () { feedback.textContent = message; };
+        if (window.requestAnimationFrame) {
+            window.requestAnimationFrame(function () { window.setTimeout(set, 30); });
+        } else {
+            window.setTimeout(set, 30);
+        }
+    }
+
     doc.addEventListener('click', function (event) {
         var button = event.target.closest ? event.target.closest('.js-copy') : null;
         if (!button) {
@@ -190,19 +231,13 @@ function naab_js()
             if (button._naabOrigTitle) {
                 button.title = button._naabOrigTitle;
             }
-            var feedback = doc.getElementById('copy-feedback');
-            if (feedback) {
-                feedback.textContent = button.getAttribute('data-copied') || 'Copied';
-            }
+            announceCopy(button.getAttribute('data-copied') || 'Copied');
         }).catch(function () {
             if (!button._naabOrigTitle) {
                 button._naabOrigTitle = button.title;
             }
             button.title = button.getAttribute('data-fail') || 'copy failed';
-            var feedback = doc.getElementById('copy-feedback');
-            if (feedback) {
-                feedback.textContent = button.getAttribute('data-fail') || 'copy failed';
-            }
+            announceCopy(button.getAttribute('data-fail') || 'copy failed');
         });
     });
 
@@ -258,6 +293,10 @@ function naab_js()
                 original = label.textContent;
                 reportButton.setAttribute('data-original-label', original);
             }
+            // In the icon-only topbar tier the label is display:none, so
+            // swapping its text gives no visible feedback; flash the icon
+            // (success) or a failure tint instead, like per-value copy.
+            var labelHidden = !label || window.getComputedStyle(label).display === 'none';
             function restore(text) {
                 if (!label) { return; }
                 label.textContent = text;
@@ -270,17 +309,20 @@ function naab_js()
             }
             copyText(buildReportText()).then(function () {
                 restore(copied);
-                var feedback = doc.getElementById('copy-feedback');
-                if (feedback) {
-                    feedback.textContent = copied;
+                if (labelHidden) {
+                    flashIcon(reportButton);
                 }
+                announceCopy(copied);
             }).catch(function () {
                 var failed = reportButton.getAttribute('data-failed') || 'Copy failed';
                 restore(failed);
-                var feedback = doc.getElementById('copy-feedback');
-                if (feedback) {
-                    feedback.textContent = failed;
+                if (labelHidden) {
+                    reportButton.classList.add('copy-failed');
+                    window.setTimeout(function () {
+                        reportButton.classList.remove('copy-failed');
+                    }, 1600);
                 }
+                announceCopy(failed);
             });
         });
     }
@@ -321,6 +363,28 @@ function naab_js()
                 : (sectionsBtn.getAttribute('data-label-expand') || 'Expand all sections');
         }
     }
+
+    // Upgrade the server-rendered static headings into toggle buttons.
+    // Without JS there is no button at all (nothing dead-focusable) and
+    // sections stay expanded; with JS the button carries the expanded
+    // state and controls the section body.
+    sections.forEach(function (section) {
+        var placeholder = section.querySelector('[data-section-toggle]');
+        if (!placeholder || !placeholder.parentNode) {
+            return;
+        }
+        var button = doc.createElement('button');
+        button.type = 'button';
+        button.className = 'section-toggle';
+        button.setAttribute('aria-expanded', isSectionOpen(section) ? 'true' : 'false');
+        if (section.id && section.id.indexOf('sec-') === 0) {
+            button.setAttribute('aria-controls', 'sec-body-' + section.id.slice(4));
+        }
+        while (placeholder.firstChild) {
+            button.appendChild(placeholder.firstChild);
+        }
+        placeholder.parentNode.replaceChild(button, placeholder);
+    });
 
     sections.forEach(function (section) {
         var toggle = section.querySelector('.section-toggle');
@@ -429,10 +493,10 @@ function naab_js()
         });
         sections.forEach(function (section, index) {
             var hasRow = section.querySelector('tr.row:not([hidden])');
-            var hasAnyRow = section.querySelector('tr.row');
-            // Row-less sections (e.g. the collector-errors notice) are never
-            // hidden by a filter: there is no row for them to match against.
-            section.hidden = filterActive && hasAnyRow !== null && !hasRow;
+            // Row-less sections (e.g. the collector-errors notice) have no
+            // row that can match, so an active filter hides them too;
+            // leaving one visible next to "no results" would contradict it.
+            section.hidden = filterActive && !hasRow;
             if (filterActive && hasRow) {
                 anyVisible = true;
                 setSectionOpen(section, true);
@@ -687,8 +751,61 @@ function naab_cli_entry()
     exit(1);
 }
 
+/**
+ * Same-origin check for POSTs when the browser sends Origin. The CSRF token
+ * is the primary defence; this additionally defeats cookie-tossing from a
+ * sibling subdomain (SameSite=Lax still sends cookies on same-site POSTs).
+ * Absent Origin (older browsers, some proxies) is allowed: token still applies.
+ */
+function naab_origin_ok()
+{
+    $origin = isset($_SERVER['HTTP_ORIGIN']) ? trim((string) $_SERVER['HTTP_ORIGIN']) : '';
+    if ($origin === '') {
+        return true;
+    }
+    $host = isset($_SERVER['HTTP_HOST']) ? strtolower(trim((string) $_SERVER['HTTP_HOST'])) : '';
+    if ($host === '' || strtolower($origin) === 'null') {
+        return false;
+    }
+    $scheme = strtolower((string) parse_url($origin, PHP_URL_SCHEME));
+    if (!in_array($scheme, ['http', 'https'], true)) {
+        return false;
+    }
+    // On an HTTPS request, reject http:// Origins (cross-scheme downgrade).
+    if (naab_is_https() && $scheme !== 'https') {
+        return false;
+    }
+    $originHost = parse_url($origin, PHP_URL_HOST);
+    if (!is_string($originHost) || $originHost === '') {
+        return false;
+    }
+    $originPort = parse_url($origin, PHP_URL_PORT);
+    $originAuthority = strtolower($originHost) . ($originPort !== null ? ':' . $originPort : '');
+    if ($originAuthority === $host) {
+        return true;
+    }
+    // Default-port spellings: Origin omits :80/:443, Host may include them.
+    $defaultPort = $scheme === 'https' ? 443 : 80;
+    return $originPort === null && $host === strtolower($originHost) . ':' . $defaultPort;
+}
+
 function naab_dispatch(array $config, $nonce)
 {
+    // Only GET/HEAD (read) and POST (state changes) exist here. Anything
+    // else is refused before storage, session or routing, so e.g. an
+    // authenticated PUT ?action=print can never reach the report. HEAD
+    // follows the GET paths; the server strips the body.
+    $requestMethod = isset($_SERVER['REQUEST_METHOD']) ? strtoupper((string) $_SERVER['REQUEST_METHOD']) : 'GET';
+    if (!in_array($requestMethod, ['GET', 'HEAD', 'POST'], true)) {
+        if (naab_is_https()) {
+            naab_send_hsts_header();
+        }
+        http_response_code(405);
+        header('Allow: GET, HEAD, POST');
+        echo naab_render_error_page('ui.access_denied', 'ui.csrf_error', $nonce, 405);
+        return;
+    }
+
     // Private storage is mandatory. The document root is never used, but a
     // verified private directory under the system temporary directory is an
     // acceptable last resort (see NaabStore::candidateBases()).
@@ -744,6 +861,11 @@ function naab_dispatch(array $config, $nonce)
 
     if (!NaabStore::isInitialized()) {
         if ($method === 'POST') {
+            if (!naab_origin_ok()) {
+                http_response_code(403);
+                echo naab_render_error_page('ui.access_denied', 'ui.csrf_error', $nonce, 403);
+                return;
+            }
             if (naab_post('action') === null || !naab_csrf_valid(naab_post('csrf'))) {
                 http_response_code(403);
                 echo naab_render_error_page('ui.access_denied', 'ui.csrf_error', $nonce, 403);
@@ -762,6 +884,11 @@ function naab_dispatch(array $config, $nonce)
     }
 
     if ($method === 'POST') {
+        if (!naab_origin_ok()) {
+            http_response_code(403);
+            echo naab_render_error_page('ui.access_denied', 'ui.csrf_error', $nonce, 403);
+            return;
+        }
         $postAction = naab_post('action');
         if ($postAction === null) {
             http_response_code(400);
@@ -885,7 +1012,7 @@ function naab_handle_setup($nonce)
         return;
     }
     $length = naab_text_length($password);
-    if ($length < 12 || strlen($password) > 1024) {
+    if ($length < 12 || strlen($password) > 1024 || strpos($password, "\0") !== false) {
         $throttle->registerFailure();
         echo naab_render_setup(naab_csrf_token(), $nonce, 'setup.err_length');
         return;
@@ -917,6 +1044,7 @@ function naab_handle_setup($nonce)
     }
     $_SESSION['naab_auth'] = true;
     $_SESSION['naab_auth_version'] = NaabStore::authVersion();
+    $_SESSION['naab_created'] = time();
     $_SESSION['naab_last'] = time();
     $_SESSION['naab_fails'] = 0;
     naab_csrf_rotate();
@@ -940,14 +1068,9 @@ function naab_handle_login(array $config, $nonce)
 
     $password = naab_post('password');
     if (!is_string($password) || $password === '') {
-        $throttle->registerFailure();
-        $lockSeconds = $throttle->remainingLockSeconds();
-        if ($lockSeconds > 0) {
-            http_response_code(429);
-            header('Retry-After: ' . $lockSeconds);
-            echo naab_render_login(naab_csrf_token(), $nonce, null, $lockSeconds);
-            return;
-        }
+        // No guess was made: do not count empty submissions against the
+        // throttle buckets (they would let an attacker farm the
+        // install-wide lockout at zero cost).
         echo naab_render_login(naab_csrf_token(), $nonce, 'ui.login_missing');
         return;
     }
@@ -1014,7 +1137,8 @@ function naab_handle_settings($nonce)
     $sensitiveChange = (!empty($stored['command_probes']) && empty($base['command_probes']))
         || (!empty($stored['show_sensitive_paths']) && empty($base['show_sensitive_paths']))
         || array_values($stored['allowed_ips']) !== array_values((array) $base['allowed_ips'])
-        || array_values($stored['trusted_proxies']) !== array_values((array) $base['trusted_proxies']);
+        || array_values($stored['trusted_proxies']) !== array_values((array) $base['trusted_proxies'])
+        || (int) $stored['session_idle_timeout'] > (int) $base['session_idle_timeout'];
     if ($sensitiveChange) {
         $currentPw = naab_post('current_password');
         if (!is_string($currentPw) || $currentPw === '') {
@@ -1107,7 +1231,7 @@ function naab_handle_change_password($nonce)
     }
 
     $length = is_string($new) ? naab_text_length($new) : 0;
-    if (!is_string($new) || $length < 12 || strlen((string) $new) > 1024) {
+    if (!is_string($new) || $length < 12 || strlen((string) $new) > 1024 || strpos((string) $new, "\0") !== false) {
         $messages[] = ['type' => 'error', 'text' => 'settings.err_password_length'];
     } elseif (!is_string($confirm) || !hash_equals($new, $confirm)) {
         $messages[] = ['type' => 'error', 'text' => 'settings.err_password_mismatch'];
@@ -1175,7 +1299,11 @@ function naab_handle_export($nonce)
         return;
     }
     naab_json_header('naab-syscheck-' . date('Ymd-His') . '.json');
-    if (!naab_ini_bool(naab_safe_ini_get('zlib.output_compression'))) {
+    $outputHandler = naab_safe_ini_get('output_handler');
+    if (!naab_ini_bool(naab_safe_ini_get('zlib.output_compression'))
+        && (!is_string($outputHandler) || trim($outputHandler) === '')) {
+        // A gzhandler output_handler would compress the body while this
+        // header claimed the uncompressed length.
         header('Content-Length: ' . strlen($json));
     }
     echo $json;

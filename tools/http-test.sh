@@ -337,6 +337,13 @@ not_contains "print view has no toolbar" "$BODY" 'id="diagnostic-search"'
 not_contains "print view has no script" "$BODY" '<script'
 contains "print metric cards" "$BODY" 'class="metric-grid"'
 
+# Non-GET/HEAD/POST methods are refused before routing, even authenticated:
+# a PUT to the print route must not return the report.
+code=$(curl -sS -c "$JAR2" -b "$JAR2" -D "$HDR" -o "$BODY" -w '%{http_code}' -X PUT "$APP?action=print")
+[ "$code" = "405" ] && ok "authenticated PUT print rejected (405)" || bad "PUT print status $code"
+contains "405 advertises allowed methods" "$HDR" "Allow: GET, HEAD, POST"
+not_contains "PUT print returns no report" "$BODY" 'id="sec-overview"'
+
 echo "== 8. Refresh, logout and auth boundaries =="
 curl -sS -c "$JAR2" -b "$JAR2" -o "$BODY" "$APP"
 CSRF=$(csrf_from "$BODY")

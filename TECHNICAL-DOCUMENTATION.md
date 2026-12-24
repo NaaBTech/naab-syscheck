@@ -12,7 +12,7 @@ It is intended for maintainers, reviewers and security auditors.
 
 - Production runtime is exactly **one PHP file**, PHP ≥ 7.4, no dependencies.
 - No framework, autoloader, Composer package, database or external service.
-- All PHP, HTML, CSS, JavaScript, SVG icons and translations are embedded.
+- All PHP, HTML, CSS, JavaScript, SVG icons and the English UI dictionary are embedded.
 - Collection, rendering, authentication and storage are separate layers.
 - Every collector is independent and error-isolated.
 - Missing information is reported as **Unknown**, never fabricated.
@@ -157,9 +157,13 @@ closed (`document_root_unavailable`) rather than treating the script directory
 as the document root, which could misclassify a nested script's parent as
 outside the web root. The script-directory proxy is used only for trusted CLI
 diagnostics, and as an exclusion root (never as an allowance) otherwise. If a
-higher-priority candidate that already holds state fails preparation, a
-lower-priority backend without state is refused (`backend_changed`) instead of
-resurrecting first-run setup.
+state exists in any candidate backend or layout (primary or anti-squatting
+alternate) but the selected directory is empty, selection is refused
+(`backend_changed`) instead of resurrecting first-run setup. This covers a
+higher-priority backend becoming writable after state was created elsewhere
+and a squatted primary container being removed after the alternate layout
+was used. The administrator must deliberately move or delete the old state
+directory to proceed.
 
 For each existing, writable candidate directory, the store builds
 `<base>/.naab-syscheck`. Checks performed before use:
@@ -392,6 +396,9 @@ bucket as login).
 - All state-changing operations are POST: setup, login, logout, refresh,
   settings, password change and export.
 - Export via GET is `405` with `Allow: POST`.
+- Only `GET`/`HEAD`/`POST` are routed at all; any other method is refused
+  with `405` (`Allow: GET, HEAD, POST`) before storage, session or routing,
+  so e.g. an authenticated `PUT ?action=print` never reaches the report.
 - The token rotates after login, setup, password change and session reset.
 - Forms are same-origin (`form-action 'self'` in CSP).
 
@@ -618,7 +625,7 @@ and database credentials are never part of a report.
 - system font stack only; monospace is limited to values where it aids reading,
   not used as the page aesthetic;
 - responsive metric grid, summary stats, cards, collapsible section accordions,
-  tables, navigation, forms, settings, authentication pages and dialogs;
+  tables, navigation, forms, settings and authentication pages;
 - a print stylesheet that switches to a light palette, hides navigation/controls,
   expands all sections/details, avoids page breaks inside sections and prints
   metric cards on white.
@@ -640,11 +647,16 @@ favicon (`img-src 'self' data:`), UI SVG icon set, and page shells:
 
 `08_js.php` provides small progressive enhancements: clipboard copy with a
 legacy fallback and timeout, collapsible section toggles and sidebar jump
-auto-expansion, full-text filtering across `data-search` text, issues-only
-filtering (auto-expanding matching sections and restoring state when cleared),
-expand/collapse all sections and details, password visibility toggles and a
-strength meter. Without JavaScript (`html:not(.has-js)`), all sections stay
-expanded and readable.
+auto-expansion, filtering across each diagnostic row's `data-search` text
+(row label/value/description/source/details only — headings and metric
+cards are not indexed), issues-only filtering (auto-expanding matching
+sections, hiding row-less sections such as collector errors, and restoring
+state when cleared), expand/collapse all sections and details, password
+visibility toggles and a strength meter. **Copy visible report** copies
+only the rows currently visible; per-value copy buttons exist on key/value
+rows. Without JavaScript (`html:not(.has-js)`), all sections stay expanded
+under plain headings (toggle buttons are a JS upgrade, never
+dead-focusable), and password toggles/strength meters are hidden.
 
 ---
 
@@ -696,7 +708,7 @@ Reproducible local checks included in the repository:
 - `php build.php && php -l naab-syscheck.php`
 - `php tools/check.php` — verifies report build, all labels, HTML pages, brand assets and default collapsed section state
 - `php tests/report-regression.php` — verifies schema v2 invariants, units, lifecycle, redaction, path masking, UI layout and collector edge cases; also fails when the built file is stale relative to `src/`
-- `php tests/storage-regression.php` — pinned storage creation/fail-closed behaviour, inside-web-root and symlink rejection, cross-process setup/verify, and the throttle reservation gate for parallel bursts
+- `php tests/storage-regression.php` — pinned storage creation/fail-closed behaviour, inside-web-root rejection, symlinked-container fallback to the alternate layout (target untouched), setup-resurrection refusal after layout switch, cross-process setup/verify, and the throttle reservation gate for parallel bursts
 - `bash tools/cli-report-check.sh` — CLI `--storage` and `--report` validated against `tests/report-invariant.php`
 - `bash tools/http-test.sh` — HTTP/security end-to-end suite against a local `php -S` instance
 - `bash tools/fpm-storage-test.sh` — real PHP-FPM + Nginx storage behaviour in an Alpine chroot (Linux root only; manual via the `workflow_dispatch`-only CI job, not in the per-push matrix)
@@ -707,13 +719,30 @@ committed copy (`git diff --exit-code`), runs the suite on PHP
 suite against an ephemeral local server on PHP 7.4 and 8.3; the regression
 suite also pins the README size/SHA-256 to the built file.
 
+Dependabot keeps the SHA-pinned actions current, except major updates of
+the highest-trust actions (`actions/checkout`, `shivammathur/setup-php`,
+`ossf/scorecard-action`), which are ignored in `.github/dependabot.yml` so
+they can never be auto-merged; bump those manually after reviewing the
+upstream release. Two auto-merge safeguards live outside the repository
+and must be verified in GitHub settings: branch protection on `main`
+requiring the CI/security checks before merge, and the `AUTO_MERGE_TOKEN`
+secret being scoped to this repository with only the permissions the
+reusable auto-merge workflow needs.
+
+Recommended, not yet wired: a PHP SAST job (Semgrep `p/php` ruleset, or
+PHPStan at level 0 over the built file) in `.github/workflows/security.yml`.
+It was deliberately not added with an unverified action SHA or image
+digest — every other action in this repository is SHA-pinned, and a wrong
+pin breaks CI. Add it once a real pin can be verified, with findings
+triaged before making it a required check.
+
 AlmaLinux, Ubuntu LTS, Debian stable, LiteSpeed, IIS, Caddy, live
 Docker/Podman/LXC/Kubernetes environments, production TLS certificates/CDN and
 print-to-PDF rendering should be verified in their target deployment
 environment when applicable.
 
 Two final-gate fixes are reflected in this source: the PHP 8.6 nonce uses
-`bin2hex(random_bytes(16))` instead of `base_convert()` on 96 bits, and private
+`bin2hex(random_bytes(16))` (128 bits) instead of `base_convert()`, and private
 settings (including `trusted_proxies`) are loaded before `NaabSession::start()`
 so trusted reverse-proxy HTTPS is detected for the session cookie.
 

@@ -222,6 +222,94 @@ try {
         $afterClear = new NaabThrottle('storage-test-seed', 5, 300);
         $afterClear->reserveAttempt();
         $out['exhausted_after_clear'] = $afterClear->reserveAttemptExhausted();
+    } elseif ($mode === 'throttle_success') {
+        $_SESSION = [];
+        $_SERVER['REMOTE_ADDR'] = '203.0.113.41';
+        $out['ready'] = NaabStore::init();
+        $t = new NaabThrottle('success-seed', 5, 300);
+        for ($i = 0; $i < 50; $i++) {
+            $t->reserveAttempt();
+            $t->clear();
+        }
+        $out['remaining'] = $t->remainingLockSeconds();
+        $maxFails = 0;
+        foreach (glob(NaabStore::dir() . DIRECTORY_SEPARATOR . '.throttle-*.json') as $f) {
+            $b = json_decode(file_get_contents($f), true);
+            $maxFails = max($maxFails, isset($b['fails']) ? (int) $b['fails'] : 0);
+        }
+        $out['max_fails'] = $maxFails;
+    } elseif ($mode === 'throttle_burst_global') {
+        $_SESSION = [];
+        $_SERVER['REMOTE_ADDR'] = '203.0.113.42';
+        $out['ready'] = NaabStore::init();
+        $t = new NaabThrottle('burst-global-seed', 5, 300);
+        for ($i = 0; $i < 12; $i++) {
+            $t->reserveAttempt();
+        }
+        $maxFails = 0;
+        foreach (glob(NaabStore::dir() . DIRECTORY_SEPARATOR . '.throttle-*.json') as $f) {
+            $b = json_decode(file_get_contents($f), true);
+            $maxFails = max($maxFails, isset($b['fails']) ? (int) $b['fails'] : 0);
+        }
+        $out['max_fails'] = $maxFails;
+    } elseif ($mode === 'throttle_distributed') {
+        $out['ready'] = NaabStore::init();
+        for ($i = 0; $i < 40; $i++) {
+            $_SESSION = [];
+            $_SERVER['REMOTE_ADDR'] = '198.51.100.' . $i;
+            $t = new NaabThrottle('distributed-seed', 5, 300);
+            $t->reserveAttempt();
+        }
+        $_SESSION = [];
+        $_SERVER['REMOTE_ADDR'] = '198.51.100.200';
+        $fresh = new NaabThrottle('distributed-seed', 5, 300);
+        $out['fresh_remaining'] = $fresh->remainingLockSeconds();
+    } elseif ($mode === 'throttle_until_clamp') {
+        $_SESSION = [];
+        $_SERVER['REMOTE_ADDR'] = '203.0.113.43';
+        $out['ready'] = NaabStore::init();
+        $t = new NaabThrottle('clamp-seed', 5, 300);
+        for ($i = 0; $i < 5; $i++) {
+            $t->reserveAttempt();
+        }
+        $farFuture = time() + 31536000;
+        foreach (glob(NaabStore::dir() . DIRECTORY_SEPARATOR . '.throttle-*.json') as $f) {
+            $b = json_decode(file_get_contents($f), true);
+            $b['until'] = $farFuture;
+            file_put_contents($f, json_encode($b));
+        }
+        $first = $t->remainingLockSeconds();
+        $maxUntil = 0;
+        foreach (glob(NaabStore::dir() . DIRECTORY_SEPARATOR . '.throttle-*.json') as $f) {
+            $b = json_decode(file_get_contents($f), true);
+            $maxUntil = max($maxUntil, isset($b['until']) ? (int) $b['until'] : 0);
+        }
+        $out['first_remaining'] = $first;
+        $out['second_remaining'] = $t->remainingLockSeconds();
+        $out['max_until_ahead'] = $maxUntil - time();
+    } elseif ($mode === 'session_preactive') {
+        $GLOBALS['NAAB_CONFIG'] = naab_config_load($GLOBALS['NAAB_SYSCHECK_CONFIG']);
+        session_name('HOSTSESS');
+        session_set_cookie_params(['lifetime' => 31536000, 'path' => '/', 'domain' => '.example.com',
+            'secure' => false, 'httponly' => false, 'samesite' => 'None']);
+        ini_set('session.use_trans_sid', '1');
+        session_start();
+        $_SESSION['host'] = 1;
+        $out['ok'] = NaabSession::start($GLOBALS['NAAB_CONFIG']);
+        $out['error'] = NaabSession::$error;
+        $out['name'] = session_name();
+        $out['params'] = session_get_cookie_params();
+        $out['trans_sid'] = ini_get('session.use_trans_sid');
+        $out['only_cookies'] = ini_get('session.use_only_cookies');
+        $out['strict_mode'] = ini_get('session.use_strict_mode');
+    } elseif ($mode === 'session_fresh_ini') {
+        ini_set('session.cookie_domain', '.example.com');
+        ini_set('session.cookie_lifetime', '31536000');
+        ini_set('session.cookie_path', '/elsewhere/');
+        $out['ok'] = NaabSession::start($GLOBALS['NAAB_CONFIG']);
+        $out['error'] = NaabSession::$error;
+        $out['name'] = session_name();
+        $out['params'] = session_get_cookie_params();
     } else {
         $out['error'] = 'unknown_mode';
     }
@@ -277,8 +365,10 @@ t_true('second process sees the initialized installation', !empty($verifyOk['ini
 $verifyBad = naab_test_run_driver('verify', $pin, $builtFile, $driverPath, 'wrong-password-value');
 t_same('wrong password does not verify', false, isset($verifyBad['hash_ok']) ? $verifyBad['hash_ok'] : null);
 
-/* 3. A symlinked .naab-syscheck inside the pin is rejected (POSIX only;
-      creating directory symlinks needs privilege on Windows). */
+/* 3. A symlinked .naab-syscheck inside the pin is never followed: the
+      anti-squatting alternate layout is used instead and the link target
+      stays untouched (POSIX only; creating directory symlinks needs
+      privilege on Windows). */
 if (DIRECTORY_SEPARATOR !== '\\') {
     $pinLink = $tmpRoot . DIRECTORY_SEPARATOR . 'cases' . DIRECTORY_SEPARATOR . 'linkpin';
     $linkTarget = $tmpRoot . DIRECTORY_SEPARATOR . 'cases' . DIRECTORY_SEPARATOR . 'linktarget';
@@ -286,7 +376,20 @@ if (DIRECTORY_SEPARATOR !== '\\') {
     @mkdir($linkTarget, 0700, true);
     if (@symlink($linkTarget, $pinLink . DIRECTORY_SEPARATOR . '.naab-syscheck')) {
         $linkResult = naab_test_run_driver('probe', $pinLink, $builtFile, $driverPath);
-        t_same('symlinked storage container is rejected', false, isset($linkResult['ready']) ? $linkResult['ready'] : null);
+        t_same('symlinked storage container falls back to alternate layout', true, isset($linkResult['ready']) ? $linkResult['ready'] : null);
+        t_true('alternate layout is key-suffixed', isset($linkResult['dir']) && is_string($linkResult['dir']) && strpos($linkResult['dir'], '.naab-syscheck-') !== false, isset($linkResult['dir']) ? (string) $linkResult['dir'] : 'no dir');
+        $targetEntries = @scandir($linkTarget);
+        t_same('symlink target is left untouched', 2, is_array($targetEntries) ? count($targetEntries) : -1);
+
+        /* 3b. Setup must not resurrect when the squat disappears: initialize
+               in the alternate layout, remove the symlink, and the now-empty
+               primary layout must fail closed instead of offering setup. */
+        $altInit = naab_test_run_driver('init', $pinLink, $builtFile, $driverPath, $password);
+        t_true('initialize() succeeds in alternate layout', !empty($altInit['initialized']), json_encode($altInit));
+        @unlink($pinLink . DIRECTORY_SEPARATOR . '.naab-syscheck');
+        $resurrect = naab_test_run_driver('probe', $pinLink, $builtFile, $driverPath);
+        t_same('empty primary layout does not resurrect setup', false, isset($resurrect['ready']) ? $resurrect['ready'] : null);
+        t_same('layout switch fails closed as backend_changed', 'backend_changed', isset($resurrect['error']) ? $resurrect['error'] : null);
     } else {
         echo "SKIP: symlink creation unavailable on this host\n";
     }
@@ -381,6 +484,127 @@ foreach ($raceOuts as $outFile) {
 t_same('parallel setup race produced exactly one winner', 1, $raceWinners);
 $raceVerify = naab_test_run_driver('verify', $pinRace, $builtFile, $driverPath, 'Race-Passphrase-2026');
 t_true('race winner state verifies afterwards', !empty($raceVerify['initialized']) && !empty($raceVerify['hash_ok']), json_encode($raceVerify));
+
+/* 12. Throttle global bucket: successes refund their reservation, refused
+       burst attempts do not count, distributed failures still trip. */
+$pinSuccess = $tmpRoot . DIRECTORY_SEPARATOR . 'cases' . DIRECTORY_SEPARATOR . 'throttle-success';
+$successResult = naab_test_run_driver('throttle_success', $pinSuccess, $builtFile, $driverPath);
+t_same('50 reserve+clear cycles never lock', 0, isset($successResult['remaining']) ? $successResult['remaining'] : null);
+t_same('50 successes leave no bucket fails', 0, isset($successResult['max_fails']) ? $successResult['max_fails'] : null);
+$pinBurstGlobal = $tmpRoot . DIRECTORY_SEPARATOR . 'cases' . DIRECTORY_SEPARATOR . 'throttle-burst-global';
+$burstGlobalResult = naab_test_run_driver('throttle_burst_global', $pinBurstGlobal, $builtFile, $driverPath);
+t_true('12-reserve burst leaves global fails at most 5',
+    isset($burstGlobalResult['max_fails']) && $burstGlobalResult['max_fails'] <= 5, json_encode($burstGlobalResult));
+$pinDistributed = $tmpRoot . DIRECTORY_SEPARATOR . 'cases' . DIRECTORY_SEPARATOR . 'throttle-distributed';
+$distributedResult = naab_test_run_driver('throttle_distributed', $pinDistributed, $builtFile, $driverPath);
+t_true('40 distributed failures trip the global lock',
+    isset($distributedResult['fresh_remaining']) && $distributedResult['fresh_remaining'] > 0, json_encode($distributedResult));
+$pinClamp = $tmpRoot . DIRECTORY_SEPARATOR . 'cases' . DIRECTORY_SEPARATOR . 'throttle-clamp';
+$clampResult = naab_test_run_driver('throttle_until_clamp', $pinClamp, $builtFile, $driverPath);
+t_true('far-future until is clamped to at most 24h',
+    isset($clampResult['first_remaining']) && $clampResult['first_remaining'] <= 86400, json_encode($clampResult));
+t_true('clamped until is written back under lock',
+    isset($clampResult['max_until_ahead']) && $clampResult['max_until_ahead'] <= 86400, json_encode($clampResult));
+t_true('clamp does not re-extend on repeated reads',
+    isset($clampResult['second_remaining'], $clampResult['first_remaining'])
+    && $clampResult['second_remaining'] <= $clampResult['first_remaining'], json_encode($clampResult));
+
+/* 13. Session profile: insecure pre-active host session is restarted
+       hardened; hostile ini cookie defaults do not leak into a fresh start. */
+$pinSession = $tmpRoot . DIRECTORY_SEPARATOR . 'cases' . DIRECTORY_SEPARATOR . 'session';
+@mkdir($pinSession, 0700, true);
+$preactive = naab_test_run_driver('session_preactive', $pinSession, $builtFile, $driverPath);
+t_same('pre-active insecure session is replaced', true, isset($preactive['ok']) ? $preactive['ok'] : null);
+t_true('session name is the hardened NAAB name',
+    isset($preactive['name']) && strpos((string) $preactive['name'], 'NAAB') === 0, json_encode($preactive));
+t_same('cookie domain is empty after restart', '',
+    isset($preactive['params']['domain']) ? $preactive['params']['domain'] : null);
+t_same('cookie lifetime is 0 after restart', 0,
+    isset($preactive['params']['lifetime']) ? $preactive['params']['lifetime'] : null);
+t_same('use_trans_sid is off after restart', '0', isset($preactive['trans_sid']) ? $preactive['trans_sid'] : null);
+t_same('use_only_cookies is on after restart', '1', isset($preactive['only_cookies']) ? $preactive['only_cookies'] : null);
+t_same('use_strict_mode is on after restart', '1', isset($preactive['strict_mode']) ? $preactive['strict_mode'] : null);
+$freshIni = naab_test_run_driver('session_fresh_ini', $pinSession, $builtFile, $driverPath);
+t_same('fresh start ignores hostile ini cookie defaults', true, isset($freshIni['ok']) ? $freshIni['ok'] : null);
+t_same('fresh cookie domain is empty', '',
+    isset($freshIni['params']['domain']) ? $freshIni['params']['domain'] : null);
+t_same('fresh cookie lifetime is 0', 0,
+    isset($freshIni['params']['lifetime']) ? $freshIni['params']['lifetime'] : null);
+
+/* 14. Setup must not resurrect when own storage is permission-inaccessible
+       (container/key-dir chmod 000): fail closed, never ready+uninitialized.
+       As root chmod does not restrict, so run the probe as nobody via
+       setpriv when available; otherwise skip with a note. */
+if (DIRECTORY_SEPARATOR !== '\\') {
+    $euid = function_exists('posix_geteuid') ? posix_geteuid() : null;
+    $canDrop = $euid === 0 && trim((string) @shell_exec('command -v setpriv 2>/dev/null')) !== '';
+    if ($euid !== 0 || $canDrop) {
+        $pinInacc = $tmpRoot . DIRECTORY_SEPARATOR . 'cases' . DIRECTORY_SEPARATOR . 'inaccessible';
+        $builtCopy = $driverDir . DIRECTORY_SEPARATOR . 'built-copy.php';
+        copy($builtFile, $builtCopy);
+        @chmod($builtCopy, 0644);
+        $inaccInit = naab_test_run_driver('init', $pinInacc, $builtCopy, $driverPath, $password);
+        t_true('inaccessible scenario initializes first', !empty($inaccInit['initialized']), json_encode($inaccInit));
+        $keyDir = isset($inaccInit['dir']) ? (string) $inaccInit['dir'] : '';
+        $container = dirname($keyDir);
+        $runInacc = function () use ($canDrop, $driverPath, $pinInacc, $builtCopy) {
+            if (!$canDrop) {
+                return naab_test_run_driver('probe', $pinInacc, $builtCopy, $driverPath);
+            }
+            $args = ['setpriv', '--reuid=65534', '--regid=65534', '--clear-groups',
+                PHP_BINARY, $driverPath, 'probe', $pinInacc, '', $builtCopy];
+            $cmd = implode(' ', array_map('escapeshellarg', $args));
+            $output = [];
+            $code = 0;
+            exec($cmd . ' 2>&1', $output, $code);
+            $decoded = json_decode(trim((string) end($output)), true);
+            return is_array($decoded) ? $decoded : ['decode_failed' => true, 'raw' => implode("\n", $output)];
+        };
+        if ($canDrop) {
+            // nobody must traverse to the driver/built copy and own the store.
+            @chmod($tmpRoot, 0755);
+            @chmod($driverDir, 0755);
+            @chmod($tmpRoot . DIRECTORY_SEPARATOR . 'cases', 0755);
+            @chmod($pinInacc, 0755);
+            @chmod($driverPath, 0644);
+            $chownTree = function ($path) use (&$chownTree) {
+                @chown($path, 65534);
+                @chgrp($path, 65534);
+                if (is_dir($path)) {
+                    foreach ((array) @scandir($path) as $entry) {
+                        if ($entry !== '.' && $entry !== '..') {
+                            $chownTree($path . DIRECTORY_SEPARATOR . $entry);
+                        }
+                    }
+                }
+            };
+            $chownTree($container);
+        }
+        @chmod($container, 0000);
+        $inaccResult = $runInacc();
+        @chmod($container, 0700);
+        t_same('own container chmod 000 does not resurrect setup', false,
+            isset($inaccResult['ready']) ? $inaccResult['ready'] : null);
+        t_true('own container chmod 000 fails closed with an error',
+            isset($inaccResult['error']) && in_array($inaccResult['error'], ['not_writable', 'backend_changed'], true),
+            json_encode($inaccResult));
+        @chmod($container, 0500);
+        $inacc0500 = $runInacc();
+        @chmod($container, 0700);
+        t_same('own container chmod 0500 with state does not resurrect setup', false,
+            isset($inacc0500['ready']) ? $inacc0500['ready'] : null);
+        @chmod($keyDir, 0000);
+        $inaccKey = $runInacc();
+        @chmod($keyDir, 0700);
+        t_same('own key-dir chmod 000 does not resurrect setup', false,
+            isset($inaccKey['ready']) ? $inaccKey['ready'] : null);
+    } else {
+        echo "SKIP: chmod-inaccessible storage scenario needs non-root or setpriv (running as root)\n";
+    }
+} else {
+    echo "SKIP: chmod-inaccessible storage scenario is POSIX-only\n";
+}
+
 
 $cleanup();
 

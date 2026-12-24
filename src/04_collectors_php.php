@@ -11,6 +11,7 @@ function naab_collect_web()
         'type'       => null,
         'mpm'        => null,
         'modules'    => null,
+        'modules_total' => null,
         'https'      => !empty($httpsContext['https']),
         'https_source' => $httpsContext['source'],
         'protocol'   => naab_safe_version(naab_server('SERVER_PROTOCOL')),
@@ -52,6 +53,7 @@ function naab_collect_web()
     if ((strpos($sapi, 'apache') !== false) && function_exists('apache_get_modules')) {
         $modules = @apache_get_modules();
         if (is_array($modules)) {
+            $web['modules_total'] = count($modules);
             $web['modules'] = array_slice(array_values($modules), 0, 200);
         }
     }
@@ -90,14 +92,26 @@ function naab_collect_web()
             list($name, $value) = explode(':', $header, 2);
             $name = strtolower(trim($name));
             $value = trim($value);
-            if ($name === 'set-cookie' || naab_is_sensitive_name($name)) {
+            // Allowlist at collection: only the exported security headers
+            // (plus powered-by/server) are ever retained, so no other
+            // response header value can leak into the report context.
+            if (!in_array($name, ['x-frame-options', 'x-content-type-options', 'referrer-policy',
+                'content-security-policy', 'strict-transport-security', 'permissions-policy',
+                'x-powered-by', 'server'], true)) {
+                continue;
+            }
+            if (naab_is_sensitive_name($name)) {
                 continue;
             }
             // Never export the per-request CSP nonce; keep the policy shape.
             if ($name === 'content-security-policy') {
                 $value = naab_redact_csp_header($value);
             }
-            $web['headers'][$name] = $value;
+            // Preserve duplicate headers: overwriting would hide an earlier
+            // weakening policy behind a later restrictive one.
+            $web['headers'][$name] = isset($web['headers'][$name])
+                ? $web['headers'][$name] . ' | ' . $value
+                : $value;
         }
         $web['source'][] = 'headers_list()';
     }
@@ -139,15 +153,30 @@ function naab_collect_php_runtime()
     if ($binaryRole === 'cli' && $binary !== null) {
         $cliCandidate = $binary;
     } else {
+        // One shared candidate list with the software inventory (including
+        // versioned distro names), and presence alone is not identity:
+        // on POSIX the candidate must also be executable when observable.
         $winCli = (DIRECTORY_SEPARATOR === '\\' && defined('PHP_BINDIR')) ? PHP_BINDIR . DIRECTORY_SEPARATOR . 'php.exe' : null;
         $posixCli = defined('PHP_BINDIR') ? PHP_BINDIR . '/php' : null;
-        foreach ([$winCli, $posixCli, '/usr/bin/php', '/usr/local/bin/php'] as $candidate) {
-            if (naab_fs_is_file($candidate)) {
+        $definitions = naab_software_definitions();
+        $candidates = array_values(array_unique(array_merge(
+            [$winCli, $posixCli],
+            isset($definitions['php_cli']['paths']) ? $definitions['php_cli']['paths'] : []
+        )));
+        foreach ($candidates as $candidate) {
+            if (naab_fs_is_file_tri($candidate) === true
+                && (DIRECTORY_SEPARATOR === '\\' || naab_fs_is_executable_tri($candidate) !== false)) {
                 $cliCandidate = $candidate;
                 break;
             }
         }
     }
+    // session_start disabled != session support absent: only a definitely
+    // unloaded session extension is a definite No; otherwise unknown.
+    $sessionEnabled = function_exists('session_start') ? true
+        : (naab_extension_loaded_tri('session') === false ? false : null);
+    $opcacheAvailable = function_exists('opcache_get_status') ? true
+        : naab_extension_loaded_tri('Zend OPcache');
     $uploadTmp = naab_upload_tmp_info();
     list($processUser) = naab_process_user();
     // ini_get('error_reporting') is '' when no ini entry exists, although
@@ -199,8 +228,8 @@ function naab_collect_php_runtime()
         'open_basedir'       => $ini('open_basedir'),
         'realpath_size'      => $ini('realpath_cache_size'),
         'realpath_ttl'       => $ini('realpath_cache_ttl'),
-        'session_enabled'    => function_exists('session_start'),
-        'opcache_available'  => naab_extension_loaded('Zend OPcache') || function_exists('opcache_get_status'),
+        'session_enabled'    => $sessionEnabled,
+        'opcache_available'  => $opcacheAvailable,
         'pid'                => function_exists('getmypid') ? @getmypid() : null,
         'current_user'       => function_exists('get_current_user') ? (($cu = @get_current_user()) !== false && $cu !== '' ? $cu : null) : null,
         'process_user'       => $processUser,
@@ -385,14 +414,34 @@ function naab_collect_extensions()
     ];
 }
 
+/** Flat INI directive registry names (single source: naab_ini_categories). */
+function naab_ini_registry_names()
+{
+    $names = [];
+    foreach (naab_ini_categories() as $groupNames) {
+        foreach ($groupNames as $name) {
+            $names[] = $name;
+        }
+    }
+    return $names;
+}
+
 function naab_collect_php_config()
 {
-    $config = ['directives' => [], 'source' => null];
+    $config = ['directives' => [], 'source' => null,
+        'ini_available' => function_exists('ini_get_all') || function_exists('ini_get')];
+    $registry = array_flip(naab_ini_registry_names());
     if (function_exists('ini_get_all')) {
         $all = @ini_get_all(null, true);
         if (is_array($all)) {
             $config['source'] = 'ini_get_all()';
             foreach ($all as $name => $entry) {
+                // Allowlist at collection: only registry directives are
+                // retained, never the full ini table (paths/secrets of
+                // unrelated extensions stay out of the report context).
+                if (!isset($registry[$name])) {
+                    continue;
+                }
                 $config['directives'][$name] = [
                     'global' => isset($entry['global_value']) ? $entry['global_value'] : null,
                     'local'  => isset($entry['local_value']) ? $entry['local_value'] : null,
@@ -401,9 +450,10 @@ function naab_collect_php_config()
             }
         }
     }
-    if (!$config['directives']) {
-        $names = ['memory_limit', 'max_execution_time', 'max_input_time', 'max_input_vars', 'post_max_size', 'upload_max_filesize', 'max_file_uploads', 'default_socket_timeout', 'output_buffering', 'zlib.output_compression', 'display_errors', 'display_startup_errors', 'log_errors', 'error_reporting', 'short_open_tag', 'file_uploads', 'allow_url_fopen', 'allow_url_include', 'expose_php', 'disable_functions', 'open_basedir', 'session.auto_start', 'session.use_strict_mode', 'session.use_trans_sid', 'session.use_only_cookies', 'session.cookie_secure', 'session.cookie_httponly', 'session.cookie_samesite', 'session.gc_maxlifetime', 'session.save_handler', 'date.timezone', 'opcache.enable', 'opcache.enable_cli', 'opcache.memory_consumption', 'opcache.max_accelerated_files', 'realpath_cache_size', 'realpath_cache_ttl', 'zend.assertions'];
-        foreach ($names as $name) {
+    if (!$config['directives'] && function_exists('ini_get')) {
+        // Fallback set is the registry itself, so it can never drift from
+        // the assessed directive list again.
+        foreach (naab_ini_registry_names() as $name) {
             $v = naab_safe_ini_get($name);
             if ($v !== false) {
                 // ini_get() yields only the local value; copying it into
@@ -414,6 +464,8 @@ function naab_collect_php_config()
         }
         $config['source'] = 'ini_get()';
     }
+    // When both ini functions are disabled the source stays null: claiming
+    // ini_get() supplied values that were never read would be fabrication.
     return $config;
 }
 
@@ -436,44 +488,44 @@ function naab_collect_database()
 
     $db['items'] = [
         'mysqli' => [
-            'loaded'  => naab_extension_loaded('mysqli'),
+            'loaded'  => naab_extension_loaded_tri('mysqli'),
             'version' => function_exists('mysqli_get_client_info') ? naab_safe_version(@mysqli_get_client_info()) : null,
         ],
         'pdo' => [
-            'loaded'  => naab_extension_loaded('pdo'),
+            'loaded'  => naab_extension_loaded_tri('pdo'),
             'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('pdo')) : null,
         ],
-        'pdo_mysql' => ['loaded' => naab_extension_loaded('pdo_mysql'), 'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('pdo_mysql')) : null],
+        'pdo_mysql' => ['loaded' => naab_extension_loaded_tri('pdo_mysql'), 'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('pdo_mysql')) : null],
         'pgsql' => [
-            'loaded'  => naab_extension_loaded('pgsql'),
+            'loaded'  => naab_extension_loaded_tri('pgsql'),
             'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('pgsql')) : null,
         ],
-        'pdo_pgsql' => ['loaded' => naab_extension_loaded('pdo_pgsql'), 'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('pdo_pgsql')) : null],
+        'pdo_pgsql' => ['loaded' => naab_extension_loaded_tri('pdo_pgsql'), 'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('pdo_pgsql')) : null],
         'sqlite3' => [
-            'loaded'  => naab_extension_loaded('sqlite3'),
+            'loaded'  => naab_extension_loaded_tri('sqlite3'),
             'version' => (class_exists('SQLite3') && method_exists('SQLite3', 'version')) ? (($sv = @SQLite3::version()) && isset($sv['versionString']) ? naab_safe_version($sv['versionString']) : null) : null,
         ],
-        'pdo_sqlite' => ['loaded' => naab_extension_loaded('pdo_sqlite'), 'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('pdo_sqlite')) : null],
+        'pdo_sqlite' => ['loaded' => naab_extension_loaded_tri('pdo_sqlite'), 'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('pdo_sqlite')) : null],
         'sqlsrv' => [
-            'loaded'  => naab_extension_loaded('sqlsrv'),
+            'loaded'  => naab_extension_loaded_tri('sqlsrv'),
             'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('sqlsrv')) : null,
         ],
-        'pdo_sqlsrv' => ['loaded' => naab_extension_loaded('pdo_sqlsrv'), 'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('pdo_sqlsrv')) : null],
+        'pdo_sqlsrv' => ['loaded' => naab_extension_loaded_tri('pdo_sqlsrv'), 'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('pdo_sqlsrv')) : null],
         'oci8' => [
-            'loaded'  => naab_extension_loaded('oci8'),
+            'loaded'  => naab_extension_loaded_tri('oci8'),
             'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('oci8')) : null,
         ],
         'mongodb' => [
-            'loaded'  => naab_extension_loaded('mongodb'),
+            'loaded'  => naab_extension_loaded_tri('mongodb'),
             'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('mongodb')) : null,
         ],
-        'interbase' => ['loaded' => naab_extension_loaded('interbase'), 'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('interbase')) : null],
-        'pdo_firebird' => ['loaded' => naab_extension_loaded('pdo_firebird'), 'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('pdo_firebird')) : null],
+        'interbase' => ['loaded' => naab_extension_loaded_tri('interbase'), 'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('interbase')) : null],
+        'pdo_firebird' => ['loaded' => naab_extension_loaded_tri('pdo_firebird'), 'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('pdo_firebird')) : null],
         'odbc' => [
-            'loaded'  => naab_extension_loaded('odbc'),
+            'loaded'  => naab_extension_loaded_tri('odbc'),
             'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('odbc')) : null,
         ],
-        'pdo_odbc' => ['loaded' => naab_extension_loaded('pdo_odbc'), 'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('pdo_odbc')) : null],
+        'pdo_odbc' => ['loaded' => naab_extension_loaded_tri('pdo_odbc'), 'version' => function_exists('phpversion') ? naab_safe_version(@phpversion('pdo_odbc')) : null],
     ];
 
     // Link each driver to the PDO driver list where PDO has an equivalent.
@@ -485,6 +537,15 @@ function naab_collect_database()
         $entry['pdo_driver'] = null;
         if (isset($pdoMap[$key])) {
             $entry['pdo_driver'] = in_array($pdoMap[$key], $db['pdo_list'], true) ? $pdoMap[$key] : null;
+        }
+        // Positive evidence is definite even when extension_loaded() is
+        // disabled: a listed PDO driver or a client version proves loaded.
+        if ($entry['loaded'] === null && ($entry['pdo_driver'] !== null
+            || (isset($entry['version']) && $entry['version'] !== null))) {
+            $entry['loaded'] = true;
+        } elseif ($entry['loaded'] === null && function_exists('phpversion')
+            && !in_array($key, ['mysqli', 'sqlite3'], true) && @phpversion($key) === false) {
+            $entry['loaded'] = false; // phpversion() false is definite absence
         }
     }
     unset($entry);
@@ -502,6 +563,18 @@ function naab_software_definitions()
             'paths' => ['/usr/bin/php', '/usr/local/bin/php', '/usr/local/php/bin/php', '/usr/bin/php8.5', '/usr/bin/php8.4', '/usr/bin/php8.3', '/usr/bin/php8.2', '/usr/bin/php8.1', '/usr/bin/php8.0', '/usr/bin/php7.4', 'C:\\php\\php.exe', 'C:\\xampp\\php\\php.exe'],
             'args'  => ['-v'],
         ],
+        'php_fpm' => ['paths' => ['/usr/sbin/php-fpm', '/usr/local/sbin/php-fpm', '/usr/sbin/php-fpm8.5', '/usr/sbin/php-fpm8.4', '/usr/sbin/php-fpm8.3', '/usr/sbin/php-fpm8.2', '/usr/sbin/php-fpm8.1', '/usr/sbin/php-fpm8.0', '/usr/sbin/php-fpm7.4'], 'args' => ['-v']],
+        'nginx'   => ['paths' => ['/usr/sbin/nginx', '/usr/bin/nginx'], 'args' => ['-v']],
+        'apache'  => ['paths' => ['/usr/sbin/apache2', '/usr/sbin/httpd', '/usr/bin/httpd'], 'args' => ['-v']],
+        'litespeed' => ['paths' => ['/usr/local/lsws/bin/lshttpd', '/usr/local/lsws/bin/openlitespeed'], 'args' => ['-v']],
+        // Debian/Ubuntu's php*-fpm packages ship only the versioned binary
+        // (e.g. /usr/sbin/php-fpm8.3); without these the inventory would
+        // report php-fpm missing while it is serving the request.
+        'mysql'   => ['paths' => ['/usr/bin/mysql', '/usr/local/bin/mysql'], 'args' => ['--version']],
+        'psql'    => ['paths' => ['/usr/bin/psql', '/usr/local/bin/psql'], 'args' => ['--version']],
+        'sqlite3' => ['paths' => ['/usr/bin/sqlite3', '/usr/local/bin/sqlite3'], 'args' => ['--version']],
+        'redis'   => ['paths' => ['/usr/bin/redis-server', '/usr/local/bin/redis-server'], 'args' => ['--version']],
+        'memcached' => ['paths' => ['/usr/bin/memcached', '/usr/local/bin/memcached'], 'args' => ['--version']],
         'python3' => ['paths' => ['/usr/bin/python3', '/usr/local/bin/python3', 'C:\\Python311\\python.exe'], 'args' => ['--version']],
         'python'  => ['paths' => ['/usr/bin/python', '/usr/local/bin/python'], 'args' => ['--version']],
         'node'    => ['paths' => ['/usr/bin/node', '/usr/local/bin/node', 'C:\\Program Files\\nodejs\\node.exe'], 'args' => ['--version']],
@@ -532,20 +605,9 @@ function naab_software_definitions()
         'yum'     => ['paths' => ['/usr/bin/yum'], 'args' => ['--version']],
         'apk'     => ['paths' => ['/sbin/apk', '/usr/sbin/apk'], 'args' => ['--version']],
         'pacman'  => ['paths' => ['/usr/bin/pacman'], 'args' => ['--version']],
-        'mysql'   => ['paths' => ['/usr/bin/mysql', '/usr/local/bin/mysql'], 'args' => ['--version']],
-        'psql'    => ['paths' => ['/usr/bin/psql', '/usr/local/bin/psql'], 'args' => ['--version']],
-        'redis'   => ['paths' => ['/usr/bin/redis-server', '/usr/local/bin/redis-server'], 'args' => ['--version']],
-        'memcached' => ['paths' => ['/usr/bin/memcached', '/usr/local/bin/memcached'], 'args' => ['--version']],
-        'sqlite3' => ['paths' => ['/usr/bin/sqlite3', '/usr/local/bin/sqlite3'], 'args' => ['--version']],
-        'nginx'   => ['paths' => ['/usr/sbin/nginx', '/usr/bin/nginx'], 'args' => ['-v']],
-        'apache'  => ['paths' => ['/usr/sbin/apache2', '/usr/sbin/httpd', '/usr/bin/httpd'], 'args' => ['-v']],
-        'litespeed' => ['paths' => ['/usr/local/lsws/bin/lshttpd', '/usr/local/lsws/bin/openlitespeed'], 'args' => ['-v']],
-        // Debian/Ubuntu's php*-fpm packages ship only the versioned binary
-        // (e.g. /usr/sbin/php-fpm8.3); without these the inventory would
-        // report php-fpm missing while it is serving the request.
-        'php_fpm' => ['paths' => ['/usr/sbin/php-fpm', '/usr/local/sbin/php-fpm', '/usr/sbin/php-fpm8.5', '/usr/sbin/php-fpm8.4', '/usr/sbin/php-fpm8.3', '/usr/sbin/php-fpm8.2', '/usr/sbin/php-fpm8.1', '/usr/sbin/php-fpm8.0', '/usr/sbin/php-fpm7.4'], 'args' => ['-v']],
     ];
 }
+
 
 /** Parse Chrony's tracking output into a synchronization decision. */
 function naab_parse_chrony_tracking($output)
@@ -553,8 +615,9 @@ function naab_parse_chrony_tracking($output)
     if (!is_string($output) || trim($output) === '') {
         return null;
     }
-    if (preg_match('/Leap status\s*:\s*(Normal|Not synchronised)/i', $output, $m)) {
-        return strtolower($m[1]) === 'normal';
+    if (preg_match('/Leap status\s*:\s*(Normal|Insert second|Delete second|Not synchronised)/i', $output, $m)) {
+        // Insert/Delete second are synchronized states (leap second pending).
+        return strtolower($m[1]) !== 'not synchronised';
     }
     return null;
 }
@@ -662,7 +725,20 @@ function naab_collect_software()
 {
     $disabled = (string) naab_safe_ini_get('disable_functions');
     $disabledList = array_filter(array_map('trim', explode(',', strtolower($disabled))));
-    $procAvailable = function_exists('proc_open') && !in_array('proc_open', $disabledList, true);
+    // Probe capability requires the full function set naab_run_command()
+    // needs, not proc_open alone.
+    $requiredProbeFns = ['proc_open', 'proc_close', 'proc_terminate', 'proc_get_status',
+        'usleep', 'fread', 'fclose', 'feof', 'stream_set_blocking'];
+    if (DIRECTORY_SEPARATOR !== '\\') {
+        $requiredProbeFns[] = 'stream_select';
+    }
+    $procAvailable = true;
+    foreach ($requiredProbeFns as $requiredFn) {
+        if (!function_exists($requiredFn) || in_array($requiredFn, $disabledList, true)) {
+            $procAvailable = false;
+            break;
+        }
+    }
     $software = [
         'items' => [],
         'probes_enabled' => (bool) naab_config('command_probes', false),
@@ -670,19 +746,31 @@ function naab_collect_software()
         // A function in disable_functions also makes function_exists()
         // return false, so membership in the parsed list must be tested
         // before concluding proc_open is unavailable in this build.
-        'probe_reason' => $procAvailable ? 'available' : (in_array('proc_open', $disabledList, true) ? 'proc_open_disabled' : 'proc_open_unavailable'),
+        'probe_reason' => $procAvailable ? 'available' : (in_array('proc_open', $disabledList, true) ? 'proc_open_disabled' : 'probe_functions_unavailable'),
         'disabled_functions' => $disabled !== '' ? $disabled : null,
     ];
 
     foreach (naab_software_definitions() as $key => $def) {
         $found = null;
+        $existenceUnknown = false;
         foreach ($def['paths'] as $candidate) {
             // Presence alone is not executability (Windows extension checks
             // are not meaningful, so only POSIX requires is_executable()).
-            if (naab_fs_is_file($candidate)
-                && (DIRECTORY_SEPARATOR === '\\' || !function_exists('is_executable') || naab_fs_is_executable($candidate))) {
-                $found = $candidate;
-                break;
+            // A disabled predicate makes absence unprovable (unknown), while
+            // a found executable remains definite positive evidence.
+            $isFile = naab_fs_is_file_tri($candidate);
+            if ($isFile === null) {
+                $existenceUnknown = true;
+                continue;
+            }
+            if ($isFile) {
+                $isExec = DIRECTORY_SEPARATOR === '\\' ? true : naab_fs_is_executable_tri($candidate);
+                // Keep candidate when executability is true or unobservable
+                // (null, e.g. is_executable disabled); only definite false skips.
+                if ($isExec !== false) {
+                    $found = $candidate;
+                    break;
+                }
             }
         }
         $version = null;
@@ -698,21 +786,24 @@ function naab_collect_software()
                 $probe['reason'] = $result['reason'];
                 $probe['exit'] = $result['exit'];
                 $probe['timed_out'] = $result['reason'] === 'timeout';
-                if ($result['ok']) {
+                // Many tools print their banner then exit non-zero for a
+                // version flag: parse the banner anyway, keeping the
+                // exit/timeout reason visible instead of discarding it.
+                if ($result['ok'] || trim((string) $result['stdout']) !== '' || trim((string) $result['stderr']) !== '') {
                     $parsed = naab_parse_software_output($key, $result['stdout'], $result['stderr']);
                     $probe['banner'] = $parsed['banner'];
                     $version = $parsed['version'];
                     if ($version !== null) {
                         $versionSource = 'command';
-                    } elseif ($parsed['utility_version'] !== null) {
+                    } elseif ($result['ok'] && $parsed['utility_version'] !== null) {
                         $probe['reason'] = 'version_not_identified';
-                    } else {
+                    } elseif ($result['ok']) {
                         $probe['reason'] = 'version_not_parsed';
                     }
                 }
             }
         } elseif ($found === null) {
-            $probe['reason'] = 'not_found';
+            $probe['reason'] = $existenceUnknown ? 'restricted' : 'not_found';
         } else {
             $probe['reason'] = 'probes_disabled';
         }
@@ -726,6 +817,7 @@ function naab_collect_software()
             'probe'          => $probe,
             'metadata_only'  => false,
             'request_metadata' => null,
+            'existence_unknown' => $found === null && $existenceUnknown,
         ];
     }
 
@@ -781,7 +873,11 @@ function naab_collect_cache()
 {
     $cache = [
         'opcache' => null,
-        'opcache_loaded' => naab_extension_loaded('Zend OPcache'),
+        // Loaded is definite when a status function exists or the
+        // extension check says so; null when extension_loaded() is
+        // disabled and no function proves it.
+        'opcache_loaded' => function_exists('opcache_get_status') ? true
+            : naab_extension_loaded_tri('Zend OPcache'),
         'apcu' => null,
         'realpath' => null,
         'source' => [],
@@ -790,18 +886,27 @@ function naab_collect_cache()
     $opcacheIniEnabled = PHP_SAPI === 'cli'
         ? naab_ini_bool(naab_safe_ini_get('opcache.enable_cli'))
         : naab_ini_bool(naab_safe_ini_get('opcache.enable'));
+    if (!function_exists('ini_get')) {
+        $opcacheIniEnabled = null;
+    }
 
     if (function_exists('opcache_get_status')) {
         $status = @opcache_get_status(false);
         if (is_array($status)) {
+            $cache['opcache_loaded'] = true;
             $conf = function_exists('opcache_get_configuration') ? @opcache_get_configuration() : null;
             $cache['source'][] = 'opcache_get_status(false)';
+            $hits = isset($status['opcache_statistics']['hits']) ? (int) $status['opcache_statistics']['hits'] : null;
+            $misses = isset($status['opcache_statistics']['misses']) ? (int) $status['opcache_statistics']['misses'] : null;
             $cache['opcache'] = [
                 'enabled'        => !empty($status['opcache_enabled']),
                 'restricted'     => false,
-                'hit_rate'       => isset($status['opcache_statistics']['opcache_hit_rate']) ? round((float) $status['opcache_statistics']['opcache_hit_rate'], 1) : null,
-                'hits'           => isset($status['opcache_statistics']['hits']) ? (int) $status['opcache_statistics']['hits'] : null,
-                'misses'         => isset($status['opcache_statistics']['misses']) ? (int) $status['opcache_statistics']['misses'] : null,
+                // Hit rate is n/a (null) before any lookup, never 0%/100%.
+                'hit_rate'       => ($hits !== null && $misses !== null && ($hits + $misses) > 0
+                    && isset($status['opcache_statistics']['opcache_hit_rate']))
+                    ? round((float) $status['opcache_statistics']['opcache_hit_rate'], 1) : null,
+                'hits'           => $hits,
+                'misses'         => $misses,
                 'scripts'        => isset($status['opcache_statistics']['num_cached_scripts']) ? (int) $status['opcache_statistics']['num_cached_scripts'] : null,
                 'used_memory'    => isset($status['memory_usage']['used_memory']) ? (int) $status['memory_usage']['used_memory'] : null,
                 'free_memory'    => isset($status['memory_usage']['free_memory']) ? (int) $status['memory_usage']['free_memory'] : null,
@@ -811,34 +916,71 @@ function naab_collect_cache()
                 'memory_consumption' => isset($conf['directives']['opcache.memory_consumption']) ? $conf['directives']['opcache.memory_consumption'] : null,
                 'jit'            => isset($status['jit']['enabled']) ? (bool) $status['jit']['enabled'] : null,
             ];
+        } elseif ($opcacheIniEnabled === false) {
+            // Status false + ini Off is a definite Off, not restricted.
+            $cache['opcache'] = ['enabled' => false, 'restricted' => false];
         } else {
-            $restricted = $opcacheIniEnabled === true;
-            $cache['opcache'] = ['enabled' => $restricted, 'restricted' => $restricted];
+            // Status unavailable (restricted API): enabled follows ini,
+            // unknown when ini itself is unobservable.
+            $cache['opcache'] = ['enabled' => $opcacheIniEnabled, 'restricted' => true];
         }
-    } elseif ($opcacheIniEnabled === true) {
-        $cache['opcache'] = ['enabled' => true, 'restricted' => true];
+    } elseif ($cache['opcache_loaded'] === true) {
+        $cache['opcache'] = ['enabled' => $opcacheIniEnabled, 'restricted' => true];
     }
 
+    // APCu: availability is the extension, not one function (apcu_cache_info
+    // may be disabled while APCu works). Enabled respects apc.enable_cli
+    // under CLI and apcu_enabled() when present; unknown when ini is
+    // unobservable and no function can answer.
+    $apcuLoaded = function_exists('apcu_cache_info') || function_exists('apcu_enabled')
+        ? true : naab_extension_loaded_tri('apcu');
+    $apcuVersion = function_exists('phpversion') ? naab_safe_version(@phpversion('apcu')) : null;
+    if ($apcuLoaded === null && $apcuVersion !== null) {
+        $apcuLoaded = true;
+    } elseif ($apcuLoaded === null && function_exists('phpversion') && @phpversion('apcu') === false) {
+        $apcuLoaded = false; // phpversion() false is definite absence
+    }
+    $apcuEnabled = null;
+    if (function_exists('apcu_enabled')) {
+        $apcuEnabled = (bool) @apcu_enabled();
+    } elseif (function_exists('ini_get')) {
+        $apcuEnabled = naab_ini_bool(naab_safe_ini_get('apc.enabled'));
+        if (PHP_SAPI === 'cli' && $apcuEnabled === true) {
+            $apcuEnabled = naab_ini_bool(naab_safe_ini_get('apc.enable_cli'));
+        }
+    }
+    if ($apcuLoaded === false) {
+        $apcuEnabled = false;
+    }
     $cache['apcu'] = [
-        'enabled'  => (bool) naab_ini_bool(naab_safe_ini_get('apc.enabled')),
-        'available' => function_exists('apcu_cache_info'),
-        'version'  => function_exists('phpversion') ? naab_safe_version(@phpversion('apcu')) : null,
+        'enabled'  => $apcuEnabled,
+        'available' => $apcuLoaded,
+        'version'  => $apcuVersion,
     ];
 
-    if (function_exists('realpath_cache_get') && function_exists('realpath_cache_size')) {
-        $entries = @realpath_cache_get();
-        // Enabled means a non-zero capacity: realpath_cache_size=0 disables
-        // the cache even though the functions still exist (and the *used*
-        // size reported by realpath_cache_size() is 0 for an empty cache).
-        $capacity = naab_parse_bytes(naab_safe_ini_get('realpath_cache_size'));
-        $cache['realpath'] = [
-            'enabled' => $capacity === null ? true : $capacity > 0,
-            'size'    => (int) @realpath_cache_size(),
-            'entries' => is_array($entries) ? count($entries) : null,
-        ];
-    } else {
-        $cache['realpath'] = ['enabled' => false];
+    // Realpath cache: capacity (ini) and used size are distinct facts.
+    // Enabled is unknown when capacity is unobservable; a disabled
+    // realpath_cache_* function does not prove the cache is Off when the
+    // configured capacity is non-zero.
+    $capacity = function_exists('ini_get')
+        ? naab_parse_bytes(naab_safe_ini_get('realpath_cache_size')) : null;
+    $used = null;
+    $entries = null;
+    if (function_exists('realpath_cache_size')) {
+        $usedRaw = @realpath_cache_size();
+        $used = is_numeric($usedRaw) ? (int) $usedRaw : null;
     }
+    if (function_exists('realpath_cache_get')) {
+        $entryList = @realpath_cache_get();
+        $entries = is_array($entryList) ? count($entryList) : null;
+    }
+    $cache['realpath'] = [
+        'enabled' => $capacity === null ? null : $capacity > 0,
+        'capacity' => $capacity,
+        'size'    => $used,
+        'entries' => $entries,
+        'restricted' => !function_exists('realpath_cache_size') || !function_exists('realpath_cache_get'),
+    ];
 
     return $cache;
 }
@@ -848,7 +990,9 @@ function naab_collect_security()
     list($processUser, $processEuid, $processUserSource) = naab_process_user();
     $s = [
         'selinux' => null,
+        'selinux_unknown' => false,
         'apparmor' => null,
+        'apparmor_unknown' => false,
         'process_label' => null,
         'shadow_readable' => null,
         'passwd_readable' => null,
@@ -862,23 +1006,33 @@ function naab_collect_security()
     ];
 
     $selinuxPath = '/sys/fs/selinux/enforce';
-    if (naab_fs_is_file($selinuxPath)) {
+    $selinuxFile = naab_fs_is_file_tri($selinuxPath);
+    if ($selinuxFile === true) {
         $value = naab_read_file($selinuxPath, 8);
         if ($value !== null) {
             $trimmed = trim($value);
             $s['selinux'] = $trimmed === '1' ? 'enforcing' : ($trimmed === '0' ? 'permissive' : 'present');
             $s['source'][] = $selinuxPath;
+        } else {
+            $s['selinux'] = 'present'; // marker exists, mode unreadable
         }
+    } elseif ($selinuxFile === null) {
+        $s['selinux_unknown'] = true;
     }
 
     $apparmorPath = '/sys/module/apparmor/parameters/enabled';
-    if (naab_fs_is_file($apparmorPath)) {
+    $apparmorFile = naab_fs_is_file_tri($apparmorPath);
+    if ($apparmorFile === true) {
         $value = naab_read_file($apparmorPath, 8);
         if ($value !== null) {
             $flag = strtoupper(trim($value));
             $s['apparmor'] = $flag === 'Y' ? 'enabled' : ($flag === 'N' ? 'disabled' : 'present');
             $s['source'][] = $apparmorPath;
+        } else {
+            $s['apparmor'] = 'present';
         }
+    } elseif ($apparmorFile === null) {
+        $s['apparmor_unknown'] = true;
     }
 
     $label = naab_read_file('/proc/self/attr/current', 512);
@@ -896,8 +1050,16 @@ function naab_collect_security()
     // both are simply absent, which must read Unknown, never a definite
     // "No" — let alone a Good for an unreadable shadow file.
     if (DIRECTORY_SEPARATOR !== '\\') {
-        $s['shadow_readable'] = naab_fs_is_file('/etc/shadow') ? naab_fs_is_readable('/etc/shadow') : null;
-        $s['passwd_readable'] = naab_fs_is_file('/etc/passwd') ? naab_fs_is_readable('/etc/passwd') : null;
+        // Tri-state: disabled is_file/is_readable yields null (unknown),
+        // never a definite readable/unreadable fact.
+        $shadowFile = naab_fs_is_file_tri('/etc/shadow');
+        $s['shadow_readable'] = $shadowFile === true ? naab_fs_is_readable_tri('/etc/shadow') : null;
+        $s['shadow_unknown'] = $shadowFile === null
+            || ($shadowFile === true && $s['shadow_readable'] === null);
+        $passwdFile = naab_fs_is_file_tri('/etc/passwd');
+        $s['passwd_readable'] = $passwdFile === true ? naab_fs_is_readable_tri('/etc/passwd') : null;
+        $s['passwd_unknown'] = $passwdFile === null
+            || ($passwdFile === true && $s['passwd_readable'] === null);
     }
 
     return $s;
@@ -925,14 +1087,14 @@ function naab_collect_permissions()
             $out[$key] = ['available' => false, 'effective_user' => $processUser];
             continue;
         }
-        $exists = naab_fs_file_exists($path);
+        $exists = naab_fs_file_exists_tri($path);
         list($owner, $group) = naab_file_owner_group($path);
-        $readable = naab_fs_is_readable($path);
-        $writable = naab_fs_is_writable($path);
-        $isDir = $exists ? naab_fs_is_dir($path) : null;
-        if (!$exists) {
-            // A configured path that does not exist has unknown access,
-            // not a definite "none".
+        $readable = naab_fs_is_readable_tri($path);
+        $writable = naab_fs_is_writable_tri($path);
+        $isDir = $exists === true ? naab_fs_is_dir_tri($path) : null;
+        if ($exists !== true || $readable === null || $writable === null) {
+            // A configured path that does not exist, or whose predicates
+            // are disabled, has unknown access, not a definite "none".
             $access = 'unknown';
         } elseif ($readable && $writable) {
             $access = 'read_write';
@@ -943,7 +1105,9 @@ function naab_collect_permissions()
         } else {
             $access = 'none';
         }
-        $sensitive = in_array($key, ['script', 'script_dir', 'doc_root'], true);
+        // ini_file is in the risk set too: a writable php.ini is code-exec
+        // adjacent (auto_prepend_file and friends).
+        $sensitive = in_array($key, ['script', 'script_dir', 'doc_root', 'ini_file'], true);
         $out[$key] = [
             'available' => true,
             'path'      => $path,
@@ -952,7 +1116,7 @@ function naab_collect_permissions()
             'type'      => $isDir === null ? null : ($isDir ? 'dir' : 'file'),
             'readable'  => $readable,
             'writable'  => $writable,
-            'executable' => naab_fs_is_executable($path),
+            'executable' => naab_fs_is_executable_tri($path),
             'owner'     => $owner,
             'group'     => $group,
             'mode'      => naab_file_mode($path),
@@ -961,7 +1125,7 @@ function naab_collect_permissions()
             'effective_user' => $processUser,
             'effective_access' => $access,
             'upload_configured' => $key === 'upload_tmp' ? $upload['explicit'] : null,
-            'risk'      => $sensitive && $writable,
+            'risk'      => $sensitive ? $writable : false,
         ];
     }
     return [
@@ -987,9 +1151,15 @@ function naab_collect_datetime()
     }
 
     $chronyBin = null;
+    $chronyExistenceUnknown = false;
     foreach (['/usr/bin/chronyc', '/usr/local/bin/chronyc', '/sbin/chronyc'] as $candidate) {
-        if (naab_fs_is_file($candidate)
-            && (DIRECTORY_SEPARATOR === '\\' || !function_exists('is_executable') || naab_fs_is_executable($candidate))) {
+        $candidateFile = naab_fs_is_file_tri($candidate);
+        if ($candidateFile === null) {
+            $chronyExistenceUnknown = true;
+            continue;
+        }
+        if ($candidateFile
+            && (DIRECTORY_SEPARATOR === '\\' || naab_fs_is_executable_tri($candidate) !== false)) {
             $chronyBin = $candidate;
             break;
         }
@@ -1011,9 +1181,9 @@ function naab_collect_datetime()
     // synchronization; its mere presence is the synchronized signal, the
     // content carries no '1'. Deriving "not synchronized" from empty
     // content inverts the verdict for the normal case.
-    $markerExists = naab_fs_is_file('/run/systemd/timesync/synchronized');
-    $timesyncdMarker = $markerExists ? naab_read_file('/run/systemd/timesync/synchronized', 8) : null;
-    $markerSynced = $markerExists ? true : null;
+    $markerExists = naab_fs_is_file_tri('/run/systemd/timesync/synchronized');
+    $timesyncdMarker = $markerExists === true ? naab_read_file('/run/systemd/timesync/synchronized', 8) : null;
+    $markerSynced = $markerExists === true ? true : null;
 
     $syncProvider = null;
     $syncValue = null;
@@ -1033,18 +1203,21 @@ function naab_collect_datetime()
         $syncReason = 'chrony_tracking_unreadable';
     } elseif ($chronyQueryFailed) {
         $syncReason = 'chrony_query_failed';
-    } elseif ($chronyBin !== null || naab_fs_is_file('/etc/chrony.conf') || naab_fs_is_file('/etc/chrony/chrony.conf')) {
+    } elseif ($chronyBin !== null || naab_fs_is_file_tri('/etc/chrony.conf') === true || naab_fs_is_file_tri('/etc/chrony/chrony.conf') === true) {
         $syncReason = 'chrony_state_not_queried';
     }
-
+    $chronyConfA = naab_fs_is_file_tri('/etc/chrony.conf');
+    $chronyConfB = naab_fs_is_file_tri('/etc/chrony/chrony.conf');
     $ntp = [
-        'timesyncd_conf' => naab_fs_is_file('/etc/systemd/timesyncd.conf'),
-        'chrony_conf'    => naab_fs_is_file('/etc/chrony.conf') || naab_fs_is_file('/etc/chrony/chrony.conf'),
+        'timesyncd_conf' => naab_fs_is_file_tri('/etc/systemd/timesyncd.conf'),
+        'chrony_conf'    => ($chronyConfA === true || $chronyConfB === true) ? true
+            : (($chronyConfA === null || $chronyConfB === null || $chronyExistenceUnknown) ? null : false),
+        'chrony_existence_unknown' => $chronyBin === null && $chronyExistenceUnknown,
         'chrony_binary'  => $chronyBin,
         'chrony_tracking' => $chronyTracking,
         'chrony_synced'  => $chronySynced,
         'chrony_query_failed' => $chronyQueryFailed,
-        'ntp_conf'       => naab_fs_is_file('/etc/ntp.conf'),
+        'ntp_conf'       => naab_fs_is_file_tri('/etc/ntp.conf'),
         'synchronized'   => $timesyncdMarker,
         'marker_synced'  => $markerSynced,
         'provider'       => $syncProvider,
@@ -1167,6 +1340,8 @@ function naab_collect_advanced()
 /** Collect everything once. Each collector runs in isolation. */
 function naab_collect_all()
 {
+    // Fresh probe budget per report (see naab_run_command).
+    naab_reset_probe_budget();
     $ctx = [
         'os'       => null,
         'hardware' => null,
@@ -1198,11 +1373,13 @@ function naab_collect_all()
         'extensions' => 'naab_collect_extensions',
         'php_config' => 'naab_collect_php_config',
         'database' => 'naab_collect_database',
+        // Datetime (chronyc probe) runs before the software inventory so
+        // dozens of version probes cannot starve it of probe budget.
+        'datetime' => 'naab_collect_datetime',
         'software' => 'naab_collect_software',
         'cache'    => 'naab_collect_cache',
         'security' => 'naab_collect_security',
         'permissions' => 'naab_collect_permissions',
-        'datetime' => 'naab_collect_datetime',
         'advanced' => 'naab_collect_advanced',
     ];
 

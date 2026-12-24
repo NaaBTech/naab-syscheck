@@ -17,3 +17,14 @@ updates:
       codeql-actions:
         patterns:
           - "github/codeql-action*"
+    # Highest-trust actions (they run with write-capable tokens in the
+    # auto-merge/scorecard paths): major updates are never opened by
+    # Dependabot, so they cannot be auto-merged. Bump them manually after
+    # reviewing the upstream release; minor/patch updates still flow.
+    ignore:
+      - dependency-name: "actions/checkout"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "shivammathur/setup-php"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "ossf/scorecard-action"
+        update-types: ["version-update:semver-major"]

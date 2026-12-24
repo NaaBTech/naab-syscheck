@@ -27,6 +27,7 @@ $ids = [];
 $statusById = [];
 $duplicates = [];
 $referenceErrors = [];
+$availabilityErrors = [];
 $legacyRows = 0;
 foreach ($report['sections'] as $section) {
     $items = 0;
@@ -75,6 +76,17 @@ foreach ($report['sections'] as $section) {
 foreach ($report['sections'] as $section) {
     foreach ($section['groups'] as $group) {
         foreach (isset($group['items']) ? $group['items'] : [] as $item) {
+            // available (bool) must agree with availability (classification):
+            // true exactly for available/detected/installed/name_only with
+            // a non-null value; restricted/not_configured/etc. are false.
+            $availability = isset($item['availability']) ? $item['availability'] : null;
+            $expectedAvailable = in_array($availability, ['available', 'detected', 'installed', 'name_only'], true)
+                && isset($item['value']) && $item['value'] !== null;
+            if (!isset($item['available']) || (bool) $item['available'] !== $expectedAvailable) {
+                $availabilityErrors[] = (isset($item['id']) ? $item['id'] : '?')
+                    . ' available=' . var_export(isset($item['available']) ? $item['available'] : null, true)
+                    . ' availability=' . var_export($availability, true);
+            }
             if (!empty($item['reference'])) {
                 if (!isset($statusById[$item['reference']])) {
                     $referenceErrors[] = $item['id'] . ' -> missing ' . $item['reference'];
@@ -112,6 +124,7 @@ echo 'invariant=' . ($invariant ? 'yes' : 'NO')
     . ' schema=' . (isset($report['schema']) ? $report['schema'] : 'missing')
     . ' duplicates=' . ($duplicates ? implode(',', array_unique($duplicates)) : 'none')
     . ' reference_errors=' . ($referenceErrors ? implode('; ', $referenceErrors) : 'none')
+    . ' availability_errors=' . ($availabilityErrors ? implode('; ', $availabilityErrors) : 'none')
     . ' legacy_rows=' . $legacyRows
     . ' empty_sections=' . ($empty ? implode(',', $empty) : 'none') . "\n";
 
@@ -153,4 +166,4 @@ if (isset($report['privacy'])) {
     echo 'privacy=' . json_encode($report['privacy'], JSON_UNESCAPED_SLASHES) . "\n";
 }
 
-exit(($invariant && $matches && !$empty && $schemaOk && !$duplicates && !$referenceErrors && $legacyRows === 0) ? 0 : 1);
+exit(($invariant && $matches && !$empty && $schemaOk && !$duplicates && !$referenceErrors && !$availabilityErrors && $legacyRows === 0) ? 0 : 1);
