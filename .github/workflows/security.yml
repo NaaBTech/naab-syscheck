@@ -18,10 +18,10 @@ concurrency:
 
 jobs:
   secrets:
-    uses: NaaBTech/.github/.github/workflows/reusable-gitleaks.yml@2381438b07529a8c68bff8e1c5f89acc551a493b  # main
+    uses: NaaBTech/.github/.github/workflows/reusable-gitleaks.yml@dbc9c068488c50079d8dc0efec554217cfbad2c3  # main
 
   vulnerabilities:
-    uses: NaaBTech/.github/.github/workflows/reusable-trivy.yml@2381438b07529a8c68bff8e1c5f89acc551a493b  # main
+    uses: NaaBTech/.github/.github/workflows/reusable-trivy.yml@dbc9c068488c50079d8dc0efec554217cfbad2c3  # main
 
   workflow_lint:
-    uses: NaaBTech/.github/.github/workflows/reusable-actionlint.yml@2381438b07529a8c68bff8e1c5f89acc551a493b  # main
+    uses: NaaBTech/.github/.github/workflows/reusable-actionlint.yml@dbc9c068488c50079d8dc0efec554217cfbad2c3  # main

@@ -1222,7 +1222,7 @@ t_same('python same binary references python3', 'sw.python3',
 $swItems['php_cli'] = $swEntry('/usr/bin/php7.4', '7.4.33');
 $swSec3 = naab_build_software(['software' => ['items' => $swItems, 'probes_enabled' => true,
     'probe_available' => true, 'probe_reason' => 'available'],
-    'php' => ['version' => PHP_VERSION]]);
+    'php' => ['version' => '8.3.0']]);
 $phpCliOld = find_item(['sections' => [$swSec3]], 'sw.php_cli');
 t_true('php_cli differing EOL version stays counted warning',
     empty($phpCliOld['reference']) && $phpCliOld['counted'] && $phpCliOld['status'] === 'warning');
