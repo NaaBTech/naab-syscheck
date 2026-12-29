@@ -7,11 +7,16 @@ naab-syscheck.php.tmp-*
 .tmp-http-*.php
 results.sarif
 dist/
+*-manual-apply-*.zip
+node_modules/
+.venv/
 
 # Secrets must never be committed (gitleaks also scans for them).
 .env
 .env.*
 !.env.example
+*.pem
+*.key
 
 # OS & editor files
 .DS_Store

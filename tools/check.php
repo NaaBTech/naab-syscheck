@@ -180,6 +180,106 @@ foreach (array_merge(['dashboard' => $html, 'print' => $printHtml], $pages) as $
     }
 }
 
+// Org consistency (NaaBTech standard, 2026-12-28): the README brand header,
+// license footer, changelog, hygiene files and pinned workflow actions must
+// keep the agreed form; the old plain-H1 header must fail here.
+$repoRoot = dirname(__DIR__);
+$readme = @file_get_contents($repoRoot . '/README.md');
+if ($readme === false) {
+    $errors[] = 'README.md unreadable';
+} else {
+    $brandHeader = "<p align=\"center\">\n  <picture>\n"
+        . "    <source media=\"(prefers-color-scheme: dark)\" srcset=\"assets/brand/naab-syscheck-logo-dark.svg\">\n"
+        . "    <img src=\"assets/brand/naab-syscheck-logo-light.svg\" alt=\"NaaB SysCheck\" width=\"520\">\n"
+        . "  </picture>\n</p>\n";
+    if (strpos($readme, $brandHeader) !== 0) {
+        $errors[] = 'README must start with the centered brand-kit logo header (width 520)';
+    }
+    if (preg_match('/^# NaaB SysCheck\s*$/m', $readme)) {
+        $errors[] = 'README must not duplicate the logo with a plain H1 title';
+    }
+    if (strpos($readme, '[AGPL-3.0-or-later](LICENSE). Part of [NaaB Tech](https://github.com/NaaBTech).') === false) {
+        $errors[] = 'README license footer (AGPL-3.0-or-later, Part of NaaB Tech) missing';
+    }
+    // Release size/hash claims must be present and match the built artifact byte for byte.
+    $artifact = $repoRoot . '/naab-syscheck.php';
+    if (!is_file($artifact)) {
+        $errors[] = 'naab-syscheck.php missing';
+    } else {
+        $artifactSize = filesize($artifact);
+        $artifactHash = hash_file('sha256', $artifact);
+        if (!preg_match('/Release size: \*\*([0-9,]+) bytes\*\*/', $readme, $m)) {
+            $errors[] = 'README release size line missing';
+        } elseif ((int) str_replace(',', '', $m[1]) !== $artifactSize) {
+            $errors[] = 'README release size does not match naab-syscheck.php';
+        }
+        if (!preg_match('/SHA-256: \*\*`([0-9a-f]{64})`\*\*/', $readme, $m)) {
+            $errors[] = 'README SHA-256 line missing';
+        } elseif ($m[1] !== $artifactHash) {
+            $errors[] = 'README SHA-256 does not match naab-syscheck.php';
+        }
+        // dist/ is gitignored, so it is absent in CI; when present locally it
+        // must not be a stale copy of an older build.
+        if (is_file($repoRoot . '/dist/naab-syscheck.php')
+            && hash_file('sha256', $repoRoot . '/dist/naab-syscheck.php') !== $artifactHash) {
+            $errors[] = 'dist/naab-syscheck.php is stale (differs from naab-syscheck.php)';
+        }
+        if (is_file($repoRoot . '/dist/SHA256SUMS.txt')) {
+            $sums = trim((string) file_get_contents($repoRoot . '/dist/SHA256SUMS.txt'));
+            if ($sums !== $artifactHash . '  naab-syscheck.php') {
+                $errors[] = 'dist/SHA256SUMS.txt does not match naab-syscheck.php';
+            }
+        }
+    }
+}
+foreach (['light', 'dark'] as $variant) {
+    $svgPath = $repoRoot . '/assets/brand/naab-syscheck-logo-' . $variant . '.svg';
+    $svg = @file_get_contents($svgPath);
+    if ($svg === false || strpos($svg, '<svg') === false) {
+        $errors[] = "Brand logo assets/brand/naab-syscheck-logo-$variant.svg missing";
+    } elseif (preg_match('/<script|<image|<foreignObject|\bon[a-z]+\s*=|(?:href|src)\s*=\s*["\']https?:/i', $svg)) {
+        $errors[] = "Brand logo $variant must be self-contained (no script/foreignObject/event handlers/external refs)";
+    }
+}
+$changelog = @file_get_contents($repoRoot . '/CHANGELOG.md');
+if ($changelog === false || strpos($changelog, '## [Unreleased]') === false
+    || strpos($changelog, 'Keep a Changelog') === false) {
+    $errors[] = 'CHANGELOG.md must follow Keep a Changelog with an Unreleased section';
+}
+$hygiene = [
+    '.editorconfig' => ['charset = utf-8', 'end_of_line = lf', 'insert_final_newline = true'],
+    '.gitattributes' => ['* text=auto eol=lf', '*.zip binary', '*.svg text eol=lf'],
+    '.gitignore' => ['.env', '!.env.example', '*-manual-apply-*.zip', 'node_modules/', '.venv/'],
+];
+foreach ($hygiene as $file => $needles) {
+    $content = @file_get_contents($repoRoot . '/' . $file);
+    foreach ($needles as $needle) {
+        if ($content === false || strpos($content, $needle) === false) {
+            $errors[] = "$file must contain: $needle";
+        }
+    }
+}
+foreach (glob($repoRoot . '/.github/workflows/*.yml') ?: [] as $workflow) {
+    $yaml = (string) file_get_contents($workflow);
+    $yamlCode = (string) preg_replace('/^\s*#.*$/m', '', $yaml);
+    $name = basename($workflow);
+    if (preg_match('/^\s*secrets:\s*inherit\b/m', $yamlCode)) {
+        $errors[] = "$name must not use secrets: inherit";
+    }
+    if (preg_match_all('/^\s*(?:-\s*)?uses:\s*(\S+)/m', $yamlCode, $uses)) {
+        foreach ($uses[1] as $use) {
+            $ref = trim($use, "\"'");
+            if (!preg_match('/@[0-9a-f]{40}$/', $ref)) {
+                $errors[] = "$name action not pinned to a full SHA: $ref";
+            }
+        }
+    }
+    if (strpos($yamlCode, 'pull_request_target') !== false
+        && preg_match('/ref:\s*\$\{\{\s*github\.event\.pull_request\.head/', $yamlCode)) {
+        $errors[] = "$name must not check out the PR head under pull_request_target";
+    }
+}
+
 $missing = [];
 foreach (array_keys($required) as $key) {
     if (!isset($dict[$key]) || !is_string($dict[$key])) {

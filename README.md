@@ -1,4 +1,9 @@
-# NaaB SysCheck
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/naab-syscheck-logo-dark.svg">
+    <img src="assets/brand/naab-syscheck-logo-light.svg" alt="NaaB SysCheck" width="520">
+  </picture>
+</p>
 
 [![CI](https://github.com/NaaBTech/naab-syscheck/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/NaaBTech/naab-syscheck/actions/workflows/ci.yml)
 [![Security](https://github.com/NaaBTech/naab-syscheck/actions/workflows/security.yml/badge.svg?branch=main)](https://github.com/NaaBTech/naab-syscheck/actions/workflows/security.yml)
@@ -627,3 +632,9 @@ This repository inherits organization-wide community health defaults from [NaaBT
 - [Contributing Guidelines](https://github.com/NaaBTech/.github/blob/main/CONTRIBUTING.md)
 - [Security Policy](https://github.com/NaaBTech/.github/blob/main/SECURITY.md)
 - [Support](https://github.com/NaaBTech/.github/blob/main/SUPPORT.md)
+
+---
+
+## License
+
+[AGPL-3.0-or-later](LICENSE). Part of [NaaB Tech](https://github.com/NaaBTech).
