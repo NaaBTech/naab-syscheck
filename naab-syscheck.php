@@ -1,7 +1,7 @@
 <?php
 /**
  * ============================================================================
- *  NaaB SysCheck v1.2.2
+ *  NaaB SysCheck v1.2.3
  *  Professional Server & Hosting Environment Diagnostics
  * ============================================================================
  *
@@ -44,6 +44,8 @@
  *  CLI (local maintenance only)
  *  ---------------------------------------------------------------------------
  *  php naab-syscheck.php --report    Print a diagnostic JSON report
+ *  php naab-syscheck.php --report-shareable  Redacted shareable JSON report
+ *  php naab-syscheck.php --diff OLD.json NEW.json  Compare two reports
  *  php naab-syscheck.php --storage   Show the private data directory and status
  *
  *  ---------------------------------------------------------------------------
@@ -99,7 +101,7 @@ $NAAB_SYSCHECK_CONFIG = [
  * ==========================================================================*/
 
 if (!defined('NAAB_SYSCHECK_VERSION')) {
-    define('NAAB_SYSCHECK_VERSION', '1.2.2');
+    define('NAAB_SYSCHECK_VERSION', '1.2.3');
 }
 
 /** Diagnostic states. */
@@ -5621,6 +5623,7 @@ function naab_dictionary()
         'ui.search_placeholder' => 'Search diagnostic rows…',
         'ui.refresh' => 'Refresh system information',
         'ui.export_json' => 'Export JSON',
+        'ui.export_shareable' => 'Export shareable JSON (redacted)',
         'ui.print' => 'Print report',
         'ui.copy_report' => 'Copy visible report',
         'ui.copy' => 'Copy',
@@ -8354,6 +8357,184 @@ function naab_build_report()
         ],
     ];
     return $report;
+}
+
+/**
+ * Shareable copy of a report: same checks, statuses and summary, with
+ * identifying values removed so the JSON can be attached to a support
+ * ticket or shared with a host. This is stronger than the default
+ * export: hostname and server/client IPs are always removed and
+ * filesystem paths are masked even when the administrator enabled
+ * show_sensitive_paths. Pure function — the input report is untouched
+ * and nothing is stored.
+ */
+function naab_redact_report_for_sharing(array $report)
+{
+    $hostname = isset($report['environment']['hostname']) && is_string($report['environment']['hostname'])
+        ? $report['environment']['hostname'] : null;
+    $scrub = function ($value) use (&$scrub, $hostname) {
+        if (is_array($value)) {
+            $out = [];
+            foreach ($value as $k => $v) {
+                $out[$k] = $scrub($v);
+            }
+            return $out;
+        }
+        if (!is_string($value) || $value === '') {
+            return $value;
+        }
+        $text = $value;
+        if ($hostname !== null && strlen($hostname) >= 3) {
+            $text = str_ireplace($hostname, '<hostname>', $text);
+        }
+        // IPv4 / IPv6 literals (a four-part version string in a value is
+        // also masked: in a shareable report privacy beats precision).
+        $text = (string) preg_replace('/\b(?:\d{1,3}\.){3}\d{1,3}\b/', '<ip>', $text);
+        $text = (string) preg_replace('/\b[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4})*::[0-9a-fA-F:]+\b/', '<ip>', $text);
+        $text = (string) preg_replace('/(?<![0-9a-fA-F:])::[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4})*\b/', '<ip>', $text);
+        $text = (string) preg_replace('/\b(?=[0-9a-fA-F:]*[a-fA-F])(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}\b/', '<ip>', $text);
+        // Identifying filesystem paths; generic system paths such as
+        // /etc/php or /usr/bin are not identifying and stay readable.
+        $text = (string) preg_replace('#(?<![\w.-])/(?:home|Users|var/www|srv|root)/[^\s\'",;]+#', '<path>', $text);
+        $text = (string) preg_replace('#\b[A-Za-z]:[\\\\/][^\s\'",;]+#', '<path>', $text);
+        return $text;
+    };
+    $identityIds = [
+        'overview.hostname' => true, 'os.hostname' => true,
+        'net.hostname' => true, 'net.server_ip' => true,
+        'net.client_ip' => true, 'net.server_name' => true,
+        'net.request_host' => true, 'net.dns_resolvers' => true,
+        'php.current_user' => true, 'php.process_user' => true,
+        'sec.php_user' => true, 'perm.process_user' => true,
+    ];
+    if (isset($report['environment']) && is_array($report['environment'])) {
+        $report['environment']['hostname'] = null;
+    }
+    if (isset($report['sections']) && is_array($report['sections'])) {
+        foreach ($report['sections'] as &$section) {
+            if (!is_array($section)) {
+                continue;
+            }
+            if (isset($section['metrics']) && is_array($section['metrics'])) {
+                foreach ($section['metrics'] as &$metric) {
+                    if (!is_array($metric)) {
+                        continue;
+                    }
+                    $derived = isset($metric['derived_from']) ? (string) $metric['derived_from'] : '';
+                    $label = isset($metric['label']) ? (string) $metric['label'] : '';
+                    if (($derived !== '' && isset($identityIds[$derived])) || ($label !== '' && isset($identityIds[$label]))) {
+                        $metric['value'] = '••• (redacted)';
+                    } elseif (array_key_exists('value', $metric)) {
+                        $metric['value'] = $scrub($metric['value']);
+                    }
+                }
+                unset($metric);
+            }
+            if (isset($section['notes']) && is_array($section['notes'])) {
+                $section['notes'] = $scrub($section['notes']);
+            }
+            if (!isset($section['groups']) || !is_array($section['groups'])) {
+                continue;
+            }
+            foreach ($section['groups'] as &$group) {
+                if (!isset($group['items']) || !is_array($group['items'])) {
+                    continue;
+                }
+                foreach ($group['items'] as &$item) {
+                    if (!is_array($item)) {
+                        continue;
+                    }
+                    if (isset($item['id']) && isset($identityIds[(string) $item['id']])) {
+                        $item['value'] = '••• (redacted)';
+                        $item['raw'] = null;
+                        $item['details'] = [];
+                        $item['cells'] = null;
+                        if (array_key_exists('search', $item)) {
+                            $item['search'] = null;
+                        }
+                        continue;
+                    }
+                    foreach (['value', 'details', 'cells', 'raw', 'search', 'source', 'desc', 'rec'] as $field) {
+                        if (array_key_exists($field, $item)) {
+                            $item[$field] = $scrub($item[$field]);
+                        }
+                    }
+                }
+                unset($item);
+            }
+            unset($group);
+        }
+        unset($section);
+    }
+    $privacy = isset($report['privacy']) && is_array($report['privacy']) ? $report['privacy'] : [];
+    $privacy['sensitive_paths_included'] = false;
+    $privacy['path_masking'] = 'enabled';
+    $privacy['shareable_redacted'] = true;
+    $privacy['hostname_included'] = false;
+    $privacy['ip_addresses_included'] = false;
+    $report['privacy'] = $privacy;
+    return $report;
+}
+
+/**
+ * Diff two exported reports (snapshot comparison without any stored
+ * history: the caller supplies both JSON files). Primary checks are
+ * compared by ID; values are stringified and capped. Pure function.
+ */
+function naab_diff_reports(array $before, array $after)
+{
+    $index = function (array $report) {
+        $items = [];
+        foreach ((array) (isset($report['sections']) ? $report['sections'] : []) as $section) {
+            foreach ((array) (isset($section['groups']) ? $section['groups'] : []) as $group) {
+                foreach ((array) (isset($group['items']) ? $group['items'] : []) as $item) {
+                    if (!is_array($item) || !isset($item['id']) || (string) $item['id'] === '') {
+                        continue;
+                    }
+                    if (array_key_exists('counted', $item) && !$item['counted']) {
+                        continue;
+                    }
+                    $id = (string) $item['id'];
+                    if (!isset($items[$id])) {
+                        $items[$id] = [
+                            'section' => isset($section['id']) ? (string) $section['id'] : null,
+                            'status' => isset($item['status']) ? (string) $item['status'] : null,
+                            'value' => isset($item['value']) && is_scalar($item['value'])
+                                ? substr((string) $item['value'], 0, 500) : null,
+                        ];
+                    }
+                }
+            }
+        }
+        return $items;
+    };
+    $a = $index($before);
+    $b = $index($after);
+    $changed = [];
+    foreach ($b as $id => $item) {
+        if (isset($a[$id]) && ($a[$id]['status'] !== $item['status'] || $a[$id]['value'] !== $item['value'])) {
+            $changed[] = [
+                'id' => $id, 'section' => $item['section'],
+                'from_status' => $a[$id]['status'], 'to_status' => $item['status'],
+                'from_value' => $a[$id]['value'], 'to_value' => $item['value'],
+            ];
+        }
+    }
+    $summaryDelta = [];
+    foreach (['good', 'warning', 'critical', 'unknown', 'info', 'total'] as $key) {
+        $from = isset($before['summary'][$key]) ? (int) $before['summary'][$key] : 0;
+        $to = isset($after['summary'][$key]) ? (int) $after['summary'][$key] : 0;
+        $summaryDelta[$key] = $to - $from;
+    }
+    return [
+        'schema' => 'naab-syscheck.diff/1',
+        'from_generated_iso' => isset($before['generated_iso']) ? $before['generated_iso'] : null,
+        'to_generated_iso' => isset($after['generated_iso']) ? $after['generated_iso'] : null,
+        'summary_delta' => $summaryDelta,
+        'changed' => $changed,
+        'added' => array_values(array_diff(array_keys($b), array_keys($a))),
+        'removed' => array_values(array_diff(array_keys($a), array_keys($b))),
+    ];
 }
 
 function naab_summarize_sections(array $sections)
@@ -11879,6 +12060,9 @@ function naab_render_actions($csrf)
     $html .= '<form class="inline" method="post" action="' . naab_e($self . '?action=export') . '">' . naab_hidden_fields($csrf, 'export');
     $html .= '<button class="btn" type="submit" title="' . naab_e(naab_label('ui.export_json')) . '" aria-label="' . naab_e(naab_label('ui.export_json')) . '">' . naab_icon('download') . '<span class="lbl">' . naab_e(naab_label('ui.export_json')) . '</span></button></form>';
 
+    $html .= '<form class="inline" method="post" action="' . naab_e($self . '?action=export_shareable') . '">' . naab_hidden_fields($csrf, 'export_shareable');
+    $html .= '<button class="btn" type="submit" title="' . naab_e(naab_label('ui.export_shareable')) . '" aria-label="' . naab_e(naab_label('ui.export_shareable')) . '">' . naab_icon('download') . '<span class="lbl">' . naab_e(naab_label('ui.export_shareable')) . '</span></button></form>';
+
     $html .= '<a class="btn" href="' . naab_e($self . '?action=print') . '" target="_blank" rel="noopener noreferrer" title="' . naab_e(naab_label('ui.print')) . '" aria-label="' . naab_e(naab_label('ui.print')) . '">' . naab_icon('print') . '<span class="lbl">' . naab_e(naab_label('ui.print')) . '</span></a>';
 
     $html .= '<form class="inline" method="post" action="' . naab_e($self . '?action=logout') . '" data-confirm="' . naab_e(naab_label('ui.logout_confirm')) . '">' . naab_hidden_fields($csrf, 'logout');
@@ -12972,7 +13156,7 @@ function naab_json_header($filename)
 function naab_cli_entry()
 {
     $args = isset($GLOBALS['argv']) && is_array($GLOBALS['argv']) ? $GLOBALS['argv'] : [];
-    foreach ($args as $arg) {
+    foreach ($args as $idx => $arg) {
         if ($arg === '--storage') {
             $diag = NaabStore::diagnostics();
             echo 'execution context: ' . $diag['context'] . ' (' . $diag['sapi'] . ')' . PHP_EOL;
@@ -13000,12 +13184,51 @@ function naab_cli_entry()
             echo 'note: this is the ' . $diag['context'] . ' execution context only; a web server may run as a different user.' . PHP_EOL;
             exit(0);
         }
-        if ($arg === '--report') {
+        if ($arg === '--diff') {
+            $paths = array_slice($args, $idx + 1, 2);
+            if (count($paths) !== 2) {
+                fwrite(STDERR, 'Usage: php naab-syscheck.php --diff OLD.json NEW.json' . PHP_EOL);
+                exit(1);
+            }
+            $reports = [];
+            foreach ($paths as $path) {
+                if (!is_string($path) || $path === '' || !is_file($path)) {
+                    fwrite(STDERR, 'Error: report file missing or larger than 10 MB: ' . (string) $path . PHP_EOL);
+                    exit(1);
+                }
+                $size = @filesize($path);
+                if ($size === false || $size > 10 * 1024 * 1024) {
+                    fwrite(STDERR, 'Error: report file missing or larger than 10 MB: ' . $path . PHP_EOL);
+                    exit(1);
+                }
+                $raw = @file_get_contents($path);
+                $decoded = is_string($raw) ? json_decode($raw, true) : null;
+                if (!is_array($decoded) || !isset($decoded['schema'])
+                    || strpos((string) $decoded['schema'], 'naab-syscheck.report/') !== 0
+                    || !isset($decoded['sections']) || !is_array($decoded['sections'])) {
+                    fwrite(STDERR, 'Error: not a NaaB SysCheck report JSON: ' . $path . PHP_EOL);
+                    exit(1);
+                }
+                $reports[] = $decoded;
+            }
+            $json = json_encode(naab_diff_reports($reports[0], $reports[1]),
+                JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+            if (!is_string($json)) {
+                fwrite(STDERR, 'Error: failed to encode diff' . PHP_EOL);
+                exit(1);
+            }
+            echo $json, PHP_EOL;
+            exit(0);
+        }
+        if ($arg === '--report' || $arg === '--report-shareable') {
             try {
                 if (NaabStore::init()) {
                     $GLOBALS['NAAB_CONFIG'] = naab_config_with_settings((array) $GLOBALS['NAAB_SYSCHECK_CONFIG'], NaabStore::settings());
                 }
                 $report = naab_build_report();
+                if ($arg === '--report-shareable') {
+                    $report = naab_redact_report_for_sharing($report);
+                }
                 $json = json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
             } catch (Throwable $e) {
                 fwrite(STDERR, 'Error: failed to build JSON report' . PHP_EOL);
@@ -13022,6 +13245,8 @@ function naab_cli_entry()
     fwrite(STDERR, 'NaaB SysCheck ' . NAAB_SYSCHECK_VERSION . PHP_EOL);
     fwrite(STDERR, 'Upload this single file and open it in a browser to create your password.' . PHP_EOL);
     fwrite(STDERR, '  php naab-syscheck.php --report    Print a diagnostic JSON report (local CLI)' . PHP_EOL);
+    fwrite(STDERR, '  php naab-syscheck.php --report-shareable  Print a redacted shareable JSON report' . PHP_EOL);
+    fwrite(STDERR, '  php naab-syscheck.php --diff OLD.json NEW.json  Compare two exported reports' . PHP_EOL);
     fwrite(STDERR, '  php naab-syscheck.php --storage   Show the private data directory and status' . PHP_EOL);
     exit(1);
 }
@@ -13190,8 +13415,8 @@ function naab_dispatch(array $config, $nonce)
             }
             naab_redirect(naab_self_url());
         }
-        if ($postAction === 'export') {
-            naab_handle_export($nonce);
+        if ($postAction === 'export' || $postAction === 'export_shareable') {
+            naab_handle_export($nonce, $postAction === 'export_shareable');
             return;
         }
         if ($postAction === 'save_settings') {
@@ -13556,7 +13781,7 @@ function naab_handle_change_password($nonce)
     naab_redirect(naab_self_url() . '?view=settings');
 }
 
-function naab_handle_export($nonce)
+function naab_handle_export($nonce, $shareable = false)
 {
     if (!NaabAuth::isAuthenticated()) {
         http_response_code(401);
@@ -13566,6 +13791,9 @@ function naab_handle_export($nonce)
         return;
     }
     $report = naab_build_report();
+    if ($shareable) {
+        $report = naab_redact_report_for_sharing($report);
+    }
     $json = json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
     if ($json === false) {
         http_response_code(500);
@@ -13573,7 +13801,7 @@ function naab_handle_export($nonce)
         echo json_encode(['error' => 'report_encoding_failed']);
         return;
     }
-    naab_json_header('naab-syscheck-' . date('Ymd-His') . '.json');
+    naab_json_header('naab-syscheck-' . ($shareable ? 'shareable-' : '') . date('Ymd-His') . '.json');
     $outputHandler = naab_safe_ini_get('output_handler');
     if (!naab_ini_bool(naab_safe_ini_get('zlib.output_compression'))
         && (!is_string($outputHandler) || trim($outputHandler) === '')) {

@@ -456,6 +456,9 @@ function naab_render_actions($csrf)
     $html .= '<form class="inline" method="post" action="' . naab_e($self . '?action=export') . '">' . naab_hidden_fields($csrf, 'export');
     $html .= '<button class="btn" type="submit" title="' . naab_e(naab_label('ui.export_json')) . '" aria-label="' . naab_e(naab_label('ui.export_json')) . '">' . naab_icon('download') . '<span class="lbl">' . naab_e(naab_label('ui.export_json')) . '</span></button></form>';
 
+    $html .= '<form class="inline" method="post" action="' . naab_e($self . '?action=export_shareable') . '">' . naab_hidden_fields($csrf, 'export_shareable');
+    $html .= '<button class="btn" type="submit" title="' . naab_e(naab_label('ui.export_shareable')) . '" aria-label="' . naab_e(naab_label('ui.export_shareable')) . '">' . naab_icon('download') . '<span class="lbl">' . naab_e(naab_label('ui.export_shareable')) . '</span></button></form>';
+
     $html .= '<a class="btn" href="' . naab_e($self . '?action=print') . '" target="_blank" rel="noopener noreferrer" title="' . naab_e(naab_label('ui.print')) . '" aria-label="' . naab_e(naab_label('ui.print')) . '">' . naab_icon('print') . '<span class="lbl">' . naab_e(naab_label('ui.print')) . '</span></a>';
 
     $html .= '<form class="inline" method="post" action="' . naab_e($self . '?action=logout') . '" data-confirm="' . naab_e(naab_label('ui.logout_confirm')) . '">' . naab_hidden_fields($csrf, 'logout');

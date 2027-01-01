@@ -23,6 +23,7 @@ function naab_dictionary()
         'ui.search_placeholder' => 'Search diagnostic rows…',
         'ui.refresh' => 'Refresh system information',
         'ui.export_json' => 'Export JSON',
+        'ui.export_shareable' => 'Export shareable JSON (redacted)',
         'ui.print' => 'Print report',
         'ui.copy_report' => 'Copy visible report',
         'ui.copy' => 'Copy',

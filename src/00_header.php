@@ -1,6 +1,6 @@
 /**
  * ============================================================================
- *  NaaB SysCheck v1.2.2
+ *  NaaB SysCheck v1.2.3
  *  Professional Server & Hosting Environment Diagnostics
  * ============================================================================
  *
@@ -43,6 +43,8 @@
  *  CLI (local maintenance only)
  *  ---------------------------------------------------------------------------
  *  php naab-syscheck.php --report    Print a diagnostic JSON report
+ *  php naab-syscheck.php --report-shareable  Redacted shareable JSON report
+ *  php naab-syscheck.php --diff OLD.json NEW.json  Compare two reports
  *  php naab-syscheck.php --storage   Show the private data directory and status
  *
  *  ---------------------------------------------------------------------------

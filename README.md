@@ -8,7 +8,7 @@
 [![CI](https://github.com/NaaBTech/naab-syscheck/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/NaaBTech/naab-syscheck/actions/workflows/ci.yml)
 [![Security](https://github.com/NaaBTech/naab-syscheck/actions/workflows/security.yml/badge.svg?branch=main)](https://github.com/NaaBTech/naab-syscheck/actions/workflows/security.yml)
 [![Documentation lint](https://github.com/NaaBTech/naab-syscheck/actions/workflows/docs-lint.yml/badge.svg?branch=main)](https://github.com/NaaBTech/naab-syscheck/actions/workflows/docs-lint.yml)
-[![Version](https://img.shields.io/badge/version-1.2.2-informational.svg)](naab-syscheck.php)
+[![Version](https://img.shields.io/badge/version-1.2.3-informational.svg)](naab-syscheck.php)
 [![PHP](https://img.shields.io/badge/PHP-7.4%2B-777bb4.svg)](naab-syscheck.php)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL_3.0-blue.svg)](LICENSE)
 
@@ -19,10 +19,13 @@ hosting customers, developers and support teams. Upload one PHP file, open it in
 a browser, create a password, and get an authenticated, structured report about
 the machine your PHP code is actually running on.
 
-- Version: **1.2.2**
+> **Status: Beta — v1.2.3.** **Start here:** [Installation](#3-installation--upload-open-create-a-password)
+> (upload one file, open it, create a password; delete it when you are done).
+
+- Version: **1.2.3**
 - Production file: **`naab-syscheck.php`** (the only file you upload)
-- Release size: **659,905 bytes**
-- SHA-256: **`d14e770919ae0c0dd96c21077dda004c0af9dd7a006c3edaf3ab29a0025cd6cc`**
+- Release size: **671,484 bytes**
+- SHA-256: **`53862059acd373cd55bf1667c52ac37e281849e4fc4fb90e8c8ba134c8d29929`**
 - License: [AGPL-3.0-or-later](LICENSE)
 - Interface: **English, dark theme** (embedded NaaB monogram mark & SVG data-URI favicon)
 
@@ -334,7 +337,10 @@ scans the filesystem for executables, and never changes server state.
    visible (expand sections / clear filters first for a complete copy, or
    use **Export JSON** / **Print report** for the full report).
 7. **Refresh system information** collects a fresh snapshot.
-8. **Export JSON** downloads the authenticated report; **Print report** opens a
+8. **Export JSON** downloads the authenticated report; **Export shareable
+   JSON (redacted)** downloads the same checks with hostname, server/client
+   IPs and identifying filesystem paths removed (safe to attach to a support
+   ticket, even when full paths are enabled); **Print report** opens a
    clean, expanded, script-free print layout.
 9. **Log out** ends the session.
 
@@ -354,7 +360,7 @@ Top-level structure (`schema: "naab-syscheck.report/2"`; example values are illu
 ```jsonc
 {
   "app": "NaaB SysCheck",
-  "app_version": "1.2.2",
+  "app_version": "1.2.3",
   "schema": "naab-syscheck.report/2",
   "schema_version": 2,
   "generated_at": 1795940466,
@@ -598,6 +604,8 @@ Useful CLI helpers (no server required):
 ```bash
 php naab-syscheck.php --storage     # storage path/status for this CLI context
 php naab-syscheck.php --report      # print the JSON report to stdout
+php naab-syscheck.php --report-shareable  # redacted shareable JSON report
+php naab-syscheck.php --diff OLD.json NEW.json  # compare two exported reports
 ```
 
 These CLI helpers do not authenticate and do not modify the server; run them
@@ -615,7 +623,8 @@ Built by **NaaB Tech**:
 
 - Website: <https://naabtech.ir>
 - GitHub: <https://github.com/NaaBTech>
-- Contact: `info@naabtech.ir`
+- General contact: `info@naabtech.ir`
+- Security contact: `security@naabtech.ir`
 
 ## Scope
 
@@ -623,6 +632,13 @@ NaaB SysCheck is an **environment inspection and troubleshooting tool**. It is
 not a monitoring system and does not replace Zabbix, Prometheus, Netdata or
 uptime checks. It performs no background processing, scheduling, port scanning
 or external requests.
+
+## More from NaaB Tech
+
+- [NaaB Tools](https://naabtools.ir) — browser-based everyday and developer tools.
+- [NaaB Gate](https://github.com/NaaBTech/naab-gate) — lightweight web request firewall for Apache and Nginx.
+- [NaaB Security Checklist](https://github.com/NaaBTech/naab-security-checklist) — verifiable security checklists with testable controls.
+- [NaaB Smurf](https://github.com/NaaBTech/naab-smurf) — explainable Dota 2 draft workbench.
 
 ## Governance
 

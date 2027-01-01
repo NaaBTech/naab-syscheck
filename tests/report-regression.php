@@ -1308,6 +1308,74 @@ if (is_array($disabledItems)) {
 }
 
 
+/* ---- shareable redaction + snapshot diff (no stored history) ---- */
+$shareSrc = [
+    'schema' => 'naab-syscheck.report/2',
+    'generated_iso' => '2027-01-01T00:00:00+03:30',
+    'environment' => ['hostname' => 'secret-host-01', 'container' => null],
+    'summary' => ['good' => 1, 'warning' => 1, 'critical' => 0, 'unknown' => 0, 'info' => 2, 'total' => 4],
+    'privacy' => ['sensitive_paths_included' => true, 'path_masking' => 'disabled_by_administrator'],
+    'sections' => [[
+        'id' => 'network', 'label' => 'section.network', 'icon' => 'network',
+        'notes' => ['note on SECRET-HOST-01 at C:/Users/alice/app'],
+        'metrics' => [
+            ['label' => 'overview.hostname', 'value' => 'secret-host-01', 'derived_from' => 'overview.hostname', 'status' => 'info', 'counted' => false],
+            ['label' => 'overview.note', 'value' => 'host SECRET-HOST-01 C:/Users/alice/web', 'derived_from' => 'other.note', 'status' => 'info', 'counted' => false],
+        ],
+        'groups' => [[
+            'label' => 'section.network',
+            'items' => [
+                ['id' => 'net.hostname', 'label' => 'net.hostname', 'value' => 'secret-host-01', 'status' => 'info', 'details' => [], 'cells' => null, 'raw' => null],
+                ['id' => 'net.server_ip', 'label' => 'net.server_ip', 'value' => '203.0.113.7', 'status' => 'info', 'details' => [], 'cells' => null, 'raw' => null],
+                ['id' => 'web.docroot', 'label' => 'web.docroot', 'value' => '/home/alice/public_html on Secret-Host-01 (203.0.113.7, 2001:db8::1)', 'status' => 'good', 'details' => ['C:\\Users\\alice\\site', 'D:/Users/bob/site'], 'cells' => null, 'raw' => null, 'search' => 'SECRET-HOST-01 C:/Users/bob/app'],
+                ['id' => 'php.version', 'label' => 'php.version', 'value' => '8.3.6', 'status' => 'warning', 'details' => [], 'cells' => null, 'raw' => null],
+                ['id' => 'php.current_user', 'label' => 'php.current_user', 'value' => 'acct_owner', 'status' => 'info', 'details' => [], 'cells' => null, 'raw' => 'acct_owner'],
+                ['id' => 'net.server_name', 'label' => 'net.server_name', 'value' => 'internal.example.test', 'status' => 'info', 'details' => [], 'cells' => null, 'raw' => null],
+                ['id' => 'net.request_host', 'label' => 'net.request_host', 'value' => 'req.example.test', 'status' => 'info', 'details' => [], 'cells' => null, 'raw' => null],
+                ['id' => 'php.process_user', 'label' => 'php.process_user', 'value' => 'proc_owner', 'status' => 'info', 'details' => [], 'cells' => null, 'raw' => null],
+                ['id' => 'sec.php_user', 'label' => 'sec.php_user', 'value' => 'sec_owner', 'status' => 'info', 'details' => [], 'cells' => null, 'raw' => null],
+                ['id' => 'perm.process_user', 'label' => 'perm.process_user', 'value' => 'perm_owner', 'status' => 'info', 'details' => [], 'cells' => null, 'raw' => null],
+                ['id' => 'net.dns_resolvers', 'label' => 'net.dns_resolvers', 'value' => 'dns.internal.test', 'status' => 'info', 'details' => [], 'cells' => null, 'raw' => null],
+            ],
+        ]],
+    ]],
+];
+$shared = naab_redact_report_for_sharing($shareSrc);
+$sharedJson = (string) json_encode($shared);
+t_true('shareable: hostname removed everywhere (case-insensitive)', stripos($sharedJson, 'secret-host-01') === false);
+t_true('shareable: IPs removed', strpos($sharedJson, '203.0.113.7') === false && strpos($sharedJson, '2001:db8') === false);
+t_true('shareable: home/windows paths masked (backslash & slash)', strpos($sharedJson, 'alice') === false && strpos($sharedJson, 'bob') === false);
+t_same('shareable: overview.metrics hostname redacted', '••• (redacted)', $shared['sections'][0]['metrics'][0]['value']);
+t_true('shareable: overview.metrics non-identity value scrubbed', stripos($shared['sections'][0]['metrics'][1]['value'], 'secret-host-01') === false && strpos($shared['sections'][0]['metrics'][1]['value'], 'alice') === false);
+t_true('shareable: section notes scrubbed', stripos($shared['sections'][0]['notes'][0], 'secret-host-01') === false && strpos($shared['sections'][0]['notes'][0], 'alice') === false);
+t_same('shareable: php.current_user redacted', '••• (redacted)', $shared['sections'][0]['groups'][0]['items'][4]['value']);
+t_same('shareable: net.server_name redacted', '••• (redacted)', $shared['sections'][0]['groups'][0]['items'][5]['value']);
+t_same('shareable: net.request_host redacted', '••• (redacted)', $shared['sections'][0]['groups'][0]['items'][6]['value']);
+t_same('shareable: php.process_user redacted', '••• (redacted)', $shared['sections'][0]['groups'][0]['items'][7]['value']);
+t_same('shareable: sec.php_user redacted', '••• (redacted)', $shared['sections'][0]['groups'][0]['items'][8]['value']);
+t_same('shareable: perm.process_user redacted', '••• (redacted)', $shared['sections'][0]['groups'][0]['items'][9]['value']);
+t_same('shareable: net.dns_resolvers redacted', '••• (redacted)', $shared['sections'][0]['groups'][0]['items'][10]['value']);
+t_same('shareable: environment hostname null', null, $shared['environment']['hostname']);
+t_same('shareable: privacy flags', [false, true, false],
+    [$shared['privacy']['sensitive_paths_included'], $shared['privacy']['shareable_redacted'], $shared['privacy']['hostname_included']]);
+t_same('shareable: summary unchanged', $shareSrc['summary'], $shared['summary']);
+t_same('shareable: version value kept', '8.3.6', $shared['sections'][0]['groups'][0]['items'][3]['value']);
+t_same('shareable: input untouched', 'secret-host-01', $shareSrc['environment']['hostname']);
+
+$diffAfter = $shareSrc;
+$diffAfter['generated_iso'] = '2027-01-02T00:00:00+03:30';
+$diffAfter['summary'] = ['good' => 2, 'warning' => 0, 'critical' => 0, 'unknown' => 0, 'info' => 2, 'total' => 4];
+$diffAfter['sections'][0]['groups'][0]['items'][3]['status'] = 'good';
+$diffAfter['sections'][0]['groups'][0]['items'][3]['value'] = '8.4.1';
+$diff = naab_diff_reports($shareSrc, $diffAfter);
+t_same('diff: one changed check', 1, count($diff['changed']));
+t_same('diff: changed id/status', ['php.version', 'warning', 'good'],
+    [$diff['changed'][0]['id'], $diff['changed'][0]['from_status'], $diff['changed'][0]['to_status']]);
+t_same('diff: summary delta', [1, -1], [$diff['summary_delta']['good'], $diff['summary_delta']['warning']]);
+t_same('diff: no added/removed', [[], []], [$diff['added'], $diff['removed']]);
+$diffSelf = naab_diff_reports($shareSrc, $shareSrc);
+t_same('diff: identical reports are empty', 0, count($diffSelf['changed']));
+
 echo "\nRESULT: $pass passed, $fail failed\n";
 if ($fail > 0) {
     echo "Failures:\n";

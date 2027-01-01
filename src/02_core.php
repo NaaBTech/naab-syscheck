@@ -3,7 +3,7 @@
  * ==========================================================================*/
 
 if (!defined('NAAB_SYSCHECK_VERSION')) {
-    define('NAAB_SYSCHECK_VERSION', '1.2.2');
+    define('NAAB_SYSCHECK_VERSION', '1.2.3');
 }
 
 /** Diagnostic states. */

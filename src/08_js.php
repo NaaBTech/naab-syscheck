@@ -697,7 +697,7 @@ function naab_json_header($filename)
 function naab_cli_entry()
 {
     $args = isset($GLOBALS['argv']) && is_array($GLOBALS['argv']) ? $GLOBALS['argv'] : [];
-    foreach ($args as $arg) {
+    foreach ($args as $idx => $arg) {
         if ($arg === '--storage') {
             $diag = NaabStore::diagnostics();
             echo 'execution context: ' . $diag['context'] . ' (' . $diag['sapi'] . ')' . PHP_EOL;
@@ -725,12 +725,51 @@ function naab_cli_entry()
             echo 'note: this is the ' . $diag['context'] . ' execution context only; a web server may run as a different user.' . PHP_EOL;
             exit(0);
         }
-        if ($arg === '--report') {
+        if ($arg === '--diff') {
+            $paths = array_slice($args, $idx + 1, 2);
+            if (count($paths) !== 2) {
+                fwrite(STDERR, 'Usage: php naab-syscheck.php --diff OLD.json NEW.json' . PHP_EOL);
+                exit(1);
+            }
+            $reports = [];
+            foreach ($paths as $path) {
+                if (!is_string($path) || $path === '' || !is_file($path)) {
+                    fwrite(STDERR, 'Error: report file missing or larger than 10 MB: ' . (string) $path . PHP_EOL);
+                    exit(1);
+                }
+                $size = @filesize($path);
+                if ($size === false || $size > 10 * 1024 * 1024) {
+                    fwrite(STDERR, 'Error: report file missing or larger than 10 MB: ' . $path . PHP_EOL);
+                    exit(1);
+                }
+                $raw = @file_get_contents($path);
+                $decoded = is_string($raw) ? json_decode($raw, true) : null;
+                if (!is_array($decoded) || !isset($decoded['schema'])
+                    || strpos((string) $decoded['schema'], 'naab-syscheck.report/') !== 0
+                    || !isset($decoded['sections']) || !is_array($decoded['sections'])) {
+                    fwrite(STDERR, 'Error: not a NaaB SysCheck report JSON: ' . $path . PHP_EOL);
+                    exit(1);
+                }
+                $reports[] = $decoded;
+            }
+            $json = json_encode(naab_diff_reports($reports[0], $reports[1]),
+                JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+            if (!is_string($json)) {
+                fwrite(STDERR, 'Error: failed to encode diff' . PHP_EOL);
+                exit(1);
+            }
+            echo $json, PHP_EOL;
+            exit(0);
+        }
+        if ($arg === '--report' || $arg === '--report-shareable') {
             try {
                 if (NaabStore::init()) {
                     $GLOBALS['NAAB_CONFIG'] = naab_config_with_settings((array) $GLOBALS['NAAB_SYSCHECK_CONFIG'], NaabStore::settings());
                 }
                 $report = naab_build_report();
+                if ($arg === '--report-shareable') {
+                    $report = naab_redact_report_for_sharing($report);
+                }
                 $json = json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
             } catch (Throwable $e) {
                 fwrite(STDERR, 'Error: failed to build JSON report' . PHP_EOL);
@@ -747,6 +786,8 @@ function naab_cli_entry()
     fwrite(STDERR, 'NaaB SysCheck ' . NAAB_SYSCHECK_VERSION . PHP_EOL);
     fwrite(STDERR, 'Upload this single file and open it in a browser to create your password.' . PHP_EOL);
     fwrite(STDERR, '  php naab-syscheck.php --report    Print a diagnostic JSON report (local CLI)' . PHP_EOL);
+    fwrite(STDERR, '  php naab-syscheck.php --report-shareable  Print a redacted shareable JSON report' . PHP_EOL);
+    fwrite(STDERR, '  php naab-syscheck.php --diff OLD.json NEW.json  Compare two exported reports' . PHP_EOL);
     fwrite(STDERR, '  php naab-syscheck.php --storage   Show the private data directory and status' . PHP_EOL);
     exit(1);
 }
@@ -915,8 +956,8 @@ function naab_dispatch(array $config, $nonce)
             }
             naab_redirect(naab_self_url());
         }
-        if ($postAction === 'export') {
-            naab_handle_export($nonce);
+        if ($postAction === 'export' || $postAction === 'export_shareable') {
+            naab_handle_export($nonce, $postAction === 'export_shareable');
             return;
         }
         if ($postAction === 'save_settings') {
@@ -1281,7 +1322,7 @@ function naab_handle_change_password($nonce)
     naab_redirect(naab_self_url() . '?view=settings');
 }
 
-function naab_handle_export($nonce)
+function naab_handle_export($nonce, $shareable = false)
 {
     if (!NaabAuth::isAuthenticated()) {
         http_response_code(401);
@@ -1291,6 +1332,9 @@ function naab_handle_export($nonce)
         return;
     }
     $report = naab_build_report();
+    if ($shareable) {
+        $report = naab_redact_report_for_sharing($report);
+    }
     $json = json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
     if ($json === false) {
         http_response_code(500);
@@ -1298,7 +1342,7 @@ function naab_handle_export($nonce)
         echo json_encode(['error' => 'report_encoding_failed']);
         return;
     }
-    naab_json_header('naab-syscheck-' . date('Ymd-His') . '.json');
+    naab_json_header('naab-syscheck-' . ($shareable ? 'shareable-' : '') . date('Ymd-His') . '.json');
     $outputHandler = naab_safe_ini_get('output_handler');
     if (!naab_ini_bool(naab_safe_ini_get('zlib.output_compression'))
         && (!is_string($outputHandler) || trim($outputHandler) === '')) {

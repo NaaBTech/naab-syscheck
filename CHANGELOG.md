@@ -7,7 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.3] - 2027-01-01
+
 ### Added
+
+- Shareable redacted JSON export (dashboard button, authenticated +
+  CSRF like the normal export, and CLI `--report-shareable`): hostname
+  and server/client IPs are always removed and filesystem paths are
+  masked even when `show_sensitive_paths` is on, so a report can be
+  attached to a support ticket. Snapshot comparison without stored
+  history: CLI `--diff OLD.json NEW.json` compares two exported
+  reports by check ID (status/value changes, added/removed checks,
+  summary delta). No monitoring or history storage was added.
 
 - Brand-kit logo header in the README (`assets/brand/` light/dark SVG).
 - Consistency checks in `tools/check.php` for the README brand header,
