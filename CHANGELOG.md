@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reports by check ID (status/value changes, added/removed checks,
   summary delta). No monitoring or history storage was added.
 
-- Brand-kit logo header in the README (`assets/brand/` light/dark SVG).
+- NaaB Tech brand logo header in the README (`assets/brand/` light/dark SVG).
 - Consistency checks in `tools/check.php` for the README brand header,
   license footer, changelog, repository hygiene files, pinned workflow
   actions, and README/dist release size and SHA-256 accuracy.

@@ -161,7 +161,73 @@ function naab_redact_report_for_sharing(array $report)
 {
     $hostname = isset($report['environment']['hostname']) && is_string($report['environment']['hostname'])
         ? $report['environment']['hostname'] : null;
-    $scrub = function ($value) use (&$scrub, $hostname) {
+    $crossScrubKeys = [
+        'net.server_name' => '<host>',
+        'net.request_host' => '<host>',
+        'php.current_user' => '<user>',
+        'php.process_user' => '<user>',
+    ];
+    $genericNames = [
+        'web' => true, 'php' => true, 'api' => true, 'app' => true,
+        'www' => true, 'dev' => true, 'sql' => true, 'db' => true,
+        'root' => true, 'http' => true, 'https' => true, 'user' => true,
+        'host' => true, 'home' => true, 'test' => true, 'prod' => true,
+        'main' => true, 'data' => true, 'html' => true, 'site' => true,
+        'mail' => true, 'ftp' => true, 'ssh' => true, 'dns' => true,
+        'cgi' => true, 'fpm' => true, 'srv' => true, 'var' => true,
+        'etc' => true, 'bin' => true, 'lib' => true, 'opt' => true,
+        'tmp' => true, 'log' => true, 'logs' => true, 'true' => true,
+        'false' => true, 'null' => true, 'none' => true, 'auto' => true,
+        'open' => true, 'read' => true, 'info' => true, 'good' => true,
+        'warn' => true, 'fail' => true, 'unknown' => true, 'nobody' => true,
+        'daemon' => true, 'apache' => true, 'nginx' => true, 'httpd' => true,
+        'www-data' => true, 'caddy' => true, 'litespeed' => true,
+        'system' => true, 'default' => true, 'localhost' => true,
+        'localdomain' => true, 'server' => true, 'unavailable' => true,
+        'not available' => true,
+    ];
+    $crossScrubMap = [];
+    if (isset($report['sections']) && is_array($report['sections'])) {
+        foreach ($report['sections'] as $sec) {
+            if (!isset($sec['groups']) || !is_array($sec['groups'])) {
+                continue;
+            }
+            foreach ($sec['groups'] as $grp) {
+                if (!isset($grp['items']) || !is_array($grp['items'])) {
+                    continue;
+                }
+                foreach ($grp['items'] as $itm) {
+                    if (!is_array($itm) || !isset($itm['id'])) {
+                        continue;
+                    }
+                    $id = (string) $itm['id'];
+                    if (!isset($crossScrubKeys[$id])) {
+                        continue;
+                    }
+                    foreach (['value', 'raw'] as $f) {
+                        if (!isset($itm[$f]) || !is_string($itm[$f])) {
+                            continue;
+                        }
+                        $candidate = trim($itm[$f]);
+                        if (strlen($candidate) < 4 || strpos($candidate, ' ') !== false || strpos($candidate, "\n") !== false) {
+                            continue;
+                        }
+                        if (isset($genericNames[strtolower($candidate)])) {
+                            continue;
+                        }
+                        if (filter_var($candidate, FILTER_VALIDATE_IP) !== false) {
+                            continue;
+                        }
+                        $crossScrubMap[$candidate] = $crossScrubKeys[$id];
+                    }
+                }
+            }
+        }
+    }
+    uksort($crossScrubMap, function ($a, $b) {
+        return strlen($b) - strlen($a);
+    });
+    $scrub = function ($value) use (&$scrub, $hostname, $crossScrubMap) {
         if (is_array($value)) {
             $out = [];
             foreach ($value as $k => $v) {
@@ -176,15 +242,25 @@ function naab_redact_report_for_sharing(array $report)
         if ($hostname !== null && strlen($hostname) >= 3) {
             $text = str_ireplace($hostname, '<hostname>', $text);
         }
+        foreach ($crossScrubMap as $needle => $replacement) {
+            $text = (string) preg_replace(
+                '/(?<![A-Za-z0-9._-])' . preg_quote($needle, '/') . '(?![A-Za-z0-9._-])/i',
+                $replacement,
+                $text
+            );
+        }
         // IPv4 / IPv6 literals (a four-part version string in a value is
         // also masked: in a shareable report privacy beats precision).
         $text = (string) preg_replace('/\b(?:\d{1,3}\.){3}\d{1,3}\b/', '<ip>', $text);
         $text = (string) preg_replace('/\b[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4})*::[0-9a-fA-F:]+\b/', '<ip>', $text);
+        // Trailing-:: IPv6 literals (e.g. 2001:db8::, fe80::, 2001:db8::/32)
+        // while leaving scope operators like Foo::bar untouched.
+        $text = (string) preg_replace('/(?<![\w:])(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4})+|[0-9a-fA-F]*[0-9][0-9a-fA-F]{0,3})::(?![\w:])/', '<ip>', $text);
         $text = (string) preg_replace('/(?<![0-9a-fA-F:])::[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4})*\b/', '<ip>', $text);
         $text = (string) preg_replace('/\b(?=[0-9a-fA-F:]*[a-fA-F])(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}\b/', '<ip>', $text);
         // Identifying filesystem paths; generic system paths such as
         // /etc/php or /usr/bin are not identifying and stay readable.
-        $text = (string) preg_replace('#(?<![\w.-])/(?:home|Users|var/www|srv|root)/[^\s\'",;]+#', '<path>', $text);
+        $text = (string) preg_replace('#(?<![\w.-])/(?:home|users|usr/home|var/www|www/wwwroot|srv|root)/[^\s\'",;]+#i', '<path>', $text);
         $text = (string) preg_replace('#\b[A-Za-z]:[\\\\/][^\s\'",;]+#', '<path>', $text);
         return $text;
     };

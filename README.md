@@ -24,8 +24,8 @@ the machine your PHP code is actually running on.
 
 - Version: **1.2.3**
 - Production file: **`naab-syscheck.php`** (the only file you upload)
-- Release size: **671,484 bytes**
-- SHA-256: **`53862059acd373cd55bf1667c52ac37e281849e4fc4fb90e8c8ba134c8d29929`**
+- Release size: **675,198 bytes**
+- SHA-256: **`47fc31ea2a5730c642041ae62ee3ee8d8b7005206075e720e34c5d3d42d5e5fc`**
 - License: [AGPL-3.0-or-later](LICENSE)
 - Interface: **English, dark theme** (embedded NaaB monogram mark & SVG data-URI favicon)
 
@@ -652,5 +652,7 @@ This repository inherits organization-wide community health defaults from [NaaBT
 ---
 
 ## License
+
+Brand and logo files under `assets/brand/` are reserved NaaB Tech brand marks (unmodified display only, per organization [`TRADEMARK.md`](https://github.com/NaaBTech/.github/blob/main/TRADEMARK.md)); they are not licensed under AGPL-3.0.
 
 [AGPL-3.0-or-later](LICENSE). Part of [NaaB Tech](https://github.com/NaaBTech).

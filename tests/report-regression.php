@@ -1362,6 +1362,47 @@ t_same('shareable: summary unchanged', $shareSrc['summary'], $shared['summary'])
 t_same('shareable: version value kept', '8.3.6', $shared['sections'][0]['groups'][0]['items'][3]['value']);
 t_same('shareable: input untouched', 'secret-host-01', $shareSrc['environment']['hostname']);
 
+$edgeSrc = [
+    'generated_iso' => '2027-01-01T00:00:00+03:30',
+    'environment' => ['hostname' => 'srv-edge'],
+    'privacy' => ['sensitive_paths_included' => true],
+    'summary' => ['good' => 1, 'warning' => 0, 'critical' => 0, 'unknown' => 0, 'info' => 5, 'total' => 6],
+    'sections' => [[
+        'id' => 'overview',
+        'groups' => [[
+            'id' => 'g',
+            'items' => [
+                ['id' => 'net.server_name', 'label' => 'net.server_name', 'value' => 'panel.example.test', 'status' => 'info', 'details' => [], 'cells' => null, 'raw' => null],
+                ['id' => 'net.request_host', 'label' => 'net.request_host', 'value' => 'api.example.test', 'status' => 'info', 'details' => [], 'cells' => null, 'raw' => null],
+                ['id' => 'php.current_user', 'label' => 'php.current_user', 'value' => 'acct_secret', 'status' => 'info', 'details' => [], 'cells' => null, 'raw' => null],
+                ['id' => 'php.process_user', 'label' => 'php.process_user', 'value' => 'nginx', 'status' => 'info', 'details' => [], 'cells' => null, 'raw' => null],
+                ['id' => 'diag.freeform', 'label' => 'diag.freeform', 'value' => 'Addr 2001:db8:: and fe80:: and 2001:db8::/32; PHP Foo::bar and nginx worker; host=panel.example.test req=api.example.test user=acct_secret', 'status' => 'good', 'details' => ['/www/wwwroot/site/config.php', '/usr/home/carol/app', '/users/alice/app', '/VAR/WWW/legacy'], 'cells' => null, 'raw' => null],
+            ],
+        ]],
+    ]],
+];
+$edgeShared = naab_redact_report_for_sharing($edgeSrc);
+$edgeItem = $edgeShared['sections'][0]['groups'][0]['items'][4];
+t_true('shareable: trailing-:: IPv6 redacted',
+    strpos($edgeItem['value'], '2001:db8::') === false
+    && strpos($edgeItem['value'], 'fe80::') === false
+    && strpos($edgeItem['value'], '<ip>/32') !== false,
+    $edgeItem['value']);
+t_true('shareable: PHP scope operator Foo::bar not mangled',
+    strpos($edgeItem['value'], 'Foo::bar') !== false,
+    $edgeItem['value']);
+t_true('shareable: cross-scrubbed server_name/request_host/current_user',
+    strpos($edgeItem['value'], 'panel.example.test') === false
+    && strpos($edgeItem['value'], 'api.example.test') === false
+    && strpos($edgeItem['value'], 'acct_secret') === false,
+    $edgeItem['value']);
+t_true('shareable: generic process_user nginx not scrubbed from prose',
+    strpos($edgeItem['value'], 'nginx worker') !== false,
+    $edgeItem['value']);
+t_same('shareable: extended Linux paths masked case-insensitively',
+    ['<path>', '<path>', '<path>', '<path>'],
+    $edgeItem['details']);
+
 $diffAfter = $shareSrc;
 $diffAfter['generated_iso'] = '2027-01-02T00:00:00+03:30';
 $diffAfter['summary'] = ['good' => 2, 'warning' => 0, 'critical' => 0, 'unknown' => 0, 'info' => 2, 'total' => 4];

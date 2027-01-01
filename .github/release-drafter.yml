@@ -22,9 +22,14 @@ categories:
   - title: '📦 Dependencies & Tooling'
     when:
       label: 'dependencies'
-# Release Drafter v8 variables are $CHANGE_TITLE/$CHANGE_REFERENCE/
-# $CHANGE_AUTHORS; the v7 $TITLE/$NUMBER/$AUTHORS names are a hard error.
-change-template: '- $CHANGE_TITLE ($CHANGE_REFERENCE) $CHANGE_AUTHORS'
+# No change-template: the v7 variables ($TITLE/$NUMBER/$AUTHORS) are a
+# hard error under Release Drafter v8, while v8 variables
+# ($CHANGE_TITLE/$CHANGE_REFERENCE/$CHANGE_AUTHORS) do not render under
+# the currently pinned reusable workflow (`dbc9c068`, Release Drafter
+# v7.11.0). Omitting change-template uses the built-in default on both
+# v7.11.0 and v8.1.0; bump release-drafter.yml to the pushed `.github`
+# commit (`caaca4a`+) to activate Release Drafter v8.1.0 and the
+# PR-event refusal guard.
 change-title-escapes: '\<*_&'
 template: |
   ## What's Changed

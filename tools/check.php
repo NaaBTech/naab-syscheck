@@ -193,7 +193,7 @@ if ($readme === false) {
         . "    <img src=\"assets/brand/naab-syscheck-logo-light.svg\" alt=\"NaaB SysCheck\" width=\"520\">\n"
         . "  </picture>\n</p>\n";
     if (strpos($readme, $brandHeader) !== 0) {
-        $errors[] = 'README must start with the centered brand-kit logo header (width 520)';
+        $errors[] = 'README must start with the centered NaaB Tech brand logo header (width 520)';
     }
     if (preg_match('/^# NaaB SysCheck\s*$/m', $readme)) {
         $errors[] = 'README must not duplicate the logo with a plain H1 title';
