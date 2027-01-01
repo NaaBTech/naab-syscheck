@@ -166,6 +166,8 @@ function naab_redact_report_for_sharing(array $report)
         'net.request_host' => '<host>',
         'php.current_user' => '<user>',
         'php.process_user' => '<user>',
+        'sec.php_user' => '<user>',
+        'perm.process_user' => '<user>',
     ];
     $genericNames = [
         'web' => true, 'php' => true, 'api' => true, 'app' => true,
@@ -227,7 +229,7 @@ function naab_redact_report_for_sharing(array $report)
     uksort($crossScrubMap, function ($a, $b) {
         return strlen($b) - strlen($a);
     });
-    $scrub = function ($value) use (&$scrub, $hostname, $crossScrubMap) {
+    $scrub = function ($value) use (&$scrub, $hostname, $genericNames, $crossScrubMap) {
         if (is_array($value)) {
             $out = [];
             foreach ($value as $k => $v) {
@@ -239,8 +241,12 @@ function naab_redact_report_for_sharing(array $report)
             return $value;
         }
         $text = $value;
-        if ($hostname !== null && strlen($hostname) >= 3) {
-            $text = str_ireplace($hostname, '<hostname>', $text);
+        if ($hostname !== null && strlen($hostname) >= 3 && !isset($genericNames[strtolower($hostname)])) {
+            $text = (string) preg_replace(
+                '/(?<![A-Za-z0-9._-])' . preg_quote($hostname, '/') . '(?![A-Za-z0-9._-])/i',
+                '<hostname>',
+                $text
+            );
         }
         foreach ($crossScrubMap as $needle => $replacement) {
             $text = (string) preg_replace(
@@ -252,12 +258,12 @@ function naab_redact_report_for_sharing(array $report)
         // IPv4 / IPv6 literals (a four-part version string in a value is
         // also masked: in a shareable report privacy beats precision).
         $text = (string) preg_replace('/\b(?:\d{1,3}\.){3}\d{1,3}\b/', '<ip>', $text);
-        $text = (string) preg_replace('/\b[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4})*::[0-9a-fA-F:]+\b/', '<ip>', $text);
+        $text = (string) preg_replace('/\b[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4})*::[0-9a-fA-F:]+\b(?:%[A-Za-z][A-Za-z0-9._-]*)?/', '<ip>', $text);
         // Trailing-:: IPv6 literals (e.g. 2001:db8::, fe80::, 2001:db8::/32)
         // while leaving scope operators like Foo::bar untouched.
-        $text = (string) preg_replace('/(?<![\w:])(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4})+|[0-9a-fA-F]*[0-9][0-9a-fA-F]{0,3})::(?![\w:])/', '<ip>', $text);
-        $text = (string) preg_replace('/(?<![0-9a-fA-F:])::[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4})*\b/', '<ip>', $text);
-        $text = (string) preg_replace('/\b(?=[0-9a-fA-F:]*[a-fA-F])(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}\b/', '<ip>', $text);
+        $text = (string) preg_replace('/(?<![\w:])(?:[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4})+|[0-9a-fA-F]*[0-9][0-9a-fA-F]{0,3})::(?:%[A-Za-z][A-Za-z0-9._-]*)?(?![\w:])/', '<ip>', $text);
+        $text = (string) preg_replace('/(?<![0-9a-fA-F:])::[0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{1,4})*\b(?:%[A-Za-z][A-Za-z0-9._-]*)?/', '<ip>', $text);
+        $text = (string) preg_replace('/\b(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}\b(?:%[A-Za-z][A-Za-z0-9._-]*)?/', '<ip>', $text);
         // Identifying filesystem paths; generic system paths such as
         // /etc/php or /usr/bin are not identifying and stay readable.
         $text = (string) preg_replace('#(?<![\w.-])/(?:home|users|usr/home|var/www|www/wwwroot|srv|root)/[^\s\'",;]+#i', '<path>', $text);
@@ -365,7 +371,10 @@ function naab_diff_reports(array $before, array $after)
                             'section' => isset($section['id']) ? (string) $section['id'] : null,
                             'status' => isset($item['status']) ? (string) $item['status'] : null,
                             'value' => isset($item['value']) && is_scalar($item['value'])
-                                ? substr((string) $item['value'], 0, 500) : null,
+                                ? (function_exists('mb_substr')
+                                    ? mb_substr((string) $item['value'], 0, 500, 'UTF-8')
+                                    : substr((string) $item['value'], 0, 500))
+                                : null,
                         ];
                     }
                 }

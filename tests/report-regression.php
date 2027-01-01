@@ -1403,6 +1403,62 @@ t_same('shareable: extended Linux paths masked case-insensitively',
     ['<path>', '<path>', '<path>', '<path>'],
     $edgeItem['details']);
 
+$edge2Src = [
+    'generated_iso' => '2027-01-01T00:00:00+03:30',
+    'environment' => ['hostname' => 'app'],
+    'privacy' => ['sensitive_paths_included' => true],
+    'summary' => ['good' => 1, 'warning' => 0, 'critical' => 0, 'unknown' => 0, 'info' => 2, 'total' => 3],
+    'sections' => [[
+        'id' => 'overview',
+        'groups' => [[
+            'id' => 'g2',
+            'items' => [
+                ['id' => 'sec.php_user', 'label' => 'sec.php_user', 'value' => 'sec_acct_99', 'status' => 'info', 'details' => [], 'cells' => null, 'raw' => 'sec_acct_99'],
+                ['id' => 'perm.process_user', 'label' => 'perm.process_user', 'value' => 'perm_acct_88', 'status' => 'info', 'details' => [], 'cells' => null, 'raw' => 'perm_acct_88'],
+                ['id' => 'diag.edge2', 'label' => 'diag.edge2', 'value' => 'application on app; ip6=2001:0123:4567:8901:2345:6789:0123:4567 ll=fe80::1%eth0 enc=fe80::1%20 sec=sec_acct_99 perm=perm_acct_88', 'status' => 'good', 'details' => [], 'cells' => null, 'raw' => null],
+            ],
+        ]],
+    ]],
+];
+$edge2Shared = naab_redact_report_for_sharing($edge2Src);
+$edge2Val = $edge2Shared['sections'][0]['groups'][0]['items'][2]['value'];
+t_true('shareable: all-digit 8-group IPv6 redacted',
+    strpos($edge2Val, '2001:0123:4567:8901:2345:6789:0123:4567') === false,
+    $edge2Val);
+t_true('shareable: IPv6 zone suffix stripped without eating %20',
+    strpos($edge2Val, 'fe80::1') === false
+    && strpos($edge2Val, 'eth0') === false
+    && strpos($edge2Val, 'll=<ip>') !== false
+    && strpos($edge2Val, 'enc=<ip>%20') !== false,
+    $edge2Val);
+t_true('shareable: generic hostname app does not corrupt application',
+    strpos($edge2Val, 'application') !== false,
+    $edge2Val);
+t_true('shareable: sec.php_user and perm.process_user cross-scrubbed',
+    strpos($edge2Val, 'sec_acct_99') === false
+    && strpos($edge2Val, 'perm_acct_88') === false,
+    $edge2Val);
+
+$edgeHostSrc = [
+    'generated_iso' => '2027-01-01T00:00:00+03:30',
+    'environment' => ['hostname' => 'box'],
+    'privacy' => ['sensitive_paths_included' => true],
+    'summary' => ['good' => 1, 'warning' => 0, 'critical' => 0, 'unknown' => 0, 'info' => 0, 'total' => 1],
+    'sections' => [[
+        'id' => 'overview',
+        'groups' => [[
+            'id' => 'g3',
+            'items' => [
+                ['id' => 'diag.edge3', 'label' => 'diag.edge3', 'value' => 'sandbox hosts box ok', 'status' => 'good', 'details' => [], 'cells' => null, 'raw' => null],
+            ],
+        ]],
+    ]],
+];
+$edgeHostShared = naab_redact_report_for_sharing($edgeHostSrc);
+t_same('shareable: non-generic hostname uses boundary-safe match',
+    'sandbox hosts <hostname> ok',
+    $edgeHostShared['sections'][0]['groups'][0]['items'][0]['value']);
+
 $diffAfter = $shareSrc;
 $diffAfter['generated_iso'] = '2027-01-02T00:00:00+03:30';
 $diffAfter['summary'] = ['good' => 2, 'warning' => 0, 'critical' => 0, 'unknown' => 0, 'info' => 2, 'total' => 4];

@@ -24,8 +24,8 @@ the machine your PHP code is actually running on.
 
 - Version: **1.2.3**
 - Production file: **`naab-syscheck.php`** (the only file you upload)
-- Release size: **675,198 bytes**
-- SHA-256: **`47fc31ea2a5730c642041ae62ee3ee8d8b7005206075e720e34c5d3d42d5e5fc`**
+- Release size: **675,758 bytes**
+- SHA-256: **`216240d4632611c8ae02f6e85c241633e21cbd7bb7d164d5a8bdd23dfde795b8`**
 - License: [AGPL-3.0-or-later](LICENSE)
 - Interface: **English, dark theme** (embedded NaaB monogram mark & SVG data-URI favicon)
 
@@ -638,7 +638,6 @@ or external requests.
 - [NaaB Tools](https://naabtools.ir) — browser-based everyday and developer tools.
 - [NaaB Gate](https://github.com/NaaBTech/naab-gate) — lightweight web request firewall for Apache and Nginx.
 - [NaaB Security Checklist](https://github.com/NaaBTech/naab-security-checklist) — verifiable security checklists with testable controls.
-- [NaaB Smurf](https://github.com/NaaBTech/naab-smurf) — explainable Dota 2 draft workbench.
 
 ## Governance
 
